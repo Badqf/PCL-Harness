@@ -11,7 +11,7 @@ Imports System.Windows.Media
 ''' </summary>
 Public Class PagePlugin
 
-    ''' <summary>当前分区：0 插件管理 / 1 插件设置 / 2 开发说明 / 3 控制台。</summary>
+    ''' <summary>当前分区：0 插件管理 / 1 插件设置 / 2 控制台。</summary>
     Public SectionIndex As Integer = 0
 
     ''' <summary>插件市场仓库的 Release 页：给还没装市场插件的用户一个获取入口（3.9.2）。</summary>
@@ -90,8 +90,6 @@ Public Class PagePlugin
             Case 1
                 BuildExtend()
             Case 2
-                BuildDoc()
-            Case 3
                 BuildDevMode()
             Case Else
                 BuildManage()
@@ -1024,65 +1022,6 @@ Public Class PagePlugin
         End Select
     End Function
 
-    ' ================= 分区三：开发说明 =================
-
-    Private Sub BuildDoc()
-        Dim Card = NewCard("插件开发说明")
-        Dim Body As New StackPanel
-
-        AddDocTitle(Body, "插件放在哪里")
-        AddDocText(Body, "每个插件是 " & ModPlugin.PathPluginRoot & " 下的一个文件夹，文件夹里必须有 plugin.json。只有 plugin.json 的插件是「声明型插件」，只出现在列表里，不执行任何代码；带 DLL 并实现了 PCL.IPclPlugin 的插件，启用后会由启动器反射加载。新建的插件默认是「停用」状态，不会加载、日志里也没有插件行；在列表里点「启用」即可，启用后自动热重载，不用重启。")
-
-        AddDocTitle(Body, "plugin.json")
-        AddDocCode(Body, "{""id"": ""demo"", ""name"": ""示例"", ""version"": ""1.0.0""," & vbCrLf & " ""author"": ""你"", ""description"": ""说明""," & vbCrLf & " ""entry"": ""Demo.Plugin"", ""dll"": ""Demo.Plugin.dll""}")
-
-        AddDocTitle(Body, "宿主接口")
-        AddDocCode(Body, "Public Interface IPclPlugin" & vbCrLf & "    Sub OnLoad(Host As PluginHost)" & vbCrLf & "    Sub OnUnload()" & vbCrLf & "End Interface")
-        AddDocText(Body, "OnLoad 拿到的 Host 可以调用：HostLog（写日志）、HostHint（左下角提示）、HostMessage（弹窗）、HostOpenUrl、HostOpenFolder、HostDataFolder（插件自己的数据目录，真实路径 PCLHarness\Plugins\<id>\data）。")
-
-        AddDocTitle(Body, "扩展点（v2，可选）")
-        AddDocCode(Body, "Public Interface IPclPluginUi" & vbCrLf & "    Function GetPages() As IEnumerable(Of PluginPageInfo)" & vbCrLf & "    Function GetNavItems() As IEnumerable(Of PluginNavItem)" & vbCrLf & "    Function GetSettings() As IEnumerable(Of PluginSetting)" & vbCrLf & "End Interface")
-        AddDocText(Body, "页面：PluginPageInfo 需要一个唯一的 Id、标题 Title 与工厂 Factory（返回 UserControl）。标题栏入口：PluginNavItem 指定 Text 与 Page（或只给 Action）。设置项：PluginSetting 支持 Boolean 与 Text 两种类型，值自动保存到 plugins.settings.json 的 " & ModPlugin.PathSettingsFile & "。")
-
-        AddDocTitle(Body, "事件总线（v6）")
-        AddDocText(Body, "13 个内置事件：启动器就绪、页面切换、游戏启动前、游戏启动后、游戏退出、实例切换、主题切换、联机创建、联机加入、联机关闭、下载开始、下载完成、关闭前。Host.Events.On(""事件名"", 处理器, Priority:=10) 按优先级执行（数字大的先跑）；Host.Events.Once 只执行一次；处理器抛异常不会影响启动器。")
-        AddDocCode(Body, "Host.Events.On(""页面切换"", Sub(Page As Integer, SubType As Integer)" & vbCrLf & "                               Host.LogDebug($""进入 {Page}/{SubType}"")" & vbCrLf & "                           End Sub, Priority:=10)")
-
-        AddDocTitle(Body, "服务注册与后台任务（v6）")
-        AddDocText(Body, "Host.Services.Register(Of 接口)(实现) 让插件之间互相调用，插件卸载时自动注销；Host.Tasks.Run(""任务名"", Sub(Ctx) ... End Sub) 跑后台任务，Ctx.Report(进度, 说明) 会显示在任务管理器里，用户可取消（Ctx.ThrowIfCancelled）。")
-        AddDocCode(Body, "Public Class MyPlugin" & vbCrLf & "    Inherits PCL.PclPluginBase   '已实现全部接口，按需 Overrides" & vbCrLf & "End Class")
-
-        AddDocTitle(Body, "控制台（v6）")
-        AddDocText(Body, "插件页左侧「控制台」提供实时日志窗口与命令回显：help / events / plugins / services / tasks / emit 事件名 / clear。Host.DevLog(...) 或基类的 DevLog(...) 都能往这个窗口写内容；插件抛出的异常也会显示在这里。")
-
-        AddDocTitle(Body, "权限指纹与签名（v6.3）")
-        AddDocText(Body, "插件首次启用前会弹出权限确认：正文只写一行摘要（权限总数与风险构成），3 项及以上权限收进「查看详情」按需展开，1–2 项直接平铺；未声明 permissions 会写「无需额外权限」（v7.4 起），未签名会提示来源未知；确认后才加载。确认记录存在 Plugins\trust.json（schema 2），其中 permissionsHash 是把权限名小写、排序、逗号连接得到的字符串，v7.4 起还会附上 net.hosts / files.read / files.write 的作用域摘要——它只是权限指纹，不含密钥、不是哈希摘要、也不是密码学签名，作用仅是权限或作用域变了就再问一次。")
-        AddDocText(Body, "清单里的 signature 由宿主真实校验（ECDsa P-256 + SHA-256，见 6.7）：载荷是 id + 版本 + DLL 的 sha256 + 权限指纹的 sha256，所以改动清单里的权限或路径同样会校验失败，失败时插件会被拒绝加载。没有签名仍然可以加载，但界面会显示「未签名（来源需自行确认）」。可选字段还有 homepage、license。")
-        AddDocTitle(Body, "实例右键菜单（v6.2）")
-        AddDocText(Body, "实现 IPclPluginInstanceMenu 就能往「版本选择」页里每个实例卡片的右键菜单里加操作（插件项 → 分隔线 → 「实例设置」）：每次打开菜单时按当前实例调用一次，返回 PluginMenuItem（Text + Action），Action 抛异常会被隔离并计入熔断。完整示例见开发版 SDK 的 samples\InstanceMenu。")
-        AddDocCode(Body, "Public Class MyPlugin" & vbCrLf & "    Inherits PCL.PclPluginBase" & vbCrLf & "    Implements PCL.IPclPluginInstanceMenu" & vbCrLf & "    Public Function GetInstanceMenuItems(Instance As PCL.PluginInstanceInfo) As IEnumerable(Of PCL.PluginMenuItem) _" & vbCrLf & "        Implements PCL.IPclPluginInstanceMenu.GetInstanceMenuItems" & vbCrLf & "        Return {New PCL.PluginMenuItem With {.Text = ""导出实例信息（我的插件）"", .Action = Sub() Host.Message(Instance.Folder)}}" & vbCrLf & "    End Function" & vbCrLf & "End Class")
-        AddDocTitle(Body, "设置值读写")
-        AddDocCode(Body, "Dim Value = ModPlugin.GetSetting(Host.Info, ""Key"", 默认值)" & vbCrLf & "ModPlugin.SetSetting(Host.Info, ""Key"", 新值)")
-
-        AddDocText(Body, "同一个插件连续出错 3 次（加载失败、事件处理抛异常、界面扩展点抛异常都算）会自动禁用，并在插件列表里标成「已熔断」；重新勾选启用即清零重试。")
-
-        AddDocTitle(Body, "v5 新增（历史版本）")
-        AddDocCode(Body, "{""minApiVersion"": 5," & vbCrLf & " ""sha256"": ""DLL 的 SHA-256""," & vbCrLf & " ""permissions"": {" & vbCrLf & "   ""net"": {""hosts"": [""api.github.com"", ""*.example.com""]}," & vbCrLf & "   ""files"": {""read"": [""Downloads/""], ""write"": [""PCLHarness/PluginOut/""]}}}")
-        AddDocText(Body, "permissions 写成对象可以做细化：net.hosts 是允许访问的域名（支持 *. 前缀通配与 *），files.read / files.write 是允许读写的路径（插件自己的数据目录始终可访问）。sha256 用于 DLL 完整性校验，与 plugin.json 不一致时拒绝加载；minApiVersion 高于启动器支持的版本时也会拒绝加载并提示更新。")
-        AddDocCode(Body, "Host.Events.On(""页面切换"", Sub(Page As Integer, SubType As Integer) Host.LogInfo($""{Page}/{SubType}"") End Sub, Priority:=10)" & vbCrLf & "Dim N As Integer = Host.GetSetting(""loadCount"", 0)" & vbCrLf & "Host.SetSetting(""loadCount"", N + 1)" & vbCrLf & "Host.LogWarn(""这是一条警告"")")
-        AddDocText(Body, "v5 宿主 API：Host.Events.On / Off（事件订阅，内置事件 ""页面切换""(Page, SubType)）、Host.GetSetting(Of T) / SetSetting(Of T)（强类型设置）、Host.LogDebug / LogInfo / LogWarn / LogError（日志分级）、Host.Ask（带按钮的对话框，返回按钮文字）。v7.4 起未声明 permissions 一律视为零权限（含 minApiVersion 5/6 的老插件）。")
-        AddDocTitle(Body, "示例")
-        AddDocText(Body, "两个完整示例都在开发版 SDK 里（Release 附件的 SDK 包，仓库里对应 samples/V6Demo 与 samples/DemoPlugin）：V6Demo 是当前版本示例，演示服务注册、优先级事件、一次性事件、后台任务；DemoPlugin 是 v5 示例，演示自定义页面、标题栏入口与两个设置项。编译：用 tools/sdk/build.ps1 指定 -Project 插件目录、-Launcher 启动器路径，它会处理引用、UTF-8 与 vbCrLf；也可以手动把 PCL Harness.exe 作为引用，用 vbc /target:library 生成 DLL，放进插件文件夹即可（源码存 UTF-8，自拼命令行要加 /codepage:65001，否则中文乱码；vbCrLf 需要引用 Microsoft.VisualBasic，否则改用 Environment.NewLine）。")
-        AddDocTitle(Body, "发布与导入（v6.4）")
-        AddDocText(Body, "插件包（.pclplugin）就是 zip：根目录放 plugin.json 与 DLL（或只套一层同名文件夹），不要带 data\、.backup\、bin\、obj\。打包可用 tools\pack-plugin.ps1 -Project 插件目录，或自己压 zip。安装时点「插件管理 → 导入插件…」多选，或直接把 .pclplugin / 含清单的 zip / 带 AssemblyMetadata 的 DLL 拖进启动器窗口；重名会问是否覆盖，覆盖会保留 data\、设置与启用状态，只有权限指纹变化时才重新弹确认。单 DLL 需要在程序集里写 PclPluginId / PclPluginName / PclPluginVersion / PclPluginAuthor（可选 PclPluginDescription）。导入只做结构与 sha256 校验，不做代码审计。")
-        AddDocTitle(Body, "单 DLL 与打包（v6.4）")
-        AddDocText(Body, "SDK 的 tools\pack-plugin.ps1 能把插件文件夹打成 .pclplugin；sdk\build.ps1 加 -Pack 会在编译后顺手打包，加 -SingleFile 会从 plugin.json 注入 AssemblyMetadata（PclPluginId / PclPluginName / PclPluginVersion / PclPluginAuthor / PclPluginDescription / PclPluginPermissions），产出的 DLL 可以单独分发并直接拖进启动器导入。单 DLL 不适合带资源文件或需要 data\ 的插件，那种请用 .pclplugin。")
-
-        Body.Margin = New Thickness(25, 40, 25, 20)
-        Card.Children.Add(Body)
-        PanContent.Children.Add(Card)
-    End Sub
-
     ' ================= 通用控件构造 =================
 
     Private Function NewCard(Title As String) As MyCard
@@ -1117,32 +1056,6 @@ Public Class PagePlugin
         If Action IsNot Nothing Then AddHandler Btn.Click, Sub(sender As Object, e As RoutedEventArgs) Action.Invoke()
         Return Btn
     End Function
-
-    Private Sub AddDocTitle(Panel As StackPanel, Text As String)
-        Panel.Children.Add(New TextBlock With {.Text = Text, .FontSize = 14.5, .FontWeight = FontWeights.SemiBold, .Margin = New Thickness(0, 14, 0, 6)})
-    End Sub
-
-    Private Sub AddDocText(Panel As StackPanel, Text As String)
-        Panel.Children.Add(New TextBlock With {.Text = Text, .FontSize = 12.5, .TextWrapping = TextWrapping.Wrap, .LineHeight = 21, .Margin = New Thickness(0, 0, 0, 6), .Foreground = Res("ColorBrushGray2")})
-    End Sub
-
-    Private Sub AddDocCode(Panel As StackPanel, Code As String)
-        Dim Box As New Border With {
-            .Background = Res("ColorBrush6"),
-            .CornerRadius = New CornerRadius(6),
-            .Padding = New Thickness(14, 10, 14, 10),
-            .Margin = New Thickness(0, 2, 0, 8),
-            .HorizontalAlignment = HorizontalAlignment.Left
-        }
-        Box.Child = New TextBlock With {
-            .Text = Code,
-            .FontFamily = New FontFamily("Consolas, Microsoft YaHei UI"),
-            .FontSize = 12.5,
-            .LineHeight = 20,
-            .TextWrapping = TextWrapping.NoWrap
-        }
-        Panel.Children.Add(Box)
-    End Sub
 
     Private Function Res(Key As String) As Brush
         Return CType(FindResource(Key), Brush)

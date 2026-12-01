@@ -27,6 +27,12 @@ Public Class FormMain
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
+            If LastVersion < 489 Then 'PCL Harness 3.10.12
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 首次启动时的默认窗口宽度下，标题栏右侧的「Harness」徽标不会再在完全放得下时提前收成「H」；现在只有内置导航确实放不下时才收缩。"))
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 插件页去掉「开发说明」分区，插件开发文档统一看 SDK 包里的 PLUGIN-DEV.md；左侧分区简化为「插件管理 / 插件设置 / 控制台」。"))
+            End If
             If LastVersion < 488 Then 'PCL Harness 3.10.11
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 插件批量下载可设置单请求连接超时与读取超时（1000–600000 毫秒，默认 15 秒）、整批速度上限（字节/秒），以及同时下载的文件数（1–8，默认 1）。"))
@@ -1242,8 +1248,6 @@ Public Class FormMain
 
     '标识收缩/展开的动画时长，导航折叠与之一致
     Private Const TitleCollapseMs As Integer = 240
-    '完整徽标的自然宽度，用于判断收不收'
-    Private SuffixFullWidth As Double = 0
     Private SuffixCompactNow As Boolean = False
     '是否已经按真实宽度求过一次值（首次不播动画）
     Private SuffixStateKnown As Boolean = False
@@ -1270,9 +1274,9 @@ Public Class FormMain
             Return
         End If
         PanTitleBrand.Visibility = Visibility.Visible
-        '导航左边缘压到徽标就收成 H；导航折叠后宽度变小，徽标会自动展开
-        '窄到一定程度就把完整标识收成 H（940 是实测边界：960 放得下，905 会被导航压住）
-        Dim WantCompact As Boolean = If(SuffixCompactNow, W < 956, W < 940)
+        '是否收成 H：按「完整徽标 + 内置导航 + 窗口按钮」能否同时放下判断。
+        '徽标在导航左边，导航不会压住它；旧的固定阈值 940 会让首启默认的 900 宽窗口在完全放得下时也收成 H。
+        Dim WantCompact As Boolean = Not SuffixFitsExpanded(W)
         'During a drag SizeChanged fires every few tens of ms: only remember the
         'target and apply it 140ms after the drag stops. Animating on every
         'crossing is what made fast drags flicker.
@@ -1298,6 +1302,40 @@ Public Class FormMain
         End If
         ApplySuffixState(WantCompact)
     End Sub
+
+    ''' <summary>
+    ''' 完整徽标是否有空间：徽标左侧固定、导航紧随其后，只有内置导航都放不下时才收成 H。
+    ''' </summary>
+    Private Function SuffixFitsExpanded(W As Double) As Boolean
+        If SuffixWideWidth <= 0 Then
+            Try
+                MeasureSuffixWidths()
+            Catch
+            End Try
+        End If
+        If SuffixWideWidth <= 0 Then Return True '量不出宽度时优先显示完整徽标，避免误收成 H
+        '左侧品牌区：左边距 + 分隔线 + 徽标 + 右留白
+        Dim BrandLeft As Double = If(PanTitleBrand.Margin.Left > 0, PanTitleBrand.Margin.Left, 64)
+        Dim LeftBlock As Double = BrandLeft + SuffixWideWidth + 21 + 6
+        '右侧窗口按钮：最小化左边到窗口右缘
+        Dim RightBlock As Double = 84
+        Try
+            RightBlock = Math.Max(84, W - BtnTitleMin.TranslatePoint(New Point(0, 0), PanTitle).X + 6)
+        Catch
+        End Try
+        Dim Available As Double = W - LeftBlock - RightBlock - 26
+        '内置导航是固定成本
+        Dim BuiltIn As Double = 0
+        For Each Child As Object In PanTitleSelect.Children
+            Dim Btn = TryCast(Child, MyRadioButton)
+            If Btn Is Nothing OrElse Btn.Visibility <> Visibility.Visible Then Continue For
+            If Val(Btn.Tag) >= 100 Then Continue For
+            Btn.Measure(New Size(Double.PositiveInfinity, 27))
+            BuiltIn += Btn.DesiredSize.Width
+        Next
+        '只有内置导航都放不下时才收成 H；插件入口拥挤时折进「更多」即可，不该牺牲完整徽标
+        Return Available - BuiltIn - 12 >= 0
+    End Function
 
     '两种标识的自然宽度只在第一次切换时量一次，之后复用，避免每次过渡都改文本再改回来（那会让框先弹一下）
     Private Sub MeasureSuffixWidths()

@@ -1,5 +1,5 @@
-﻿''' <summary>
-''' 插件页左侧栏：插件管理 / 扩展点 / 开发说明 / 开发模式。
+''' <summary>
+''' 插件页左侧栏：插件管理 / 插件设置 / 控制台。
 ''' 结构与 PageSetupLeft 完全一致，直接挂在主窗口的 PanMainLeft 上。
 ''' </summary>
 Public Class PagePluginLeft
@@ -9,7 +9,7 @@ Public Class PagePluginLeft
     ''' <summary>
     ''' 勾选事件切换右侧分区。
     ''' </summary>
-    Private Sub PageCheck(sender As MyListItem, e As EventArgs) Handles ItemManage.Check, ItemExtend.Check, ItemDoc.Check, ItemDev.Check
+    Private Sub PageCheck(sender As MyListItem, e As EventArgs) Handles ItemManage.Check, ItemExtend.Check, ItemDev.Check
         '尚未初始化控件属性时 sender.Tag 为 Nothing，直接跳过
         If sender.Tag Is Nothing Then Return
         PageID = CInt(Val(sender.Tag.ToString()))
@@ -21,11 +21,22 @@ Public Class PagePluginLeft
     ''' </summary>
     Public Sub SyncSection(Index As Integer)
         PageID = Index
-        CType(PanItem.Children(Index), MyListItem).SetChecked(True, False, False)
+        SetItemChecked(Index, False)
     End Sub
 
     Public Sub ResetCheck()
-        CType(PanItem.Children(PageID), MyListItem).SetChecked(True, True, False)
+        SetItemChecked(PageID, True)
+    End Sub
+
+    ''' <summary>按 Tag 找左侧项：去掉「开发说明」后分区号不再等于 Children 下标。</summary>
+    Private Sub SetItemChecked(Index As Integer, FireEvent As Boolean)
+        For Each Child As Object In PanItem.Children
+            Dim Item = TryCast(Child, MyListItem)
+            If Item IsNot Nothing AndAlso Val(Item.Tag) = Index Then
+                Item.SetChecked(True, FireEvent, False)
+                Return
+            End If
+        Next
     End Sub
 
 End Class
