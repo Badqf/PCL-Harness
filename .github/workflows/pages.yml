@@ -34,14 +34,16 @@ jobs:
     steps:
       # release 触发时默认会检出 tag，tag 里可能还没有 site/，所以固定用 main
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: main
 
+      # 这些 action 的运行时要求 node24，Node 20 已在 runner 上被强制替换（见
+      # 2025-09-19 的 deprecation 公告），所以本地 node 也一起抬到 24 LTS
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
 
       # 读最新 Release 的 tag 与 .exe 体积，数 ModPlugin.vb 里的权限与接口，重写 site-data.js
       - name: Refresh site data
@@ -50,14 +52,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       # 纯静态：site/ 就是产物，不需要打包
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: site
 
       - name: Deploy
         id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
