@@ -33,7 +33,7 @@ pwsh -NoProfile -File tools\tests\download-server.ps1 -SelfTest
 
 退出码：0 = 全部通过；1 = 有失败项，失败明细打印在最后。
 
-## 判定的 15 条场景
+## 判定的 24 条场景
 
 | 场景 | 断言 |
 | --- | --- |
@@ -52,9 +52,17 @@ pwsh -NoProfile -File tools\tests\download-server.ps1 -SelfTest
 | `read-timeout` | 服务器挂住不发数据时读超时打断，不挂死 |
 | `rate-limit` | `MaxBytesPerSecond` 真的把速度压到理论值附近 |
 | `parallel-4-vs-serial` | `MaxParallelDownloads=4` 明显快于串行（< 0.85 倍） |
+| `headers-auth` | 同一鉴权路由：不带 `Authorization` 头失败，带批次级头成功 |
+| `headers-batch-merge` | 批次头与逐文件头合并，两条鉴权都满足才成功 |
+| `headers-rejected` | `Range` 头、值里带 CR/LF、超过 20 个头都在联网前 `Denied` |
+| `headers-download` | `HttpDownloadResult(url, path, opts)` 三个参数重载带鉴权头下载成功，内容与 SHA-1 都对 |
+| `headers-download-denied` | 不带头的同一路由返回 `Failed`，不抛异常 |
+| `header-host-scope` | 跨主机跳转（127.0.0.1 → localhost）时自定义头不转发，鉴权路由回 403 |
+| `http-post-body` | `HttpGetString` 用 POST + 正文，服务器回显的长度与 SHA-1 与本地一致 |
+| `http-head` | HEAD 只取头部，返回空串且不抛异常 |
+| `http-method-reject` | 只允许 GET/HEAD/POST，`PUT` 在联网前抛 `ArgumentException` |
 
 `download-server.ps1` 自带 8 项自检（200/206、404、忽略 Range、假 Content-Range、半路掉线、
-stall、命中统计），改动服务器后先跑 `-SelfTest`。
 
 ## 为什么这么绕
 

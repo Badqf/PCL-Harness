@@ -13,9 +13,13 @@
     内容按 token 生成：byte[i] = (i * 31 + Seed(token)) & 0xFF，Seed 是 FNV-1a 32 位哈希
     的最低字节。探针插件用同一套算法在本机算出期望的 SHA-1，所以不需要额外传文件。
 
-    路由（方法不敏感，只认 GET）：
+    路由（只读路由对方法不敏感，取正文的路由自己校验方法）：
       /ok/<token>/<size>        200 或 206（支持 Range），size 字节
       /404/<token>              404
+      /auth/<token>[/<size>]    要求 Authorization: Bearer <token>，否则 403；通过后同 /ok
+      /authboth/<token>[/<size>] 同时要求 Authorization: Bearer <token> 与 X-Probe: <token>
+      /post/<token>             只接受 POST，回 "post-ok token=… len=… sha1=… auth=…"
+      /redirectother/<token>[/<size>] 302 跳到 http://localhost:<port>/auth/<token>/<size>（换主机）
       /wrong/<token>[/<size>]     200，size 字节（默认 1024）且内容与 /ok/<token> 不同（触发 SHA-1 不符）
       /slow/<token>             200，196608 字节，48 KiB/s（约 4 秒）
       /stall/<token>            200，声明 1 MiB，只发 4096 字节后挂住
@@ -54,6 +58,7 @@ using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -128,6 +133,9 @@ public static class ProbeServer
     static void Handle(TcpClient client)
     {
         string path = ""; string rangeHeader = ""; int status = 0; long written = 0;
+        string method = "GET";
+        Dictionary<string, string> headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        byte[] body = new byte[0];
         bool abort = false;
         try
         {
@@ -142,6 +150,7 @@ public static class ProbeServer
                 string[] lines = head.Split(new string[] { "\r\n" }, StringSplitOptions.None);
                 string[] requestLine = lines[0].Split(' ');
                 if (requestLine.Length < 2) return;
+                method = requestLine[0].ToUpperInvariant();
                 path = requestLine[1];
                 int query = path.IndexOf('?');
                 if (query >= 0) path = path.Substring(0, query);
@@ -149,20 +158,63 @@ public static class ProbeServer
                 {
                     int colon = lines[i].IndexOf(':');
                     if (colon <= 0) continue;
-                    if (string.Equals(lines[i].Substring(0, colon).Trim(), "Range", StringComparison.OrdinalIgnoreCase))
-                        rangeHeader = lines[i].Substring(colon + 1).Trim();
+                    string name = lines[i].Substring(0, colon).Trim();
+                    string value = lines[i].Substring(colon + 1).Trim();
+                    headers[name] = value;
+                    if (string.Equals(name, "Range", StringComparison.OrdinalIgnoreCase))
+                        rangeHeader = value;
                 }
+                body = ReadBody(stream, headers);
                 Count(path);
-                status = Serve(stream, path, rangeHeader, out written, out abort);
+                status = Serve(stream, method, path, headers, body, rangeHeader, out written, out abort);
             }
         }
         catch (Exception ex)
         {
             status = status == 0 ? -1 : status;
-            Note(path, rangeHeader, status, written, "EX " + ex.GetType().Name);
+            Note(path, rangeHeader, status, written, "m=" + method + " EX " + ex.GetType().Name);
             return;
         }
-        Note(path, rangeHeader, status, written, abort ? "abort" : "");
+        Note(path, rangeHeader, status, written, "m=" + method + (abort ? " abort" : ""));
+    }
+
+    static byte[] ReadBody(NetworkStream stream, Dictionary<string, string> headers)
+    {
+        string lengthText;
+        if (!headers.TryGetValue("Content-Length", out lengthText)) return new byte[0];
+        int length;
+        if (!int.TryParse(lengthText, NumberStyles.Integer, CultureInfo.InvariantCulture, out length) || length <= 0)
+            return new byte[0];
+        if (length > 1024 * 1024) length = 1024 * 1024;
+        byte[] buffer = new byte[length];
+        int offset = 0;
+        while (offset < length)
+        {
+            int n = stream.Read(buffer, offset, length - offset);
+            if (n <= 0) break;
+            offset += n;
+        }
+        if (offset == length) return buffer;
+        byte[] partial = new byte[offset];
+        Buffer.BlockCopy(buffer, 0, partial, 0, offset);
+        return partial;
+    }
+
+    static string HeaderOf(Dictionary<string, string> headers, string name)
+    {
+        string value;
+        return headers.TryGetValue(name, out value) ? value : null;
+    }
+
+    static string Sha1Hex(byte[] data)
+    {
+        using (SHA1 sha = SHA1.Create())
+        {
+            byte[] hash = sha.ComputeHash(data == null ? new byte[0] : data);
+            StringBuilder sb = new StringBuilder(hash.Length * 2);
+            foreach (byte b in hash) sb.Append(b.ToString("x2", CultureInfo.InvariantCulture));
+            return sb.ToString();
+        }
     }
 
     static string ReadHead(NetworkStream stream)
@@ -212,7 +264,7 @@ public static class ProbeServer
         return start;
     }
 
-    static int Serve(NetworkStream stream, string path, string rangeHeader, out long written, out bool abort)
+    static int Serve(NetworkStream stream, string method, string path, Dictionary<string, string> headers, byte[] body, string rangeHeader, out long written, out bool abort)
     {
         written = 0; abort = false;
         string kind = Segment(path, 0).ToLowerInvariant();
@@ -234,6 +286,45 @@ public static class ProbeServer
                 return 200;
             case "404":
                 return WriteText(stream, "not found", out written, 404);
+            case "auth":
+            {
+                long size = SegmentLong(path, 2, 4096);
+                if (!string.Equals(HeaderOf(headers, "Authorization"), "Bearer " + token, StringComparison.Ordinal))
+                    return WriteText(stream, "auth-required", out written, 403);
+                if (rangeStart >= 0)
+                    return WriteBytes(stream, Pattern(size, token), true, rangeStart, out written, 206);
+                return WriteBytes(stream, Pattern(size, token), false, 0, out written, 200);
+            }
+            case "authboth":
+            {
+                long size = SegmentLong(path, 2, 4096);
+                if (!string.Equals(HeaderOf(headers, "Authorization"), "Bearer " + token, StringComparison.Ordinal)
+                    || !string.Equals(HeaderOf(headers, "X-Probe"), token, StringComparison.Ordinal))
+                    return WriteText(stream, "auth-both-required", out written, 403);
+                return WriteBytes(stream, Pattern(size, token), false, 0, out written, 200);
+            }
+            case "post":
+            {
+                if (!string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase))
+                    return WriteText(stream, "method=" + method, out written, 405);
+                string auth = HeaderOf(headers, "Authorization");
+                string text = "post-ok token=" + token + " len=" + body.Length.ToString(CultureInfo.InvariantCulture)
+                    + " sha1=" + Sha1Hex(body) + " auth=" + (auth == null ? "-" : auth);
+                return WriteText(stream, text, out written);
+            }
+            case "redirectother":
+            {
+                long size = SegmentLong(path, 2, 4096);
+                StringBuilder redirect = new StringBuilder();
+                redirect.Append("HTTP/1.1 302 Found\r\n");
+                redirect.Append("Location: http://localhost:").Append(Port.ToString(CultureInfo.InvariantCulture))
+                        .Append("/auth/").Append(token).Append("/").Append(size.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+                redirect.Append("Content-Length: 0\r\nConnection: close\r\n\r\n");
+                byte[] headBytes = Encoding.ASCII.GetBytes(redirect.ToString());
+                stream.Write(headBytes, 0, headBytes.Length);
+                stream.Flush();
+                return 302;
+            }
             case "wrong":
             {
                 long wrongSize = SegmentLong(path, 2, KiB);
@@ -320,10 +411,24 @@ public static class ProbeServer
     }
 
     // ---------- 响应写入 ----------
+    static string StatusText(int status)
+    {
+        switch (status)
+        {
+            case 200: return " OK";
+            case 206: return " Partial Content";
+            case 302: return " Found";
+            case 403: return " Forbidden";
+            case 404: return " Not Found";
+            case 405: return " Method Not Allowed";
+            default: return " OK";
+        }
+    }
+
     static void WriteHead(NetworkStream stream, int status, long length, bool range, long rangeStart, out long written)
     {
         StringBuilder sb = new StringBuilder();
-        sb.Append("HTTP/1.1 ").Append(status.ToString(CultureInfo.InvariantCulture)).Append(status == 206 ? " Partial Content" : (status == 404 ? " Not Found" : " OK")).Append("\r\n");
+        sb.Append("HTTP/1.1 ").Append(status.ToString(CultureInfo.InvariantCulture)).Append(StatusText(status)).Append("\r\n");
         sb.Append("Content-Type: text/plain; charset=utf-8\r\n");
         sb.Append("Accept-Ranges: bytes\r\n");
         sb.Append("Content-Length: ").Append(length.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
@@ -345,7 +450,7 @@ public static class ProbeServer
         long length = body.Length - start;
 
         StringBuilder sb = new StringBuilder();
-        sb.Append("HTTP/1.1 ").Append(status.ToString(CultureInfo.InvariantCulture)).Append(status == 206 ? " Partial Content" : " OK").Append("\r\n");
+        sb.Append("HTTP/1.1 ").Append(status.ToString(CultureInfo.InvariantCulture)).Append(StatusText(status)).Append("\r\n");
         sb.Append("Content-Type: text/plain; charset=utf-8\r\n");
         sb.Append("Accept-Ranges: bytes\r\n");
         sb.Append("Content-Length: ").Append(length.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
@@ -587,7 +692,26 @@ function Test-ProbeServer {
         catch { $stallTimedOut = $true }
         Add-Result 'stall:timeout' $stallTimedOut 'reader cancelled'
 
-        # 8) 统计可读且计数在累加
+        # 9) 自定义请求头：没头 403、带头 200
+        $resp = $client.GetAsync("$base/auth/hdr/2048").GetAwaiter().GetResult()
+        Add-Result 'auth:403' ($resp.StatusCode -eq 403) ("status=$([int]$resp.StatusCode)")
+        $authRequest = New-Object System.Net.Http.HttpRequestMessage ([System.Net.Http.HttpMethod]::Get), "$base/auth/hdr/2048"
+        $authRequest.Headers.TryAddWithoutValidation('Authorization', 'Bearer hdr') | Out-Null
+        $resp = $client.SendAsync($authRequest).GetAwaiter().GetResult()
+        $body = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+        Add-Result 'auth:200' ($resp.StatusCode -eq 200 -and $body.Length -eq 2048) ("status=$([int]$resp.StatusCode) len=$($body.Length)")
+
+        # 10) POST 正文与 SHA-1 回显
+        $content = New-Object System.Net.Http.StringContent ('abc', [Text.Encoding]::UTF8, 'text/plain')
+        $resp = $client.PostAsync("$base/post/p1", $content).GetAwaiter().GetResult()
+        $postText = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        Add-Result 'post:sha1' ($postText -like '*sha1=a9993e364706816aba3e25717850c26c9cd0d89d*') $postText
+
+        # 11) 换主机重定向：跟到 localhost 后没有 Authorization，应 403
+        $resp = $client.GetAsync("$base/redirectother/rd/1024").GetAwaiter().GetResult()
+        Add-Result 'redirectother:403' ($resp.StatusCode -eq 403) ("status=$([int]$resp.StatusCode)")
+
+        # 12) 统计可读且计数在累加
         $stats = $client.GetStringAsync("$base/_stats").GetAwaiter().GetResult() | ConvertFrom-Json
         $hits = 0
         foreach ($property in $stats.hits.PSObject.Properties) { if ($property.Name -eq '/ok/selftest') { $hits = [int]$property.Value } }

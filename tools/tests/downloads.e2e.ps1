@@ -8,7 +8,7 @@
       2. 把 tools\tests\download-probe 编成 DownloadProbe.dll，连同 plugin.json 一起装进
          一个全新的隔离启动器目录（<工作目录>\PCLHarness\Plugins\download-probe），
          并用 plugins.json 预置为「已启用」；
-      3. 启动真实的 PCL Harness.exe，等插件把 14 个场景跑完写进
+      3. 启动真实的 PCL Harness.exe，等插件把 22 个场景跑完写进
          <工作目录>\PCLHarness\Plugins\download-probe\data\report.json，逐条判定。
 
     隔离目录必须放在真实磁盘上：启动器在 Application.xaml.vb 里检查
@@ -184,7 +184,10 @@ try {
         $expected = @('instance-selected', 'single', 'alt-404', 'alt-bad-content', 'all-fail-diagnostics',
             'max-3-attempts', 'limit-boundary', 'resume-droponce', 'resume-norange-restart',
             'resume-badtotal-restart', 'cancel-running', 'cancel-queued', 'read-timeout',
-            'rate-limit', 'parallel-4-vs-serial')
+            'rate-limit', 'parallel-4-vs-serial',
+            'headers-auth', 'headers-batch-merge', 'headers-rejected', 'headers-download',
+            'headers-download-denied', 'header-host-scope', 'http-post-body', 'http-head',
+            'http-method-reject')
         foreach ($name in $expected) {
             if (-not ($cases | Where-Object { $_.name -eq $name })) { Bad "缺少场景：$name" }
         }

@@ -4409,6 +4409,11 @@ Public Class PluginDownloadRequest
     ''' 主地址 404/410、确定性 4xx 或内容校验失败时换下一个源，不会对同一源重试。
     ''' </summary>
     Public Property AltUrls As List(Of String) = Nothing
+    ''' <summary>
+    ''' 可选的自定义请求头（3.10.13，例如 Authorization）。与 PluginDownloadOptions.Headers 合并，
+    ''' 同名时以这里为准；只发给 Url 所在的主机，换源到别的主机时不带。
+    ''' </summary>
+    Public Property Headers As Dictionary(Of String, String) = Nothing
 End Class
 
 ''' <summary>
@@ -4441,6 +4446,29 @@ Public Class PluginDownloadOptions
     ''' 同时下载的文件数（3.10.11；默认 1，可用范围 1–8）。大于 1 时一批文件并行下载，速度上限由整批共享。
     ''' </summary>
     Public Property MaxParallelDownloads As Integer = 1
+    ''' <summary>
+    ''' 整批文件共用的自定义请求头（3.10.13，例如 Authorization）。逐文件请求头会覆盖同名项；
+    ''' 只要带了自定义头就走逐源顺序下载器（旧的宿主下载器无法附加请求头）。
+    ''' </summary>
+    Public Property Headers As Dictionary(Of String, String) = Nothing
+End Class
+
+''' <summary>
+''' 单次 HTTP 请求的可选参数（3.10.13）。HttpGetString / HttpDownload / HttpDownloadResult 用它
+''' 带自定义请求头与请求方法。
+''' <para>Method 支持 GET / HEAD / POST，Body 只在 POST 时发送。请求头最多 20 个，名称 64 字符、
+''' 值 1024 字符以内；Host / Content-Length / Range / Connection 等报文框架字段由宿主管理，不允许插件指定。
+''' 自定义头只发给 Url 所在的主机：重定向或换源到其他主机时会自动去掉，避免把凭据带给第三方。</para>
+''' </summary>
+Public Class PluginHttpOptions
+    ''' <summary>自定义请求头（名称 → 值）；Nothing 表示不附加。</summary>
+    Public Property Headers As Dictionary(Of String, String) = Nothing
+    ''' <summary>请求方法：GET（默认）/ HEAD / POST，大小写不敏感。</summary>
+    Public Property Method As String = "GET"
+    ''' <summary>POST 的请求体（UTF-8 文本）；GET / HEAD 时忽略。</summary>
+    Public Property Body As String = Nothing
+    ''' <summary>POST 的 Content-Type；默认 application/x-www-form-urlencoded; charset=utf-8。</summary>
+    Public Property ContentType As String = "application/x-www-form-urlencoded; charset=utf-8"
 End Class
 
 ''' <summary>
@@ -5299,6 +5327,108 @@ Public Class PluginHost
         Return Math.Min(600000, Math.Max(1000, Value))
     End Function
 
+    ''' <summary>3.10.13：自定义请求头的数量与长度上限。</summary>
+    Private Const MaxPluginHeaderCount As Integer = 20
+    Private Const MaxPluginHeaderNameLength As Integer = 64
+    Private Const MaxPluginHeaderValueLength As Integer = 1024
+
+    ''' <summary>
+    ''' 3.10.13：不允许插件设置的请求头——Range 由续传掌控，其余是报文框架字段，
+    ''' 交给调用方改会让宿主的长度/连接语义失效。
+    ''' </summary>
+    Private Shared ReadOnly BlockedRequestHeaders As New HashSet(Of String)(
+        New String() {"host", "content-length", "connection", "transfer-encoding", "range", "if-range",
+         "expect", "proxy-connection", "upgrade", "te", "trailer", "keep-alive"},
+        StringComparer.OrdinalIgnoreCase)
+
+    ''' <summary>3.10.13：只接受 GET / HEAD / POST（大小写不敏感），空值按 GET。</summary>
+    Private Function NormalizeHttpMethod(Method As String) As String
+        Dim M = If(Method, "").Trim().ToUpperInvariant()
+        If M.Length = 0 Then Return "GET"
+        If M = "GET" OrElse M = "HEAD" OrElse M = "POST" Then Return M
+        Throw New ArgumentException("PluginHttpOptions.Method 只支持 GET / HEAD / POST，收到：" & Method)
+    End Function
+
+    ''' <summary>
+    ''' 3.10.13：校验并复制自定义请求头，不合法直接抛 ArgumentException
+    ''' （批量下载里转成逐条的 Denied 结果）。返回值是大小写不敏感的新字典，
+    ''' 下载过程中调用方改原表也不会影响已排队的请求。
+    ''' </summary>
+    Private Function NormalizePluginHeaders(Headers As Dictionary(Of String, String), CallerName As String) As Dictionary(Of String, String)
+        If Headers Is Nothing OrElse Headers.Count = 0 Then Return Nothing
+        If Headers.Count > MaxPluginHeaderCount Then
+            Throw New ArgumentException($"{CallerName}：自定义请求头最多 {MaxPluginHeaderCount} 个，当前 {Headers.Count} 个")
+        End If
+        Dim Result As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
+        For Each Pair In Headers
+            Dim Name = If(Pair.Key, "").Trim()
+            Dim Value = If(Pair.Value, "").Trim()
+            If Name.Length = 0 Then Throw New ArgumentException(CallerName & "：请求头名称不能为空")
+            If Name.Length > MaxPluginHeaderNameLength Then
+                Throw New ArgumentException($"{CallerName}：请求头名称超过 {MaxPluginHeaderNameLength} 字符：{Name}")
+            End If
+            If Value.Length > MaxPluginHeaderValueLength Then
+                Throw New ArgumentException($"{CallerName}：请求头 {Name} 的值超过 {MaxPluginHeaderValueLength} 字符")
+            End If
+            If Name.Any(Function(C) C <= " "c OrElse C >= ChrW(127) OrElse C = ":"c) Then
+                Throw New ArgumentException($"{CallerName}：请求头名称含非法字符：{Name}")
+            End If
+            'CR/LF 能把一段值拆成额外的头（请求拆分），一律拒绝
+            If Value.Contains(vbCr) OrElse Value.Contains(vbLf) Then
+                Throw New ArgumentException($"{CallerName}：请求头 {Name} 的值含换行")
+            End If
+            If BlockedRequestHeaders.Contains(Name) Then
+                Throw New ArgumentException($"{CallerName}：请求头 {Name} 由宿主管理，不能由插件指定")
+            End If
+            Result(Name) = Value
+        Next
+        Return Result
+    End Function
+
+    ''' <summary>3.10.13：合并批次级与逐文件请求头，同名时逐文件优先。</summary>
+    Private Function MergePluginHeaders(BatchHeaders As Dictionary(Of String, String), ItemHeaders As Dictionary(Of String, String)) As Dictionary(Of String, String)
+        If BatchHeaders Is Nothing Then Return ItemHeaders
+        If ItemHeaders Is Nothing Then Return BatchHeaders
+        Dim Merged As New Dictionary(Of String, String)(BatchHeaders, StringComparer.OrdinalIgnoreCase)
+        For Each Pair In ItemHeaders
+            Merged(Pair.Key) = Pair.Value
+        Next
+        Return Merged
+    End Function
+
+    ''' <summary>
+    ''' 3.10.13：把自定义头写进请求。.NET Framework 的一批受限头不能走 Headers 集合，
+    ''' 逐个映射到对应属性；映射失败只记一条说明，不让整次请求失败。
+    ''' </summary>
+    Private Sub ApplyPluginHeaders(Request As Net.HttpWebRequest, Headers As Dictionary(Of String, String), Notes As List(Of String))
+        For Each Pair In Headers
+            Dim Name = Pair.Key
+            Dim Value = Pair.Value
+            Try
+                Select Case Name.ToLowerInvariant()
+                    Case "accept"
+                        Request.Accept = Value
+                    Case "referer"
+                        Request.Referer = Value
+                    Case "user-agent"
+                        Request.UserAgent = Value
+                    Case "content-type"
+                        Request.ContentType = Value
+                    Case "if-modified-since"
+                        Dim Parsed As Date
+                        If Date.TryParse(Value, Parsed) Then Request.IfModifiedSince = Parsed
+                    Case "date"
+                        Dim Parsed As Date
+                        If Date.TryParse(Value, Parsed) Then Request.Date = Parsed
+                    Case Else
+                        Request.Headers(Name) = Value
+                End Select
+            Catch ex As Exception
+                If Notes IsNot Nothing Then Notes.Add($"忽略请求头 {Name}：{ex.GetBaseException().Message}")
+            End Try
+        Next
+    End Sub
+
     ''' <summary>3.10.3 新下载路径里一个待下载文件的计划（内部）。</summary>
     Private Class PluginDownloadPlan
         Public Result As PluginDownloadItemResult
@@ -5316,6 +5446,10 @@ Public Class PluginHost
         Public UseResume As Boolean
         ''' <summary>3.10.7：续传时临时文件里已有的字节数（已计入本次调用预算）。</summary>
         Public ResumeBytes As Long
+        ''' <summary>3.10.13：本条文件要附加的请求头（批次头与逐文件头合并后）；Nothing 表示不附加。</summary>
+        Public Headers As Dictionary(Of String, String) = Nothing
+        ''' <summary>3.10.13：请求头只发给这个主机（主下载地址的主机）；换源到别的主机不带。</summary>
+        Public HeaderHost As String = ""
     End Class
 
 
@@ -5451,8 +5585,10 @@ Public Class PluginHost
         End If
         '3.10.7：启用 Resume 时必须走顺序下载器（要掌握临时文件、Range 与逐文件取消）；否则沿用 3.10.3 的判定——
         '只有真的出现可用备用源才走逐源顺序下载，单 URL 仍然完全沿用 3.10.2 的宿主下载器。
+        '3.10.13：带自定义请求头的批次必须走顺序下载器——旧的宿主下载器无法附加请求头。
         Dim UseSequential As Boolean = Opts.[Resume] OrElse Plans.Any(Function(p) p.Sources.Count > 1) OrElse
-            Opts.ConnectTimeoutMs <> 15000 OrElse Opts.ReadTimeoutMs <> 15000 OrElse Opts.MaxBytesPerSecond > 0 OrElse Opts.MaxParallelDownloads > 1
+            Opts.ConnectTimeoutMs <> 15000 OrElse Opts.ReadTimeoutMs <> 15000 OrElse Opts.MaxBytesPerSecond > 0 OrElse Opts.MaxParallelDownloads > 1 OrElse
+            (Opts.Headers IsNot Nothing AndAlso Opts.Headers.Count > 0) OrElse Plans.Any(Function(p) p.Headers IsNot Nothing)
         If Not UseSequential Then
             Dim Accepted As New List(Of NetFile)
             Dim Map As New Dictionary(Of String, PluginDownloadItemResult)(StringComparer.OrdinalIgnoreCase)
@@ -5491,12 +5627,23 @@ Public Class PluginHost
     Private Function BuildDownloadPlans(Files As List(Of PluginDownloadRequest), Opts As PluginDownloadOptions, EffectiveLimit As Long, LimitError As String, Results As List(Of PluginDownloadItemResult)) As List(Of PluginDownloadPlan)
         Dim Plans As New List(Of PluginDownloadPlan)
         Dim TotalBytes As Long = 0
+        '3.10.13：批次级请求头先校验一次，不合法时整批 Denied（不会发出任何请求）
+        Dim BatchHeaders As Dictionary(Of String, String) = Nothing
+        Dim BatchHeaderError As String = Nothing
+        Try
+            BatchHeaders = NormalizePluginHeaders(Opts.Headers, "DownloadFiles")
+        Catch ex As ArgumentException
+            BatchHeaderError = ex.Message
+        End Try
         For Each Item In Files
             If Item Is Nothing Then Continue For
             Dim R As New PluginDownloadItemResult With {.Url = If(Item.Url, ""), .RelativePath = If(Item.RelativePath, ""), .Status = "Denied"}
             Results.Add(R)
             If LimitError IsNot Nothing Then
                 R.Status = "TooLarge" : R.Message = LimitError : Continue For
+            End If
+            If BatchHeaderError IsNot Nothing Then
+                R.Message = "请求头不合法：" & BatchHeaderError : Continue For
             End If
             If String.IsNullOrWhiteSpace(Item.Url) Then
                 R.Message = "下载地址为空" : Continue For
@@ -5515,7 +5662,19 @@ Public Class PluginHost
             Catch ex As Exception
                 R.Message = ex.Message : Continue For
             End Try
-            Dim Plan As New PluginDownloadPlan With {.Result = R, .Target = Target, .Sha1 = If(Item.Sha1, "").Trim(), .DeclaredSize = Math.Max(0L, Item.Size)}
+            '3.10.13：逐文件请求头与批次头合并（逐文件优先），不合法整条 Denied
+            Dim MergedHeaders As Dictionary(Of String, String) = BatchHeaders
+            Try
+                MergedHeaders = MergePluginHeaders(BatchHeaders, NormalizePluginHeaders(Item.Headers, "DownloadFiles"))
+            Catch ex As ArgumentException
+                R.Message = "请求头不合法：" & ex.Message : Continue For
+            End Try
+            Dim PrimaryHost As String = ""
+            Try
+                PrimaryHost = New Uri(Item.Url.Trim()).Host
+            Catch
+            End Try
+            Dim Plan As New PluginDownloadPlan With {.Result = R, .Target = Target, .Sha1 = If(Item.Sha1, "").Trim(), .DeclaredSize = Math.Max(0L, Item.Size), .Headers = MergedHeaders, .HeaderHost = PrimaryHost}
             Plan.Sources.Add(Item.Url.Trim())
             'AltUrls 只在给了 SHA-1 时生效（没有校验就无法判断换源后的内容是否同一份文件）；顺序固定为 Url 之后。
             If Item.AltUrls IsNot Nothing AndAlso Not String.IsNullOrWhiteSpace(Plan.Sha1) Then
@@ -5920,6 +6079,11 @@ Public Class PluginHost
                 Existing = 0
             End If
             Dim WantsRange As Boolean = UseResume AndAlso Existing > 0 AndAlso Plan.DeclaredSize > 0 AndAlso Existing < Plan.DeclaredSize
+            '3.10.13：本条文件的自定义请求头（只发给 Plan.HeaderHost，换源到别的主机时由 OpenHttp 去掉）
+            Dim SourceOptions As PluginHttpOptions = Nothing
+            If Plan.Headers IsNot Nothing AndAlso Plan.Headers.Count > 0 Then
+                SourceOptions = New PluginHttpOptions With {.Method = "GET", .Headers = Plan.Headers}
+            End If
             '最多两次请求：第一次可能带 Range；200/416/Content-Range 对不上时退回不带 Range 的整份请求
             For TransportTry As Integer = 1 To 2
                 Try
@@ -5932,7 +6096,7 @@ Public Class PluginHost
                                 End Try
                             End If
                             If Batch IsNot Nothing Then Batch.SetAbort(Target, Sub() Request.Abort())
-                        End Sub, Opts.ConnectTimeoutMs, Opts.ReadTimeoutMs)
+                        End Sub, Opts.ConnectTimeoutMs, Opts.ReadTimeoutMs, SourceOptions, Plan.HeaderHost, Plan.Notes)
                 Catch ex As Net.WebException
                     Dim RequestCode As Integer = 0
                     Try
@@ -6450,9 +6614,27 @@ Public Class PluginHost
 
     ''' <summary>
     ''' 按允许列表逐跳校验重定向（v7.4，安全审计 V4）。最多 5 跳，每一跳都重新校验主机。
+    ''' 3.10.13：可带自定义请求头与请求方法；请求头只在 HeaderHost 上发送，跨主机跳转时自动去掉。
     ''' </summary>
-    Private Function OpenHttp(Url As String, Optional OnRequest As Action(Of Net.HttpWebRequest) = Nothing, Optional TimeoutMs As Integer = 15000, Optional ReadTimeoutMs As Integer = 15000) As Net.HttpWebResponse
+    Private Function OpenHttp(Url As String, Optional OnRequest As Action(Of Net.HttpWebRequest) = Nothing, Optional TimeoutMs As Integer = 15000, Optional ReadTimeoutMs As Integer = 15000, Optional RequestOptions As PluginHttpOptions = Nothing, Optional HeaderHost As String = Nothing, Optional Notes As List(Of String) = Nothing) As Net.HttpWebResponse
         Dim Current = Url
+        Dim Method As String = "GET"
+        Dim Body As Byte() = Nothing
+        Dim BodyType As String = Nothing
+        If RequestOptions IsNot Nothing Then
+            Method = NormalizeHttpMethod(RequestOptions.Method)
+            If Method = "POST" Then
+                Body = Encoding.UTF8.GetBytes(If(RequestOptions.Body, ""))
+                BodyType = If(String.IsNullOrWhiteSpace(RequestOptions.ContentType), "application/x-www-form-urlencoded; charset=utf-8", RequestOptions.ContentType.Trim())
+                '3.10.13：插件在请求头里显式给了 Content-Type 时以它为准
+                If RequestOptions.Headers IsNot Nothing Then
+                    For Each Pair In RequestOptions.Headers
+                        If String.Equals(Pair.Key, "Content-Type", StringComparison.OrdinalIgnoreCase) AndAlso Not String.IsNullOrWhiteSpace(Pair.Value) Then BodyType = Pair.Value.Trim()
+                    Next
+                End If
+            End If
+        End If
+        Dim HostToTrust As String = If(String.IsNullOrEmpty(HeaderHost), New Uri(Url).Host, HeaderHost)
         For Hop As Integer = 1 To 5
             EnsureHostAllowed(Info, Current)
             Dim Request = CType(Net.WebRequest.Create(Current), Net.HttpWebRequest)
@@ -6460,11 +6642,27 @@ Public Class PluginHost
             Request.Timeout = NormalizeTimeoutMs(TimeoutMs)
             Request.ReadWriteTimeout = NormalizeTimeoutMs(ReadTimeoutMs)
             Request.UserAgent = "PCLHarness-Plugin/" & ApiVersionUi
+            Request.Method = Method
+            If RequestOptions IsNot Nothing AndAlso RequestOptions.Headers IsNot Nothing Then
+                Dim HopHost As String = New Uri(Current).Host
+                If String.Equals(HopHost, HostToTrust, StringComparison.OrdinalIgnoreCase) Then
+                    ApplyPluginHeaders(Request, RequestOptions.Headers, Notes)
+                ElseIf Notes IsNot Nothing Then
+                    Notes.Add($"自定义请求头未发送到 {HopHost}：与 {HostToTrust} 不是同一主机")
+                End If
+            End If
             If OnRequest IsNot Nothing Then
                 Try
                     OnRequest(Request)
                 Catch
                 End Try
+            End If
+            If Body IsNot Nothing Then
+                Request.ContentType = BodyType
+                Request.ContentLength = Body.Length
+                Using ReqStream = Request.GetRequestStream()
+                    ReqStream.Write(Body, 0, Body.Length)
+                End Using
             End If
             Dim Response = CType(Request.GetResponse(), Net.HttpWebResponse)
             Dim Code = CInt(Response.StatusCode)
@@ -6473,6 +6671,10 @@ Public Class PluginHost
                 Response.Dispose()
                 If String.IsNullOrWhiteSpace(Location) Then Throw New IO.IOException("重定向响应缺少 Location：" & Current)
                 Current = New Uri(New Uri(Current), Location).AbsoluteUri
+                '303 一律改用 GET；301/302 收到 POST 也按浏览器习惯降级为 GET，请求体不重发
+                If Code = 303 OrElse ((Code = 301 OrElse Code = 302) AndAlso Method = "POST") Then
+                    Method = "GET" : Body = Nothing : BodyType = Nothing
+                End If
                 Continue For
             End If
             Return Response
@@ -6482,23 +6684,49 @@ Public Class PluginHost
 
     ''' <summary>发起一个 GET 请求并返回文本（需要 net 权限，最多读取 8 MiB）。</summary>
     Public Function HttpGetString(Url As String) As String
+        Return HttpGetString(Url, Nothing)
+    End Function
+
+    ''' <summary>
+    ''' 发起一次 HTTP 请求并返回文本（需要 net 权限，最多读取 8 MiB）。
+    ''' 3.10.13：可带自定义请求头、改为 HEAD 或 POST（POST 用 Options.Body，Content-Type 默认表单）。
+    ''' 请求头只发给 Url 所在的主机，重定向到别的主机时不会带过去。
+    ''' </summary>
+    Public Function HttpGetString(Url As String, Options As PluginHttpOptions) As String
         If Not Info.HasPermission("net") Then Throw New UnauthorizedAccessException("插件 " & Info.DisplayName & " 没有 net 权限")
-        Using Response = OpenHttp(Url)
-            Using Reader As New IO.StreamReader(Response.GetResponseStream(), Encoding.UTF8)
-                Dim Buffer(8191) As Char
-                Dim Builder As New Text.StringBuilder()
-                Dim Total As Long = 0
-                While True
-                    Dim Read = Reader.Read(Buffer, 0, Buffer.Length)
-                    If Read <= 0 Then Exit While
-                    Builder.Append(Buffer, 0, Read)
-                    Total += Read
-                    'v7.4（安全审计 V4）：没有上限的 ReadToEnd 会被超大响应拖垮内存
-                    If Total > 8L * 1024 * 1024 Then Throw New IO.IOException("响应超过 8 MB 上限，已中止")
-                End While
-                Return Builder.ToString()
+        '3.10.13：先校验请求头，不合法的调用直接失败，不发出半个请求
+        Dim RequestOptions As PluginHttpOptions = Nothing
+        If Options IsNot Nothing Then
+            RequestOptions = New PluginHttpOptions With {
+                .Method = NormalizeHttpMethod(Options.Method),
+                .Headers = NormalizePluginHeaders(Options.Headers, "HttpGetString"),
+                .Body = Options.Body,
+                .ContentType = Options.ContentType
+            }
+        End If
+        Dim Notes As New List(Of String)
+        Try
+            Using Response = OpenHttp(Url, Nothing, 15000, 15000, RequestOptions, Nothing, Notes)
+                Using Reader As New IO.StreamReader(Response.GetResponseStream(), Encoding.UTF8)
+                    Dim Buffer(8191) As Char
+                    Dim Builder As New Text.StringBuilder()
+                    Dim Total As Long = 0
+                    While True
+                        Dim Read = Reader.Read(Buffer, 0, Buffer.Length)
+                        If Read <= 0 Then Exit While
+                        Builder.Append(Buffer, 0, Read)
+                        Total += Read
+                        'v7.4（安全审计 V4）：没有上限的 ReadToEnd 会被超大响应拖垮内存
+                        If Total > 8L * 1024 * 1024 Then Throw New IO.IOException("响应超过 8 MB 上限，已中止")
+                    End While
+                    Return Builder.ToString()
+                End Using
             End Using
-        End Using
+        Finally
+            For Each Note In Notes
+                Info.AddEvent(Note)
+            Next
+        End Try
     End Function
 
     ''' <summary>下载到本地文件（需要 net + files 权限），成功返回 True。</summary>
@@ -6525,11 +6753,37 @@ Public Class PluginHost
         Return HttpDownloadResult(Url, LocalPath) = PluginDownloadResult.Ok
     End Function
 
-    ''' <summary>下载并返回结果分类（需要 net + files 权限）；失败会删除半截文件（v7.5，安全审计 3.8 R9）。</summary>
+    ''' <summary>3.10.13：带自定义请求头的单文件下载（只有 GET）。</summary>
+    Public Function HttpDownload(Url As String, LocalPath As String, Options As PluginHttpOptions) As Boolean
+        Return HttpDownloadResult(Url, LocalPath, Options) = PluginDownloadResult.Ok
+    End Function
+
     ''' <summary>下载并返回结果分类（需要 net + files 权限）；失败会删除半截文件（v7.5，安全审计 3.8 R9）。</summary>
     Public Function HttpDownloadResult(Url As String, LocalPath As String) As PluginDownloadResult
+        Return HttpDownloadResult(Url, LocalPath, Nothing)
+    End Function
+
+    ''' <summary>
+    ''' 下载并返回结果分类（需要 net + files 权限）；失败会删除半截文件（v7.5，安全审计 3.8 R9）。
+    ''' 3.10.13：可带自定义请求头；方法与路径校验失败会返回 Failed，不会留下半截文件。
+    ''' </summary>
+    Public Function HttpDownloadResult(Url As String, LocalPath As String, Options As PluginHttpOptions) As PluginDownloadResult
         'v7.5（安全审计 3.8 R9）：按「授权 → 主机 → 路径」分段判定，异常类型就能区分原因，不必猜消息
         If Not Info.HasPermission("net") Then Return PluginDownloadResult.NotPermitted
+        '3.10.13：单文件下载只接受 GET——HEAD 会写出空文件，POST 与「下载到本地」的语义不符
+        Dim RequestOptions As PluginHttpOptions = Nothing
+        If Options IsNot Nothing Then
+            Try
+                If NormalizeHttpMethod(Options.Method) <> "GET" Then
+                    Info.AddEvent("HttpDownload 被拒绝（方法）：只支持 GET，收到 " & Options.Method)
+                    Return PluginDownloadResult.Failed
+                End If
+                RequestOptions = New PluginHttpOptions With {.Method = "GET", .Headers = NormalizePluginHeaders(Options.Headers, "HttpDownload")}
+            Catch ex As ArgumentException
+                Info.AddEvent("HttpDownload 被拒绝（请求头）：" & ex.Message)
+                Return PluginDownloadResult.Failed
+            End Try
+        End If
         Try
             EnsureHostAllowed(Info, Url)
         Catch ex As UnauthorizedAccessException
@@ -6544,7 +6798,7 @@ Public Class PluginHost
         End Try
         Try
             IO.Directory.CreateDirectory(IO.Path.GetDirectoryName(IO.Path.GetFullPath(LocalPath)))
-            Using Response = OpenHttp(Url)
+            Using Response = OpenHttp(Url, Nothing, 15000, 15000, RequestOptions)
                 Using Input = Response.GetResponseStream()
                     Using Output As New IO.FileStream(LocalPath, IO.FileMode.Create, IO.FileAccess.Write, IO.FileShare.None)
                         Dim Buffer(81919) As Byte

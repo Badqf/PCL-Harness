@@ -40,7 +40,6 @@
 
 | 优先级 | 能力 | 说明 / 影响 |
 | --- | --- | --- |
-| P2 | 自定义请求头 / 请求方法 | 目前只支持 GET，不能带鉴权头或 POST |
 | P2 | 下载到实例以外的目录 | 路径围栏只允许实例内；需要新的授权模型（例如显式目录授权） |
 | P2 | 可选文件选择接口（v9 整合包） | 现在静默安装一律跳过可选文件，只能读 `OptionalCount` |
 | P3 | 安装到已有实例 / 整合包升级 | 现在只能新建实例，没有版本更新流程 |
@@ -54,4 +53,5 @@
 - P1 每文件级取消 —— 3.10.7 实现（`PluginTaskHandle.CancelFile`）。
 - P1 下载并发数 / 限速控制 —— 3.10.11 实现（`MaxParallelDownloads` 1–8、`MaxBytesPerSecond` 整批共享）。
 - P2 断点续传 —— 3.10.7 实现（`PluginDownloadOptions.Resume`）。
+- P2 自定义请求头 / 请求方法 —— 3.10.13 实现：`PluginHttpOptions`（`Headers` / `Method` / `Body` / `ContentType`）覆盖 `HttpGetString` / `HttpDownload` / `HttpDownloadResult`；批量下载另有 `PluginDownloadOptions.Headers` 与 `PluginDownloadRequest.Headers`。自定义头只在同一主机发送（重定向/换源跨主机时去掉），`Range`、`Host`、`Content-Length` 等框架字段仍由宿主管理。
 - P4 `PluginModpackInfo.Format` / `Loader` 注释与实际值统一 —— 自 API v9 起两者返回的就是小写标识（`curseforge` / `modrinth` / `forge` / `fabric` / `quilt` / 空），代码注释也已按小写写，口径一致，无剩余待办。

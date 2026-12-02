@@ -76,6 +76,14 @@ Public Class DownloadProbePlugin
             Guard("read-timeout", AddressOf CaseTimeout)
             Guard("rate-limit", AddressOf CaseRateLimit)
             Guard("parallel-4-vs-serial", AddressOf CaseParallel)
+            Guard("headers-auth", AddressOf CaseHeadersAuth)
+            Guard("headers-batch-merge", AddressOf CaseHeadersMerge)
+            Guard("headers-rejected", AddressOf CaseHeadersRejected)
+            Guard("headers-download", AddressOf CaseHeadersDownload)
+            Guard("header-host-scope", AddressOf CaseHeaderHostScope)
+            Guard("http-post-body", AddressOf CaseHttpPost)
+            Guard("http-head", AddressOf CaseHttpHead)
+            Guard("http-method-reject", AddressOf CaseHttpMethodReject)
         Catch ex As Exception
             Record("probe-harness", False, "探针本身异常：" & ex.ToString())
         Finally
@@ -311,6 +319,131 @@ Public Class DownloadProbePlugin
         Return Stat
     End Function
 
+    ' ---------- 场景 15–22：自定义请求头与方法（3.10.13） ----------
+
+    ''' <summary>同一鉴权路由：不带头发 403，带批次级 Authorization 头成功。</summary>
+    Private Sub CaseHeadersAuth()
+        Dim Rel = "probe\headers\auth.bin", Token = "hdr-auth", Size = 4096L
+        Dim Url = BaseUrl & "/auth/" & Token & "/" & Size
+        Dim Sha = Sha1Hex(Pattern(Size, Token))
+
+        Dim Denied = Find(Batch(One(Req(Url, Rel, Sha, Size)), New PluginDownloadOptions()), Rel)
+        Dim Allowed = Find(Batch(One(Req(Url, Rel, Sha, Size)),
+                                 New PluginDownloadOptions With {.Headers = Header("Authorization", "Bearer " & Token)}), Rel)
+        Check("headers-auth",
+              Denied IsNot Nothing AndAlso Denied.Status <> "Ok" AndAlso
+              Allowed IsNot Nothing AndAlso Allowed.Status = "Ok" AndAlso Allowed.Bytes = Size,
+              "无头=" & Desc(Denied) & " 带头=" & Desc(Allowed))
+    End Sub
+
+    ''' <summary>批次级头与逐文件头合并：两条鉴权都满足才成功。</summary>
+    Private Sub CaseHeadersMerge()
+        Dim Rel = "probe\headers\merge.bin", Token = "hdr-merge", Size = 3072L
+        Dim Url = BaseUrl & "/authboth/" & Token & "/" & Size
+        Dim Item = Req(Url, Rel, Sha1Hex(Pattern(Size, Token)), Size)
+        Item.Headers = Header("Authorization", "Bearer " & Token)
+        Dim Opts As New PluginDownloadOptions With {.Headers = Header("X-Probe", Token)}
+        Dim R = Find(Batch(One(Item), Opts), Rel)
+        Check("headers-batch-merge", R IsNot Nothing AndAlso R.Status = "Ok" AndAlso R.Bytes = Size, Desc(R))
+    End Sub
+
+    ''' <summary>框架字段、CR/LF 注入、超量头都在联网前被拒。</summary>
+    Private Sub CaseHeadersRejected()
+        Dim Token = "hdr-bad", Size = 1024L, Sha = Sha1Hex(Pattern(Size, Token))
+        Dim Url = BaseUrl & "/ok/" & Token & "/" & Size
+
+        Dim Range = Req(Url, "probe\headers\range.bin", Sha, Size)
+        Range.Headers = Header("Range", "bytes=0-8")
+        Dim Blocked = Find(Batch(One(Range), New PluginDownloadOptions()), "probe\headers\range.bin")
+
+        Dim Injection = Req(Url, "probe\headers\crlf.bin", Sha, Size)
+        Injection.Headers = Header("X-Trace", "a" & vbCrLf & "X-Evil: 1")
+        Dim Injected = Find(Batch(One(Injection), New PluginDownloadOptions()), "probe\headers\crlf.bin")
+
+        Dim Many As New Dictionary(Of String, String)
+        For I As Integer = 1 To 25
+            Many("X-H" & I) = "v"
+        Next
+        Dim Flood = Req(Url, "probe\headers\many.bin", Sha, Size)
+        Flood.Headers = Many
+        Dim Flooded = Find(Batch(One(Flood), New PluginDownloadOptions()), "probe\headers\many.bin")
+
+        Dim Ok = Blocked IsNot Nothing AndAlso Blocked.Status = "Denied" AndAlso Blocked.Message.Contains("请求头")
+        Ok = Ok AndAlso Injected IsNot Nothing AndAlso Injected.Status = "Denied" AndAlso Injected.Message.Contains("请求头")
+        Ok = Ok AndAlso Flooded IsNot Nothing AndAlso Flooded.Status = "Denied" AndAlso Flooded.Message.Contains("请求头")
+        Check("headers-rejected", Ok, "Range=" & Desc(Blocked) & " CRLF=" & Desc(Injected) & " 25头=" & Desc(Flooded))
+    End Sub
+
+    ''' <summary>HttpDownloadResult 的三个参数重载：直接带鉴权头下到插件数据目录。</summary>
+    Private Sub CaseHeadersDownload()
+        Dim Token = "hdr-dl", Size = 8192L
+        Dim Target = IO.Path.Combine(HostRef.DataFolder, "headers-download.bin")
+        Try
+            If IO.File.Exists(Target) Then IO.File.Delete(Target)
+        Catch
+        End Try
+        Dim Opts As New PluginHttpOptions With {.Headers = Header("Authorization", "Bearer " & Token)}
+        Dim Result = HostRef.HttpDownloadResult(BaseUrl & "/auth/" & Token & "/" & Size, Target, Opts)
+        Dim Length As Long = If(IO.File.Exists(Target), New IO.FileInfo(Target).Length, -1)
+        Dim Expected = Pattern(Size, Token)
+        Dim Same As Boolean = Length = Size AndAlso Sha1Hex(IO.File.ReadAllBytes(Target)) = Sha1Hex(Expected)
+        Check("headers-download", Result = PluginHost.PluginDownloadResult.Ok AndAlso Same,
+              "result=" & Result.ToString() & " len=" & Length.ToString())
+
+        Dim Missing = HostRef.HttpDownloadResult(BaseUrl & "/auth/" & Token & "/" & Size,
+                                                 IO.Path.Combine(HostRef.DataFolder, "headers-download-denied.bin"),
+                                                 New PluginHttpOptions())
+        Check("headers-download-denied", Missing = PluginHost.PluginDownloadResult.Failed,
+              "无头结果=" & Missing.ToString())
+    End Sub
+
+    ''' <summary>换主机跳转时自定义头不跟着走：127.0.0.1 → localhost 的鉴权路由应 403。</summary>
+    Private Sub CaseHeaderHostScope()
+        Dim Opts As New PluginHttpOptions With {.Headers = Header("Authorization", "Bearer hs")}
+        Dim Text As String = Nothing
+        Dim Failure As String = Nothing
+        Try
+            Text = HostRef.HttpGetString(BaseUrl & "/redirectother/hs/1024", Opts)
+        Catch ex As Exception
+            Failure = ex.GetBaseException().Message
+        End Try
+        Check("header-host-scope", Text Is Nothing AndAlso Failure IsNot Nothing,
+              If(Failure, "竟然成功：" & If(Text, "")))
+    End Sub
+
+    ''' <summary>POST 带正文：服务器回显正文长度与 SHA-1。</summary>
+    Private Sub CaseHttpPost()
+        Dim Token = "post-1"
+        Dim Opts As New PluginHttpOptions With {.Method = "POST", .Body = "abc", .ContentType = "text/plain; charset=utf-8"}
+        Dim Text = HostRef.HttpGetString(BaseUrl & "/post/" & Token, Opts)
+        Dim Want = "sha1=" & Sha1Hex(Encoding.UTF8.GetBytes("abc"))
+        Check("http-post-body", Text IsNot Nothing AndAlso Text.Contains(Want) AndAlso Text.Contains("len=3"),
+              "响应=" & If(Text, "<空>"))
+    End Sub
+
+    ''' <summary>HEAD 只取头部，正文为空且不抛异常。</summary>
+    Private Sub CaseHttpHead()
+        Dim Text As String = Nothing
+        Dim Failure As String = Nothing
+        Try
+            Text = HostRef.HttpGetString(BaseUrl & "/ok/head-1/4096", New PluginHttpOptions With {.Method = "HEAD"})
+        Catch ex As Exception
+            Failure = ex.GetBaseException().Message
+        End Try
+        Check("http-head", Failure Is Nothing AndAlso String.IsNullOrEmpty(Text), If(Failure, "body=" & If(Text, "")))
+    End Sub
+
+    ''' <summary>只允许 GET / HEAD / POST，其它方法在联网前抛 ArgumentException。</summary>
+    Private Sub CaseHttpMethodReject()
+        Dim Name As String = Nothing
+        Try
+            HostRef.HttpGetString(BaseUrl & "/ok/method-1/1024", New PluginHttpOptions With {.Method = "PUT"})
+        Catch ex As Exception
+            Name = ex.GetType().Name
+        End Try
+        Check("http-method-reject", Name = "ArgumentException", "异常=" & If(Name, "<没有异常>"))
+    End Sub
+
     ' ---------- 基础设施 ----------
 
     Private Function Batch(Files As List(Of PluginDownloadRequest), Opts As PluginDownloadOptions) As List(Of PluginDownloadItemResult)
@@ -328,6 +461,10 @@ Public Class DownloadProbePlugin
 
     Private Shared Function One(Item As PluginDownloadRequest) As List(Of PluginDownloadRequest)
         Return New List(Of PluginDownloadRequest) From {Item}
+    End Function
+
+    Private Shared Function Header(Name As String, Value As String) As Dictionary(Of String, String)
+        Return New Dictionary(Of String, String) From {{Name, Value}}
     End Function
 
     Private Shared Function Find(Results As List(Of PluginDownloadItemResult), RelPath As String) As PluginDownloadItemResult

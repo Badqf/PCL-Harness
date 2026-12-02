@@ -82,7 +82,7 @@ End Class
 | `ui` | 低 | 添加页面、标题栏入口、设置项与卡片（`IPclPluginUi` / `IPclPluginUi2`） |
 | `events` | 低 | 订阅事件总线与 `IPclPluginEvents` 回调；不声明时宿主不会调用你的事件方法 |
 | `files` | 低 | 按 `files.read` / `files.write` 白名单读写文件；不声明时只能读写 `Host.DataFolder` 与只读当前实例目录 |
-| `net` | 低 | `Host.HttpGetString` / `Host.HttpDownload` / `Host.HttpDownloadResult`；可用 `net.hosts` 收缩到域名白名单 |
+| `net` | 低 | `Host.HttpGetString` / `Host.HttpDownload` / `Host.HttpDownloadResult`；可用 `net.hosts` 收缩到域名白名单；3.10.13 起这三种调用都能带自定义请求头与 GET / HEAD / POST |
 | `args` | 中 | `Host.AppendJvmArgs` / `Host.AppendGameArgs` |
 | `plugins` | 中 | `Host.Plugins`：查看、安装、启用、禁用、卸载其他插件 |
 | `net.dynamic` | 中 | 运行时申请 `net.hosts` 之外的主机（弹窗询问，可撤销） |
@@ -215,6 +215,9 @@ Dim Text = Host.ReadTextFile(path)          ' 需要 files 权限（data 目录�
 Host.HttpGetString(url)                     ' 需要 net 权限
 Host.HttpDownload(url, localPath)           ' 需要 net + files，失败只返回 False
 Host.HttpDownloadResult(url, localPath)     ' 同上，但返回 PluginDownloadResult 分类
+Host.HttpGetString(url, opts)               ' 3.10.13：可带自定义请求头，方法可选 HEAD / POST
+Host.HttpDownload(url, localPath, opts)     ' 3.10.13：可带自定义请求头（只有 GET）
+Host.HttpDownloadResult(url, localPath, opts)
 ```
 
 ### 参数注入
@@ -1072,6 +1075,57 @@ v7.5 起确认框只有「仍然启用」/「取消」两个按钮，**点一次
 - `tools\pack-plugin-sdk.ps1` / `tools\pack-plugin.ps1`：版本号与 `id` 先按正则校验再拼路径（`id` 只允许小写字母数字与 `. _ -`，最长 64）。
 
 **对已有插件的影响**：如果旧插件依赖「不写权限就全能」，升级到 v7.4 后需要补写 `permissions`；只写了 `files` / `net` 而用了对象写法的，空列表的语义从「不限制」变成「禁止」，请显式写上允许的路径与主机。
+
+### 6.15 自定义请求头与请求方法（3.10.13）
+
+有些下载源要带 `Authorization`，有些接口要 `POST` 一个表单，以前只能自己拼 `HttpWebRequest`（在插件里等于绕过宿主的白名单与体积限制）。3.10.13 把这两种能力收进宿主 API。
+
+**单次请求：`PluginHttpOptions`**
+
+```vb.net
+Dim Opts As New PluginHttpOptions With {
+    .Method = "POST",
+    .Body = "{""query"":""sodium""}",
+    .ContentType = "application/json; charset=utf-8",
+    .Headers = New Dictionary(Of String, String) From {{"Authorization", "Bearer " & token}}
+}
+Dim Text = Host.HttpGetString("https://api.example.com/v2/search", Opts)
+
+' HEAD 只取响应头（返回空字符串），HttpDownload 只接受 GET
+Host.HttpDownload(url, localPath, New PluginHttpOptions With {
+    .Headers = New Dictionary(Of String, String) From {{"Authorization", "Bearer " & token}}
+})
+```
+
+- `Method`：`GET`（默认）/ `HEAD` / `POST`，大小写不敏感；其它值直接抛 `ArgumentException`。`HttpDownload` / `HttpDownloadResult` 只接受 `GET`（`HEAD` 会写出空文件，`POST` 与「下载到本地」语义不符），传入别的值返回 `PluginDownloadResult.Failed` 并记一条事件。
+- `Body` 只在 `POST` 时发送，按 UTF-8 编码；`ContentType` 默认 `application/x-www-form-urlencoded; charset=utf-8`，也可以用请求头里的 `Content-Type` 覆盖。
+- 重定向仍然手动跟随（最多 5 跳、每跳校验白名单）：`303` 一律改用 `GET`，`301/302` 收到 `POST` 也降级为 `GET` 且不重发请求体，`307/308` 保留方法重发。
+
+**批量下载：两处都可以写请求头**
+
+```vb.net
+Dim Opts As New PluginDownloadOptions With {
+    .Headers = New Dictionary(Of String, String) From {{"User-Agent", "MyPackager/1.0"}}
+}
+Dim File As New PluginDownloadRequest With {
+    .Url = "https://cdn.example.com/pack.mrpack",
+    .RelativePath = "modpack\pack.mrpack",
+    .Sha1 = hash,
+    .Headers = New Dictionary(Of String, String) From {{"Authorization", "Bearer " & token}}
+}
+Host.DownloadFiles({File}, Opts)
+```
+
+`PluginDownloadOptions.Headers` 是整批共用，`PluginDownloadRequest.Headers` 覆盖同名项。带自定义头的批次会改走逐源顺序下载器（旧的宿主下载器无法附加请求头），因此会失去宿主下载器的镜像加速——只有真的需要鉴权时才加。
+
+**三条约束**
+
+1. **只在同一主机发送**：请求头只发给 `Url` 所在的主机（批量下载里是主下载地址的主机）。重定向或换源到其它主机时这些头会被去掉，并在事件记录里留一条「自定义请求头未发送到 …」，避免把 `Authorization` 带给第三方镜像。确实要给镜像也带凭据时，把镜像域名写进 `net.hosts` 并单独调用。
+2. **报文框架字段由宿主管理**：`Host` / `Content-Length` / `Connection` / `Range` / `If-Range` / `Transfer-Encoding` / `Expect` / `Upgrade` / `TE` / `Trailer` / `Keep-Alive` / `Proxy-Connection` 一律拒绝（`Range` 归断点续传，改它会让 206 校验失真）。
+3. **上限**：最多 20 个请求头，名称 64 字符、值 1024 字符；名称不能含空格/冒号/非 ASCII，值不能含换行（否则可以把一段值拆成额外的头）。
+
+**失败语义**：`HttpGetString` / `HttpDownload` 的请求头不合法时抛 `ArgumentException` 或返回 `Failed`（不会发出半个请求）；`DownloadFiles` 里批次头不合法时整批每条都记 `Denied`，单条不合法只影响那一条，消息以「请求头不合法：」开头。
+
 
 ## API v7（历史版本）
 
