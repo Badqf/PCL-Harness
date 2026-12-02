@@ -201,6 +201,14 @@ if (Test-Path $modBase) {
             elseif ($last -and $last -match '(未发布|待发版|unreleased)') { Pass 'changelog' ("pending entry: {0}" -f $last.Trim()) }
             else { Fail 'changelog' ("latest heading does not mention {0}: {1}" -f $ver, "$last".Trim()) }
         }
+
+        # 启动器内的更新日志是 FormMain.xaml.vb 里逐版本硬编码的块，漏了它用户在弹窗里看不到任何内容
+        $formMain = Join-Path $root 'Plain Craft Launcher 2/FormMain.xaml.vb'
+        if ((Test-Path $formMain) -and $code) {
+            $hasBlock = [IO.File]::ReadAllText($formMain).Contains(("LastVersion < {0}" -f $code))
+            if ($hasBlock) { Pass 'update log' ("FormMain block for {0} present" -f $code) }
+            else { Fail 'update log' ("FormMain.xaml.vb has no 'LastVersion < {0}' block - the in-app update log would stay empty" -f $code) }
+        }
     }
 }
 else { Fail 'ModBase.vb' 'file not found' }

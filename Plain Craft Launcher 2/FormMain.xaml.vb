@@ -27,6 +27,14 @@ Public Class FormMain
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
+            If LastVersion < 490 Then 'PCL Harness 3.10.13
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 插件可以给网络请求加自定义请求头，并可以用 GET、HEAD、POST 发请求，私有源或需要鉴权的镜像不用再拼接 URL 参数。"))
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(1, "新增: 插件批量下载支持批次级请求头，单个文件也可以再加自己的头，同名时以文件自己的为准。"))
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(1, "安全: 自定义请求头只会发往与下载地址同一主机，跳转到其它主机时自动去掉，避免把凭据带到第三方；Host、Range、Content-Length 这类由启动器管理的头不允许插件覆盖。"))
+            End If
             If LastVersion < 489 Then 'PCL Harness 3.10.12
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 首次启动时的默认窗口宽度下，标题栏右侧的「Harness」徽标不会再在完全放得下时提前收成「H」；现在只有内置导航确实放不下时才收缩。"))
