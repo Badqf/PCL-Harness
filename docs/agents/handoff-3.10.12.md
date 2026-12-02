@@ -14,7 +14,7 @@
 | 站点 | Pages 自动部署，`site-data.js` 已是 3.10.12 |
 | 插件 API | `ApiVersionUi = 10`（v10.7：续传、逐文件取消、签名 v2、超时/限速/并发） |
 
-仓库位置：`F:\PCL2-Source`；部署与本地发布物：`F:\PCL2-Release`（`PCL Harness.exe` 与 `PCLHarness\` 数据目录）。
+仓库位置：`<仓库目录>`；部署与本地发布物：`<发布目录>`（`PCL Harness.exe` 与 `PCLHarness\` 数据目录）。
 
 ## 2. 最近三个版本做了什么
 
@@ -67,9 +67,9 @@ pwsh -File tools\preflight.ps1 -AllowDirty -ExpectVersion 3.10.13
 git add -A; git commit -m "..."
 powershell -File tools\git-push.ps1
 
-# 4. SDK：先确认 PLUGIN-DEV 适用版本已改，再打包（产物落在 F:\ 根，手工移入发布目录）
+# 4. SDK：先确认 PLUGIN-DEV 适用版本已改，再打包（产物落在发布目录的上一级，手工移入发布目录）
 powershell -File tools\pack-plugin-sdk.ps1 -Version 3.10.13
-Move-Item 'F:\PCL-Harness-Plugin-SDK-3.10.13.zip' '<发布目录>' -Force
+Move-Item '<上一级目录>\PCL-Harness-Plugin-SDK-3.10.13.zip' '<发布目录>' -Force
 
 # 5. 干净预检 + tag
 pwsh -File tools\preflight.ps1 -ExpectVersion 3.10.13   # 必须 0 warning
