@@ -36,14 +36,10 @@
 - 若逐文件取消影响了整批，其余文件不会继续完成；若取消被忽略，该条会以 `Ok` 结束。
 - 若不开启 `Resume` 时行为变化，探针的 legacy 用例（G/H/M）计数与状态会与 3.10.6 不一致。
 
-## 后续版本计划（尚未实现）
+## 后续版本计划
 
 | 优先级 | 能力 | 说明 / 影响 |
 | --- | --- | --- |
-| P1 | 单请求超时与连接超时 | **已在 3.10.11 实现**（`ConnectTimeoutMs` / `ReadTimeoutMs`，1000–600000 毫秒） |
-| P1 | 每文件级取消 | **已在 3.10.7 实现** |
-| P1 | 下载并发数 / 限速控制 | **已在 3.10.11 实现**（`MaxParallelDownloads` 1–8、`MaxBytesPerSecond` 整批共享） |
-| P2 | 断点续传 | **已在 3.10.7 实现** |
 | P2 | 自定义请求头 / 请求方法 | 目前只支持 GET，不能带鉴权头或 POST |
 | P2 | 下载到实例以外的目录 | 路径围栏只允许实例内；需要新的授权模型（例如显式目录授权） |
 | P2 | 可选文件选择接口（v9 整合包） | 现在静默安装一律跳过可选文件，只能读 `OptionalCount` |
@@ -51,4 +47,11 @@
 | P3 | 按任务回调 + 并发安装隔离 | 完成事件是全局广播；`ModpackSilentInstall` 是全局标志，两个安装不能并行 |
 | P3 | URL 直接安装整合包 / 指定下载源 | 只能装本地文件，镜像沿用全局设置 |
 | P3 | Quilt 整合包安装 | Inspect 能识别，安装链路只支持 Forge/NeoForge/Fabric |
-| P4 | `PluginModpackInfo.Format` / `Loader` 注释与实际值统一 | 注释写显示名，实际返回小写标识；纯文档修正 |
+
+已从计划移出（已完成，保留记录）：
+
+- P1 单请求超时与连接超时 —— 3.10.11 实现（`ConnectTimeoutMs` / `ReadTimeoutMs`，1000–600000 毫秒）。
+- P1 每文件级取消 —— 3.10.7 实现（`PluginTaskHandle.CancelFile`）。
+- P1 下载并发数 / 限速控制 —— 3.10.11 实现（`MaxParallelDownloads` 1–8、`MaxBytesPerSecond` 整批共享）。
+- P2 断点续传 —— 3.10.7 实现（`PluginDownloadOptions.Resume`）。
+- P4 `PluginModpackInfo.Format` / `Loader` 注释与实际值统一 —— 自 API v9 起两者返回的就是小写标识（`curseforge` / `modrinth` / `forge` / `fabric` / `quilt` / 空），代码注释也已按小写写，口径一致，无剩余待办。

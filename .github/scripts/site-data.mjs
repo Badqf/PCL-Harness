@@ -174,7 +174,9 @@ async function readMarket() {
 }
 
 /* ---------- 5. 合并写回 ---------- */
-const mb = (bytes) => (bytes ? `${(bytes / 1024 / 1024).toFixed(1)}MB` : '');
+// 体积口径跟 GitHub Release 页一致：十进制 MB（1 MB = 1,000,000 B）且数字与单位间留空格，
+// 否则同一个包会在站点写 5.9MB、在 Release 页写 6.2 MB。
+const mb = (bytes) => (bytes ? `${(bytes / 1e6).toFixed(1)} MB` : '');
 
 const prev = await readPrevious();
 const counts = await readSourceCounts();
