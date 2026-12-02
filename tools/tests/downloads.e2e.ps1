@@ -76,6 +76,10 @@ function Wait-Http([string]$Url, [int]$Seconds) {
     return $false
 }
 
+# 子进程（SDK 编译、测试服务器）统一用 pwsh 7：测试服务器里嵌的 C# 只在 pwsh 下语法/引用一致（Windows PowerShell 5.1 会拒绝 NetworkStream.Socket）
+$shellExe = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
+if (-not $shellExe) { $shellExe = (Get-Process -Id $PID).Path }
+
 if (-not (Test-Path -LiteralPath $Launcher)) { throw "找不到启动器：$Launcher" }
 
 $workRoot = Join-Path $here '.work'
@@ -123,11 +127,17 @@ try {
     $instanceJson | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $instanceDir "$instanceName.json") -Encoding UTF8
     Info "工作目录 $work"
     Info "实例 $instanceDir（启动页会自动选它，因为 versions 下只有这一个）"
+    # Base = Absolute 的可写白名单目录：plugin.json 里的 files.write 由本脚本按绝对路径重写
+    # （PathMatches 会把相对模式按「启动器目录」解析，见 ModPlugin.vb:2694，测试目录不在那里）
+    $absDir = Join-Path $work 'download-probe-abs'
+    New-Item -ItemType Directory -Path $absDir -Force | Out-Null
+    $env:PCL_PROBE_ABS_DIR = $absDir
+    Info "可写白名单目录 $absDir（已通过 PCL_PROBE_ABS_DIR 传给探针）"
 
     Step '编译探针插件'
     if (-not $SkipBuild) {
         # 单独进程跑 SDK 编译脚本：它没按 StrictMode Latest 写，同一个进程里调用会撞属性访问
-        $buildOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'tools\sdk\build.ps1') `
+        $buildOut = & $shellExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'tools\sdk\build.ps1') `
             -Project $probeDir -Launcher (Join-Path $repo 'Plain Craft Launcher 2\bin\PCL Harness.exe') 2>&1
         $buildOut | ForEach-Object { Info ([string]$_) }
         if ($LASTEXITCODE -ne 0) { throw "编译失败（exit $LASTEXITCODE）" }
@@ -137,17 +147,31 @@ try {
     New-Item -ItemType Directory -Path $pluginDst -Force | Out-Null
     Copy-Item -LiteralPath $dll -Destination $pluginDst -Force
     Copy-Item -LiteralPath (Join-Path $probeDir 'plugin.json') -Destination $pluginDst -Force
+    # files 白名单用绝对路径：PathMatches 对相对模式按「启动器目录」解析（ModPlugin.vb:2694），
+    # 而测试目录在别处，所以按本次工作目录重写，同时也验证了绝对路径白名单本身。
+    $manifestPath = Join-Path $pluginDst 'plugin.json'
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $manifest.permissions.files.write = @((Join-Path $absDir '*'))
+    [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding($false)))
     # 启用状态：ModPlugin.vb ReadEnabled → {"enabled":["<id>"]}
     '{ "enabled": [ "download-probe" ] }' | Set-Content -LiteralPath (Join-Path $dataRoot 'Plugins\plugins.json') -Encoding UTF8
     Good "插件已装到 $pluginDst"
 
     Step "启动测试服务器（127.0.0.1:$Port）"
-    $serverProc = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -WindowStyle Hidden `
+    $serverProc = Start-Process -FilePath $shellExe -PassThru -WindowStyle Hidden `
         -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $serverScript, '-Port', $Port, '-LogPath', $serverLog)
     if (-not (Wait-Http "http://127.0.0.1:$Port/_stats" 20)) { throw "测试服务器没起来，看 $serverLog" }
     Good "服务器就绪（pid $($serverProc.Id)）"
 
     Step '启动启动器'
+    # PCL 是单实例：上一次没退干净的测试实例（都来自 .work 下）会立刻把新实例顶掉，表现为 exit=4 且没有日志
+    $strays = Get-Process 'PCL Harness' -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and $_.Path.StartsWith($workRoot, [StringComparison]::OrdinalIgnoreCase)
+    }
+    foreach ($stray in $strays) {
+        try { $stray.Kill(); $null = $stray.WaitForExit(3000) } catch { }
+        Info "清掉遗留的测试实例 pid $($stray.Id)"
+    }
     $appProc = Start-Process -FilePath $launcherDst -WorkingDirectory $work -PassThru
     Info "pid $($appProc.Id)，等 report.json（最多 $TimeoutSec 秒）"
 
@@ -187,7 +211,8 @@ try {
             'rate-limit', 'parallel-4-vs-serial',
             'headers-auth', 'headers-batch-merge', 'headers-rejected', 'headers-download',
             'headers-download-denied', 'header-host-scope', 'http-post-body', 'http-head',
-            'http-method-reject')
+            'http-method-reject',
+            'base-datafolder-ok', 'base-datafolder-escape', 'base-absolute-ok', 'base-absolute-denied')
         foreach ($name in $expected) {
             if (-not ($cases | Where-Object { $_.name -eq $name })) { Bad "缺少场景：$name" }
         }

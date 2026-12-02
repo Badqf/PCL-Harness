@@ -74,6 +74,7 @@ public static class ProbeServer
     static readonly object LogGate = new object();
     static string _logPath;
     static string _started;
+    [ThreadStatic] static TcpClient _current;
     public static int Port;
 
     public static void Run(int port, string logPath)
@@ -141,6 +142,7 @@ public static class ProbeServer
         {
             using (client)
             {
+                _current = client;
                 client.NoDelay = true;
                 client.ReceiveTimeout = 5000;
                 client.SendTimeout = 120000;
@@ -393,19 +395,18 @@ public static class ProbeServer
 
     static void GracefulClose(NetworkStream stream)
     {
-        try { stream.Socket.Shutdown(SocketShutdown.Send); } catch { }
+        //NetworkStream.Socket 在 .NET Framework 里是 protected，Windows PowerShell 5.1 编译不过；
+        //用 TcpClient.Client（public）代替，脚本在 pwsh 7 与 5.1 下都能跑。
+        try { if (_current != null) _current.Client.Shutdown(SocketShutdown.Send); } catch { }
     }
 
     static void ResetConnection(NetworkStream stream)
     {
         try
         {
-            Socket socket = stream.Socket;
-            if (socket != null)
-            {
-                socket.LingerState = new LingerOption(true, 0);
-                socket.Close();
-            }
+            if (_current == null) return;
+            _current.Client.LingerState = new LingerOption(true, 0);
+            _current.Client.Close();
         }
         catch { }
     }
@@ -620,6 +621,8 @@ function Test-ProbeServer {
 
     $base = "http://127.0.0.1:$ListenPort"
     $results = New-Object System.Collections.Generic.List[object]
+    # Windows PowerShell 5.1 不会自动加载 System.Net.Http（pwsh 7 自带），显式加载一次
+    Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue | Out-Null
     $client = New-Object System.Net.Http.HttpClient
     $client.Timeout = [TimeSpan]::FromSeconds(30)
 
@@ -675,22 +678,37 @@ function Test-ProbeServer {
         catch { }
         Add-Result 'drop:truncated' ($partial -lt 524288) ("read=$partial")
 
-        # 7) stall：读超时
-        $stallTimedOut = $false
+        # 7) stall：先给 4 KB，之后不再发任何字节（用原始 socket 计时，避开引擎差异）
+        $stallOk = $false
+        $stallDetail = ''
+        $tcp = New-Object System.Net.Sockets.TcpClient
         try {
-            $fast = New-Object System.Net.Http.HttpClient
-            $fast.Timeout = [TimeSpan]::FromSeconds(2)
-            $resp = $fast.GetAsync("$base/stall/t1", [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-            $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-            $buffer = New-Object byte[] 8192
-            while ($true) {
-                $n = $stream.Read($buffer, 0, $buffer.Length)
-                if ($n -le 0) { break }
+            $tcp.Connect('127.0.0.1', $ListenPort)
+            $raw = $tcp.GetStream()
+            $request = [Text.Encoding]::ASCII.GetBytes("GET /stall/t1 HTTP/1.1`r`nHost: 127.0.0.1`r`nConnection: close`r`n`r`n")
+            $raw.Write($request, 0, $request.Length)
+            $raw.ReadTimeout = 1500
+            $buffer = New-Object byte[] 65536
+            $total = 0
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                while ($true) {
+                    $n = $raw.Read($buffer, 0, $buffer.Length)
+                    if ($n -le 0) { break }
+                    $total += $n
+                    if ($watch.ElapsedMilliseconds -gt 3000) { break }
+                }
+            } catch {
+                # 读超时正是预期：头部与 4 KB 之后服务器保持沉默
             }
+            $stallOk = ($total -ge 4096) -and ($watch.ElapsedMilliseconds -ge 1200)
+            $stallDetail = "read=$total ms=$([int]$watch.ElapsedMilliseconds)"
+        } catch {
+            $stallDetail = "exception: $($_.Exception.Message)"
+        } finally {
+            $tcp.Close()
         }
-        catch [System.OperationCanceledException] { $stallTimedOut = $true }
-        catch { $stallTimedOut = $true }
-        Add-Result 'stall:timeout' $stallTimedOut 'reader cancelled'
+        Add-Result 'stall:timeout' $stallOk $stallDetail
 
         # 9) 自定义请求头：没头 403、带头 200
         $resp = $client.GetAsync("$base/auth/hdr/2048").GetAwaiter().GetResult()

@@ -33,7 +33,7 @@ pwsh -NoProfile -File tools\tests\download-server.ps1 -SelfTest
 
 退出码：0 = 全部通过；1 = 有失败项，失败明细打印在最后。
 
-## 判定的 24 条场景
+## 判定的 28 条场景
 
 | 场景 | 断言 |
 | --- | --- |
@@ -61,8 +61,13 @@ pwsh -NoProfile -File tools\tests\download-server.ps1 -SelfTest
 | `http-post-body` | `HttpGetString` 用 POST + 正文，服务器回显的长度与 SHA-1 与本地一致 |
 | `http-head` | HEAD 只取头部，返回空串且不抛异常 |
 | `http-method-reject` | 只允许 GET/HEAD/POST，`PUT` 在联网前抛 `ArgumentException` |
+| `base-datafolder-ok` | `Base = DataFolder` 下到插件数据目录，文件真的落在 `data\` 里 |
+| `base-datafolder-escape` | `DataFolder` 的 `..\` 越界被围栏挡住，记 `Denied` |
+| `base-absolute-ok` | `Base = Absolute` 配合 `files.write` 绝对路径白名单能下载 |
+| `base-absolute-denied` | 同一绝对路径能力，白名单没覆盖时记 `Denied` 且写明原因 |
 
-`download-server.ps1` 自带 8 项自检（200/206、404、忽略 Range、假 Content-Range、半路掉线、
+`download-server.ps1` 自带 12 项自检（200/206、404、忽略 Range、假 Content-Range、半路掉线、
+403 鉴权、POST 回显、跨主机重定向、统计计数），`-SelfTest` 一条命令跑完。
 
 ## 为什么这么绕
 
@@ -87,6 +92,10 @@ pwsh -NoProfile -File tools\tests\download-server.ps1 -SelfTest
    服务端和探针各算一份，不需要传基线文件。改公式要两边一起改。
 8. **设置存在注册表 `HKCU\Software\PCLHarness`**（`PCLCS` 里的 `Paths/RegFolder`），测试环境
    无法隔离它；测试只往实例目录写 `probe\` 子目录，不碰用户已有的实例和设置项。
+9. **`plugin.json` 的 `files.write` 由编排器按绝对路径重写**：`PathMatches` 把相对模式按**启动器
+   目录**解析（`ModPlugin.vb:2694`），而测试目录在 `tools/tests/.work/<时间戳>\`，所以
+   `downloads.e2e.ps1` 装完插件后把白名单改成 `<work>\download-probe-abs\*` 再启动。仓库里那份
+   `plugin.json` 保持空数组，改这一条不用动探针。
 
 ## 加一条场景的步骤
 

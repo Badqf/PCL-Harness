@@ -4392,14 +4392,34 @@ Public Class PluginModpackResult
     Public Property Message As String = ""
 End Class
 
+''' <summary>批量下载目标路径的基准目录（3.10.14）。</summary>
+Public Enum PluginDownloadBase
+    ''' <summary>相对当前选中的游戏实例目录（默认，需要 instance.write 权限）。</summary>
+    Instance = 0
+    ''' <summary>相对插件自己的数据目录（Host.DataFolder，不需要额外权限）。</summary>
+    DataFolder = 1
+    ''' <summary>绝对路径（需要 files 权限，且目标必须命中 plugin.json 里的可写路径）。</summary>
+    Absolute = 2
+End Enum
+
 ''' <summary>
-''' 批量下载里的一个文件请求（API v10）。路径一律相对当前实例目录。
+''' 批量下载里的一个文件请求（API v10）。目标路径默认相对当前实例目录；
+''' 3.10.14 起可以用 Base 改成插件自己的数据目录或授权过的绝对路径。
 ''' </summary>
 Public Class PluginDownloadRequest
     ''' <summary>下载地址；主机必须在 net.hosts 白名单里。</summary>
     Public Property Url As String = ""
-    ''' <summary>相对当前实例目录的目标路径，例如 "mods\foo.jar" 或 "config\bar.toml"。</summary>
+    ''' <summary>
+    ''' 目标路径。默认相对当前实例目录，例如 "mods\foo.jar" 或 "config\bar.toml"；
+    ''' Base = DataFolder 时相对插件数据目录，Base = Absolute 时是一个绝对路径。
+    ''' </summary>
     Public Property RelativePath As String = ""
+    ''' <summary>
+    ''' 目标路径的基准目录（3.10.14，默认 Instance）。Instance 需要 instance.write；
+    ''' DataFolder 落在插件自己的数据目录里，不需要额外权限；Absolute 需要 files 权限且路径在可写列表内。
+    ''' </summary>
+    Public Property Base As PluginDownloadBase = PluginDownloadBase.Instance
+
     ''' <summary>可选 SHA-1（40 位十六进制）；给了就会校验，不匹配记为 HashMismatch。</summary>
     Public Property Sha1 As String = ""
     ''' <summary>可选的文件大小；用于统计总量上限，也给下载器做参考。</summary>
@@ -5559,7 +5579,11 @@ Public Class PluginHost
     ''' </summary>
     Public Function DownloadFiles(Files As List(Of PluginDownloadRequest), Optional Options As PluginDownloadOptions = Nothing) As PluginTaskHandle
         Info.EnsurePermission("net")
-        Info.EnsurePermission("instance.write")
+        '3.10.14：只有真的往实例里写才要 instance.write。下载到插件数据目录（Base = DataFolder）或
+        '声明过的可写路径（Base = Absolute，受 files 权限约束）时，不再强求 instance.write。
+        If Files IsNot Nothing AndAlso Files.Any(Function(F) F IsNot Nothing AndAlso F.Base = PluginDownloadBase.Instance) Then
+            Info.EnsurePermission("instance.write")
+        End If
         If Files Is Nothing OrElse Files.Count = 0 Then Throw New ArgumentException("DownloadFiles：文件列表不能为空")
         Dim Opts = If(Options Is Nothing, New PluginDownloadOptions(), Options)
         '3.10.3：宿主硬上限收紧。声明值超过 16 GiB 是调用级配置错误——整批在联网前失败，不静默夹住；
@@ -5586,9 +5610,11 @@ Public Class PluginHost
         '3.10.7：启用 Resume 时必须走顺序下载器（要掌握临时文件、Range 与逐文件取消）；否则沿用 3.10.3 的判定——
         '只有真的出现可用备用源才走逐源顺序下载，单 URL 仍然完全沿用 3.10.2 的宿主下载器。
         '3.10.13：带自定义请求头的批次必须走顺序下载器——旧的宿主下载器无法附加请求头。
+        '3.10.14：目标不在实例目录里（DataFolder / Absolute）也必须走顺序下载器——宿主下载器只懂实例路径。
+        Dim HasNonInstance As Boolean = Files.Any(Function(F) F IsNot Nothing AndAlso F.Base <> PluginDownloadBase.Instance)
         Dim UseSequential As Boolean = Opts.[Resume] OrElse Plans.Any(Function(p) p.Sources.Count > 1) OrElse
             Opts.ConnectTimeoutMs <> 15000 OrElse Opts.ReadTimeoutMs <> 15000 OrElse Opts.MaxBytesPerSecond > 0 OrElse Opts.MaxParallelDownloads > 1 OrElse
-            (Opts.Headers IsNot Nothing AndAlso Opts.Headers.Count > 0) OrElse Plans.Any(Function(p) p.Headers IsNot Nothing)
+            (Opts.Headers IsNot Nothing AndAlso Opts.Headers.Count > 0) OrElse Plans.Any(Function(p) p.Headers IsNot Nothing) OrElse HasNonInstance
         If Not UseSequential Then
             Dim Accepted As New List(Of NetFile)
             Dim Map As New Dictionary(Of String, PluginDownloadItemResult)(StringComparer.OrdinalIgnoreCase)
@@ -5609,7 +5635,7 @@ Public Class PluginHost
         For Each Plan In Plans
             Plan.UseResume = Opts.[Resume]
         Next
-        Dim Batch As New PluginDownloadBatch(Function(Rel) ResolveInstanceRelativePath(Rel, "CancelFile"))
+        Dim Batch As New PluginDownloadBatch(AddressOf ResolveCancelKey)
         For Each Plan In Plans
             Batch.Register(Plan.Target)
         Next
@@ -5657,7 +5683,7 @@ Public Class PluginHost
             End Try
             Dim Target As String = Nothing
             Try
-                Target = ResolveInstanceRelativePath(Item.RelativePath, "DownloadFiles")
+                Target = ResolveDownloadTarget(Item, "DownloadFiles")
                 CheckFileAccess(Target, True)
             Catch ex As Exception
                 R.Message = ex.Message : Continue For
@@ -6520,6 +6546,18 @@ Public Class PluginHost
     End Function
 
     ''' <summary>读写任意路径需要 files 权限；未声明时只允许访问插件自己的 data 目录与当前版本目录。</summary>
+    ''' <summary>3.10.14：路径是否在选中实例目录内（按目录边界比较，避免 versions\1.20 放行 versions\1.20.1）。</summary>
+    Private Function IsInsideInstanceFolder(FullPath As String) As Boolean
+        Try
+            Dim Raw = InstanceFolder
+            If String.IsNullOrWhiteSpace(Raw) Then Return False
+            Dim Root = IO.Path.GetFullPath(Raw).TrimEnd("\"c) & "\"
+            Return FullPath.StartsWith(Root, StringComparison.OrdinalIgnoreCase)
+        Catch
+            Return False
+        End Try
+    End Function
+
     Private Sub CheckFileAccess(Path As String, Optional ForWrite As Boolean = False)
         If Info.HasPermission("files") Then
             If Not Info.Detail.HasDetail Then Return
@@ -6529,10 +6567,14 @@ Public Class PluginHost
             If Patterns.Count = 0 Then
                 'v7.4（安全审计 V2）：声明了 files 却没给这个方向的路径时，该方向一律拒绝
                 If FullPath.StartsWith(OwnData, StringComparison.OrdinalIgnoreCase) Then Return
+                '3.10.14：files 与 instance.write 各自表达一件事，声明了 files 不会连带失去实例写入
+                If ForWrite AndAlso Info.HasPermission("instance.write") AndAlso IsInsideInstanceFolder(FullPath) Then Return
                 Throw New UnauthorizedAccessException($"插件 {Info.DisplayName} 声明了 files 权限，但没有列出{If(ForWrite, "可写", "可读")}路径，此方向一律拒绝：{FullPath}")
             End If
             If FullPath.StartsWith(OwnData, StringComparison.OrdinalIgnoreCase) Then Return
             If Patterns.Any(Function(P) PathMatches(P, FullPath)) Then Return
+            '3.10.14：同上——files 白名单之外，instance.write 仍然管实例目录里的写入
+            If ForWrite AndAlso Info.HasPermission("instance.write") AndAlso IsInsideInstanceFolder(FullPath) Then Return
             Throw New UnauthorizedAccessException($"插件 {Info.DisplayName} 的 files 权限未包含该路径：{FullPath}（plugin.json 中 permissions.files 只允许 {String.Join("、", Patterns)}）")
         End If
         Dim Full = IO.Path.GetFullPath(Path)
@@ -6605,6 +6647,53 @@ Public Class PluginHost
             Throw New UnauthorizedAccessException($"{CallerName}：路径越出了当前实例目录：{RelativePath}")
         End If
         Return Target
+    End Function
+
+    ''' <summary>
+    ''' 3.10.14：按 PluginDownloadRequest.Base 解析下载目标路径。Instance 沿用实例围栏（并按 instance.write 判定），
+    ''' DataFolder 限制在插件数据目录内部，Absolute 交给 CheckFileAccess 判定授权；后两者都不需要 instance.write。
+    ''' </summary>
+    Private Function ResolveDownloadTarget(Item As PluginDownloadRequest, CallerName As String) As String
+        Select Case Item.Base
+            Case PluginDownloadBase.DataFolder
+                Dim Rel = If(Item.RelativePath, "").Trim()
+                If Rel.Length = 0 Then Throw New ArgumentException(CallerName & "：目标路径不能为空")
+                If IO.Path.IsPathRooted(Rel) OrElse Rel.StartsWith("\", StringComparison.Ordinal) OrElse Rel.StartsWith("/", StringComparison.Ordinal) Then
+                    Throw New ArgumentException(CallerName & "：Base = DataFolder 只接受相对插件数据目录的路径：" & Item.RelativePath)
+                End If
+                Dim Root = IO.Path.GetFullPath(DataFolder)
+                Dim Prefix = If(Root.EndsWith("\"c), Root, Root & "\")
+                Dim Target = IO.Path.GetFullPath(IO.Path.Combine(Root, Rel))
+                If Not Target.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase) Then
+                    Throw New UnauthorizedAccessException($"{CallerName}：路径越出了插件数据目录：{Item.RelativePath}")
+                End If
+                Return Target
+            Case PluginDownloadBase.Absolute
+                Dim Raw = If(Item.RelativePath, "").Trim()
+                If Raw.Length = 0 Then Throw New ArgumentException(CallerName & "：目标路径不能为空")
+                If Not IO.Path.IsPathRooted(Raw) Then
+                    Throw New ArgumentException(CallerName & "：Base = Absolute 只接受绝对路径：" & Item.RelativePath)
+                End If
+                Return IO.Path.GetFullPath(Raw)
+            Case Else
+                Return ResolveInstanceRelativePath(Item.RelativePath, CallerName)
+        End Select
+    End Function
+
+    ''' <summary>
+    ''' 3.10.14：CancelFile 的键解析。实例相对路径按实例解析；绝对路径直接规范化；
+    ''' 解析不了就原样返回，让批次按字符串比较，找不到就当作不在本批次里。
+    ''' </summary>
+    Private Function ResolveCancelKey(RelativePath As String) As String
+        Try
+            Return ResolveInstanceRelativePath(RelativePath, "CancelFile")
+        Catch
+        End Try
+        Try
+            If IO.Path.IsPathRooted(RelativePath) Then Return IO.Path.GetFullPath(RelativePath)
+        Catch
+        End Try
+        Return If(RelativePath, "")
     End Function
 
     Public Function FileExists(Path As String) As Boolean

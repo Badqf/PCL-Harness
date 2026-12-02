@@ -81,7 +81,7 @@ End Class
 | --- | --- | --- |
 | `ui` | 低 | 添加页面、标题栏入口、设置项与卡片（`IPclPluginUi` / `IPclPluginUi2`） |
 | `events` | 低 | 订阅事件总线与 `IPclPluginEvents` 回调；不声明时宿主不会调用你的事件方法 |
-| `files` | 低 | 按 `files.read` / `files.write` 白名单读写文件；不声明时只能读写 `Host.DataFolder` 与只读当前实例目录 |
+| `files` | 低 | 按 `files.read` / `files.write` 白名单读写文件；不声明时只能读写 `Host.DataFolder` 与只读当前实例目录。3.10.14 起 `DownloadFiles` 的 `Base = Absolute` 也走这张可写列表 |
 | `net` | 低 | `Host.HttpGetString` / `Host.HttpDownload` / `Host.HttpDownloadResult`；可用 `net.hosts` 收缩到域名白名单；3.10.13 起这三种调用都能带自定义请求头与 GET / HEAD / POST |
 | `args` | 中 | `Host.AppendJvmArgs` / `Host.AppendGameArgs` |
 | `plugins` | 中 | `Host.Plugins`：查看、安装、启用、禁用、卸载其他插件 |
@@ -92,7 +92,7 @@ End Class
 | `mods.read` | 低 | `Host.ListContents` / `ListMods` / `ListResourcePacks` / `ListShaderPacks` |
 | `mods.write` | 中 | `Host.SetContentEnabled` / `SetModEnabled` / `SetResourcePackEnabled` / `SetShaderPackEnabled` |
 | `instance.read` | 低 | `Host.InstanceInfo` / `ListInstances` / `SelectedInstance` / `InspectModpack` |
-| `instance.write` | 中 | `Host.WriteInstanceFile`；以及往当前实例目录写文件（v9.1 起必需） |
+| `instance.write` | 中 | `Host.WriteInstanceFile`；以及往当前实例目录写文件（v9.1 起必需）。3.10.14 起只有 `DownloadFiles` 里 `Base = Instance` 的文件才需要它 |
 | `logs.read` | 低 | `Host.ListLogs` / `Host.ReadLog` |
 | `launch` | 中 | `Host.LaunchGame` |
 | `account` | 中 | `Host.AccountInfo` |
@@ -1125,6 +1125,45 @@ Host.DownloadFiles({File}, Opts)
 3. **上限**：最多 20 个请求头，名称 64 字符、值 1024 字符；名称不能含空格/冒号/非 ASCII，值不能含换行（否则可以把一段值拆成额外的头）。
 
 **失败语义**：`HttpGetString` / `HttpDownload` 的请求头不合法时抛 `ArgumentException` 或返回 `Failed`（不会发出半个请求）；`DownloadFiles` 里批次头不合法时整批每条都记 `Denied`，单条不合法只影响那一条，消息以「请求头不合法：」开头。
+
+
+### 6.16 下载到实例以外的目录（3.10.14）
+
+`PluginDownloadRequest.Base` 决定 `RelativePath` 相对谁解析：
+
+| `Base` | 含义 | 需要的权限 |
+|---|---|---|
+| `PluginDownloadBase.Instance`（默认） | 相对当前选中的游戏实例目录 | `instance.write` |
+| `PluginDownloadBase.DataFolder` | 相对插件自己的数据目录（`Host.DataFolder`） | 无（插件自己的沙箱目录） |
+| `PluginDownloadBase.Absolute` | 一个绝对路径 | `files`，且路径必须命中 `plugin.json` 里 `permissions.files.write` 的某一条 |
+
+```vb
+' 1) 下载到插件数据目录：不需要 instance.write
+Dim File As New PluginDownloadRequest With {
+    .Url = "https://example.com/pack.zip",
+    .RelativePath = "cache\pack.zip",
+    .Base = PluginDownloadBase.DataFolder
+}
+
+' 2) 下载到声明过的可写路径：plugin.json 里写
+'    "permissions": { "net": {...}, "files": { "write": ["D:\Exports\*"] } }
+Dim Export As New PluginDownloadRequest With {
+    .Url = "https://example.com/out.mrpack",
+    .RelativePath = "D:\Exports\out.mrpack",
+    .Base = PluginDownloadBase.Absolute
+}
+Host.DownloadFiles({File, Export})
+```
+
+**语义要点**
+
+- `instance.write` 按需索要：一批文件里只要有一条是 `Base = Instance` 才检查它；整批都是 `DataFolder` / `Absolute` 时，没有 `instance.write` 的插件也能下载。
+- `DataFolder` 有围栏：`\` 开头、盘符开头或解析后越出数据目录的路径会记 `Denied`，不会写到数据目录外面。
+- `Absolute` 只是「解析成绝对路径」，真正的授权判定仍由宿主统一的可写路径检查完成：没有 `files` 权限、或路径不在可写列表里，记 `Denied` 并写明原因。
+- 白名单里**建议写绝对路径**：相对模式按启动器目录解析（不是按实例目录），所以 `"data\*"` 指的是启动器目录下的 `data`。
+- `files` 与 `instance.write` 互不吃掉：只声明 `files` 不会让实例目录的写入变成未授权——`files` 管白名单、`instance.write` 管实例目录，两者取并集。
+- 声明了 `files` 时，实例目录里的写入仍然可以通过 `instance.write` 放行；没有 `instance.write` 又不在 `files.write` 白名单里，才会 `Denied`。
+- 逐文件取消 `CancelFile` 对三种基准都有效：实例相对路径按实例解析，绝对路径直接规范化，找不到就当作不在本批次里。
 
 
 ## API v7（历史版本）

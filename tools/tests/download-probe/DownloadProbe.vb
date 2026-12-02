@@ -84,6 +84,10 @@ Public Class DownloadProbePlugin
             Guard("http-post-body", AddressOf CaseHttpPost)
             Guard("http-head", AddressOf CaseHttpHead)
             Guard("http-method-reject", AddressOf CaseHttpMethodReject)
+            Guard("base-datafolder-ok", AddressOf CaseBaseDataFolder)
+            Guard("base-datafolder-escape", AddressOf CaseBaseDataFolderEscape)
+            Guard("base-absolute-ok", AddressOf CaseBaseAbsolute)
+            Guard("base-absolute-denied", AddressOf CaseBaseAbsoluteDenied)
         Catch ex As Exception
             Record("probe-harness", False, "探针本身异常：" & ex.ToString())
         Finally
@@ -445,6 +449,60 @@ Public Class DownloadProbePlugin
     End Sub
 
     ' ---------- 基础设施 ----------
+
+    ' ---------- 场景 23–26：目标路径基准（Base，3.10.14） ----------
+
+    ''' <summary>Base = DataFolder：相对插件数据目录落盘，落点必须在 Host.DataFolder 里。</summary>
+    Private Sub CaseBaseDataFolder()
+        Dim Token = "base-data-1", Size = 2048L, Rel = "cache\base-data.bin"
+        Dim Item = Req(BaseUrl & "/ok/" & Token & "/" & Size, Rel, Sha1Hex(Pattern(Size, Token)), Size)
+        Item.Base = PluginDownloadBase.DataFolder
+        Dim R = Find(Batch(One(Item), New PluginDownloadOptions()), Rel)
+        Dim Target = IO.Path.Combine(HostRef.DataFolder, "cache\base-data.bin")
+        Dim Ok = R IsNot Nothing AndAlso R.Status = "Ok" AndAlso R.Bytes = Size AndAlso IO.File.Exists(Target)
+        Check("base-datafolder-ok", Ok, Desc(R) & If(Ok, "", "；落点不存在：" & Target))
+    End Sub
+
+    ''' <summary>Base = DataFolder：越出数据目录的路径在计划阶段就被拒，不会联网。</summary>
+    Private Sub CaseBaseDataFolderEscape()
+        Dim Rel = "..\escaped.bin"
+        Dim Item = Req(BaseUrl & "/ok/base-escape-1/1024", Rel, "", 1024)
+        Item.Base = PluginDownloadBase.DataFolder
+        Dim R = Find(Batch(One(Item), New PluginDownloadOptions()), Rel)
+        Dim Ok = R IsNot Nothing AndAlso R.Status = "Denied" AndAlso R.Message IsNot Nothing AndAlso R.Message.Contains("插件数据目录")
+        Check("base-datafolder-escape", Ok, Desc(R))
+    End Sub
+
+    ''' <summary>Base = Absolute：目标命中 plugin.json 的 files.write 白名单时正常落盘。</summary>
+    Private Sub CaseBaseAbsolute()
+        Dim Root = Environment.GetEnvironmentVariable("PCL_PROBE_ABS_DIR")
+        If String.IsNullOrWhiteSpace(Root) Then
+            Check("base-absolute-ok", False, "缺少环境变量 PCL_PROBE_ABS_DIR（由 downloads.e2e.ps1 提供）")
+            Return
+        End If
+        Dim Token = "base-abs-1", Size = 1024L
+        Dim Target = IO.Path.Combine(Root, "abs.bin")
+        Dim Item = Req(BaseUrl & "/ok/" & Token & "/" & Size, Target, Sha1Hex(Pattern(Size, Token)), Size)
+        Item.Base = PluginDownloadBase.Absolute
+        Dim R = Find(Batch(One(Item), New PluginDownloadOptions()), Target)
+        Dim Ok = R IsNot Nothing AndAlso R.Status = "Ok" AndAlso R.Bytes = Size AndAlso IO.File.Exists(Target)
+        Check("base-absolute-ok", Ok, Desc(R) & If(Ok, "", "；落点不存在：" & Target))
+    End Sub
+
+    ''' <summary>Base = Absolute：不在 files.write 白名单里的路径必须 Denied，且不产生文件。</summary>
+    Private Sub CaseBaseAbsoluteDenied()
+        Dim Temp = Environment.GetEnvironmentVariable("TEMP")
+        If String.IsNullOrWhiteSpace(Temp) Then
+            Check("base-absolute-denied", False, "缺少环境变量 TEMP")
+            Return
+        End If
+        Dim Target = IO.Path.Combine(Temp, "pcl-download-probe-denied\denied.bin")
+        Dim Item = Req(BaseUrl & "/ok/base-abs-denied/1024", Target, "", 1024)
+        Item.Base = PluginDownloadBase.Absolute
+        Dim R = Find(Batch(One(Item), New PluginDownloadOptions()), Target)
+        Dim Ok = R IsNot Nothing AndAlso R.Status = "Denied" AndAlso R.Message IsNot Nothing AndAlso R.Message.Contains("未包含该路径")
+        Check("base-absolute-denied", Ok, Desc(R) & If(IO.File.Exists(Target), "；不该产生文件：" & Target, ""))
+    End Sub
 
     Private Function Batch(Files As List(Of PluginDownloadRequest), Opts As PluginDownloadOptions) As List(Of PluginDownloadItemResult)
         EventResults = Nothing
