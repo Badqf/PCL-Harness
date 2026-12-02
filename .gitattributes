@@ -1,4 +1,4 @@
-###############################################################################
+﻿###############################################################################
 # Set default behavior to automatically normalize line endings.
 ###############################################################################
 * text=auto
@@ -16,6 +16,10 @@
 
 # ModPlugin.vb is authored as UTF-8 without BOM and must stay LF in the worktree.
 "Plain Craft Launcher 2/Modules/ModPlugin.vb" text eol=lf
+
+# 探针插件源码与清单跟随启动器源码，LF 入库，避免检出后被改成 CRLF。
+tools/tests/download-probe/*.vb   text eol=lf
+tools/tests/download-probe/*.json text eol=lf
 
 # The product site and its authoring sources are authored as LF.
 # Only text kinds are listed: a blanket "site/**" would mark PNGs as text and

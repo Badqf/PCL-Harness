@@ -1,0 +1,438 @@
+Imports System
+Imports System.Collections.Generic
+Imports System.IO
+Imports System.Text
+Imports PCL
+
+''' <summary>
+''' 下载引擎探针（tools/tests 专用）：在真实启动器里跑一遍 DownloadFiles 的场景矩阵，
+''' 每条结果写进插件数据目录的 report.json，由 tools/tests/downloads.e2e.ps1 判定。
+''' 需要配套的 tools/tests/download-server.ps1 跑在 127.0.0.1:18760。
+''' </summary>
+Public Class DownloadProbePlugin
+    Implements IPclPlugin
+    Implements IPclPluginDownloads
+
+    ''' <summary>测试服务器地址；plugin.json 的 net.hosts 必须包含这个主机。</summary>
+    Private Const BaseUrl As String = "http://127.0.0.1:18760"
+    ''' <summary>宿主下载硬上限：16 GiB。</summary>
+    Private Const HostLimit As Long = 17179869184L
+    Private Const KiB As Long = 1024L
+    Private Const MiB As Long = 1048576L
+
+    Private HostRef As PluginHost
+    Private ReadOnly ReportGate As New Object()
+    Private ReadOnly Lines As New List(Of String)()
+    Private EventGate As New System.Threading.ManualResetEventSlim(False)
+    Private EventResults As List(Of PluginDownloadItemResult)
+
+    ' ---------- 生命周期 ----------
+
+    Public Sub OnLoad(Host As PluginHost) Implements IPclPlugin.OnLoad
+        HostRef = Host
+        Host.LogInfo("[下载探针] 已加载，准备执行场景（需要 download-server.ps1 已在 18760 监听）")
+        'OnLoad 有 10 秒上限，场景放后台线程
+        Dim Worker As New System.Threading.Thread(AddressOf RunAll)
+        Worker.IsBackground = True
+        Worker.Name = "pcl-download-probe"
+        Worker.Start()
+    End Sub
+
+    Public Sub OnUnload() Implements IPclPlugin.OnUnload
+    End Sub
+
+    ''' <summary>批量下载结束回调（每个文件的结果都在列表里）。</summary>
+    Public Sub OnDownloadsFinished(Results As List(Of PluginDownloadItemResult)) Implements IPclPluginDownloads.OnDownloadsFinished
+        EventResults = Results
+        EventGate.Set()
+    End Sub
+
+    ' ---------- 主流程 ----------
+
+    Private Sub RunAll()
+        Dim Started As DateTime = DateTime.UtcNow
+        Try
+            '实例由启动页选好之后才能解析实例相对路径，插件加载可能早于它
+            Dim Deadline As Date = Date.UtcNow.AddSeconds(90)
+            While String.IsNullOrWhiteSpace(HostRef.InstanceFolder) AndAlso Date.UtcNow < Deadline
+                System.Threading.Thread.Sleep(250)
+            End While
+            If String.IsNullOrWhiteSpace(HostRef.InstanceFolder) Then
+                Throw New InvalidOperationException("等待 90 秒仍没有选中的游戏实例，无法解析实例相对路径")
+            End If
+            Record("instance-selected", True, HostRef.InstanceFolder)
+
+            Guard("single", AddressOf CaseSingle)
+            Guard("alt-404", AddressOf CaseAlt404)
+            Guard("alt-bad-content", AddressOf CaseAltBad)
+            Guard("all-fail-diagnostics", AddressOf CaseAllFail)
+            Guard("max-3-attempts", AddressOf CaseMaxAttempts)
+            Guard("limit-boundary", AddressOf CaseLimitBoundary)
+            Guard("resume-droponce", AddressOf CaseResumeDropOnce)
+            Guard("resume-norange-restart", AddressOf CaseResumeNoRange)
+            Guard("resume-badtotal-restart", AddressOf CaseResumeBadTotal)
+            Guard("cancel-running", AddressOf CaseCancelRunning)
+            Guard("cancel-queued", AddressOf CaseCancelQueued)
+            Guard("read-timeout", AddressOf CaseTimeout)
+            Guard("rate-limit", AddressOf CaseRateLimit)
+            Guard("parallel-4-vs-serial", AddressOf CaseParallel)
+        Catch ex As Exception
+            Record("probe-harness", False, "探针本身异常：" & ex.ToString())
+        Finally
+            WriteReport(Started)
+        End Try
+    End Sub
+
+    Private Sub Guard(Name As String, Body As Action)
+        Try
+            Body()
+        Catch ex As Exception
+            Record(Name, False, "异常：" & ex.GetBaseException().Message)
+        End Try
+    End Sub
+
+    ' ---------- 场景 1–5：源切换与诊断 ----------
+
+    ''' <summary>单源成功：内容、长度、SHA-1 全部由下载器自己校验。</summary>
+    Private Sub CaseSingle()
+        Dim Rel = "probe\single\a.bin", Token = "single-1", Size = 4096L
+        Dim Files = One(Req(BaseUrl & "/ok/" & Token & "/" & Size, Rel, Sha1Hex(Pattern(Size, Token)), Size))
+        Dim R = Find(Batch(Files, New PluginDownloadOptions()), Rel)
+        Check("single", R IsNot Nothing AndAlso R.Status = "Ok" AndAlso R.Bytes = Size, Desc(R))
+    End Sub
+
+    ''' <summary>首源 404，备用源成功。</summary>
+    Private Sub CaseAlt404()
+        Dim Rel = "probe\alt404\a.bin", Token = "alt404", Size = 1024L
+        Dim Req0 = Req(BaseUrl & "/404/" & Token, Rel, Sha1Hex(Pattern(Size, Token)), Size)
+        Req0.AltUrls = New List(Of String) From {BaseUrl & "/ok/" & Token & "/" & Size}
+        Dim R = Find(Batch(One(Req0), New PluginDownloadOptions()), Rel)
+        Check("alt-404", R IsNot Nothing AndAlso R.Status = "Ok" AndAlso R.Bytes = Size, Desc(R))
+    End Sub
+
+    ''' <summary>首源 200 但内容不对（SHA-1 不符），换源后成功。</summary>
+    Private Sub CaseAltBad()
+        Dim Rel = "probe\altbad\a.bin", Token = "altbad", Size = 2048L
+        Dim Req0 = Req(BaseUrl & "/wrong/" & Token, Rel, Sha1Hex(Pattern(Size, Token)), Size)
+        Req0.AltUrls = New List(Of String) From {BaseUrl & "/ok/" & Token & "/" & Size}
+        Dim R = Find(Batch(One(Req0), New PluginDownloadOptions()), Rel)
+        Check("alt-bad-content", R IsNot Nothing AndAlso R.Status = "Ok" AndAlso R.Bytes = Size, Desc(R))
+    End Sub
+
+    ''' <summary>三个源都是 404：失败，且逐源诊断都在。</summary>
+    Private Sub CaseAllFail()
+        Dim Rel = "probe\allfail\a.bin", Sha = Sha1Hex(Pattern(KiB, "allfail"))
+        Dim Req0 = Req(BaseUrl & "/404/allfail-1", Rel, Sha, 0)
+        Req0.AltUrls = New List(Of String) From {BaseUrl & "/404/allfail-2", BaseUrl & "/404/allfail-3"}
+        Dim R = Find(Batch(One(Req0), New PluginDownloadOptions()), Rel)
+        Dim Msg As String = If(R Is Nothing, "", R.Message)
+        Dim Ok0 As Boolean = R IsNot Nothing AndAlso R.Status = "Failed" AndAlso
+            Msg.Contains("全部下载源均失败") AndAlso CountOf(Msg, "源") >= 4
+        Check("all-fail-diagnostics", Ok0, If(R Is Nothing, "没有结果", R.Status & " | " & Msg))
+    End Sub
+
+    ''' <summary>5 个源全失败：尝试预算 3 次封顶，第 4/5 个源不该被请求。</summary>
+    Private Sub CaseMaxAttempts()
+        Dim Rel = "probe\max3\a.bin", Sha = Sha1Hex(Pattern(KiB, "max3"))
+        Dim Req0 = Req(BaseUrl & "/404/max3-1", Rel, Sha, 0)
+        Req0.AltUrls = New List(Of String) From {
+            BaseUrl & "/404/max3-2", BaseUrl & "/404/max3-3", BaseUrl & "/404/max3-4", BaseUrl & "/404/max3-5"}
+        Dim R = Find(Batch(One(Req0), New PluginDownloadOptions()), Rel)
+        Dim Msg As String = If(R Is Nothing, "", R.Message)
+        '诊断里含 "全部下载源均失败" 一处 + 每次尝试一处
+        Dim DiagCount As Integer = CountOf(Msg, "源")
+        Check("max-3-attempts", R IsNot Nothing AndAlso R.Status = "Failed" AndAlso DiagCount = 4,
+              Desc(R) & " 诊断条数=" & (DiagCount - 1).ToString())
+    End Sub
+
+    ' ---------- 场景 6–7：16 GiB 上限边界 ----------
+
+    ''' <summary>声明长度恰好等于上限应当放行（这里用「目标已存在 + Overwrite=False → Skipped」证明它没被判 TooLarge），
+    ''' 多 1 字节必须 TooLarge。</summary>
+    Private Sub CaseLimitBoundary()
+        Dim Rel = "probe\limit\a.bin", Token = "limit-boundary", Size = 64L
+        Dim Seed = Batch(One(Req(BaseUrl & "/ok/" & Token & "/" & Size, Rel, Sha1Hex(Pattern(Size, Token)), Size)),
+                         New PluginDownloadOptions())
+        Dim First = Find(Seed, Rel)
+
+        Dim ExactOpts As New PluginDownloadOptions With {.Overwrite = False, .TotalLimitBytes = HostLimit}
+        Dim ExactReq = Req(BaseUrl & "/ok/" & Token & "/" & Size, Rel, "", HostLimit)
+        Dim Exact = Find(Batch(One(ExactReq), ExactOpts), Rel)
+
+        Dim OverOpts As New PluginDownloadOptions With {.Overwrite = False, .TotalLimitBytes = HostLimit}
+        Dim OverReq = Req(BaseUrl & "/ok/" & Token & "/" & Size, Rel, "", HostLimit + 1)
+        Dim Over = Find(Batch(One(OverReq), OverOpts), Rel)
+
+        Check("limit-boundary",
+              First IsNot Nothing AndAlso First.Status = "Ok" AndAlso
+              Exact IsNot Nothing AndAlso Exact.Status = "Skipped" AndAlso
+              Over IsNot Nothing AndAlso Over.Status = "TooLarge",
+              "首下=" & Desc(First) & " 恰好16GiB=" & Desc(Exact) & " +1字节=" & Desc(Over))
+    End Sub
+
+    ' ---------- 场景 8–10：断点续传 ----------
+
+    ''' <summary>断线：第一次只发一半就断开，同一次调用里带 Range 续传成功。</summary>
+    Private Sub CaseResumeDropOnce()
+        Dim Rel = "probe\resume-drop\a.bin", Token = "resume-drop", Size = 4 * 64 * KiB
+        Dim Opts As New PluginDownloadOptions With {.Resume = True}
+        Dim Files = One(Req(BaseUrl & "/droponce/" & Token & "/" & Size, Rel, Sha1Hex(Pattern(Size, Token)), Size))
+        Dim R = Find(Batch(Files, Opts), Rel)
+        Check("resume-droponce", R IsNot Nothing AndAlso R.Status = "Ok" AndAlso R.Bytes = Size, Desc(R))
+    End Sub
+
+    ''' <summary>服务器忽略 Range 一直回 200：每次都从头重下，因此永远补不齐（Failed，且消息是「只收到」）；
+    ''' 同一个临时文件留下来后，换一个正常源再调用一次应当续传成功。</summary>
+    Private Sub CaseResumeNoRange()
+        Dim Rel = "probe\resume-norange\a.bin", Token = "resume-norange", Size = 4 * 64 * KiB
+        Dim Opts As New PluginDownloadOptions With {.Resume = True}
+        Dim Bad = Find(Batch(One(Req(BaseUrl & "/drop/" & Token & "/" & Size, Rel, Sha1Hex(Pattern(Size, Token)), Size)), Opts), Rel)
+        Dim Good = Find(Batch(One(Req(BaseUrl & "/ok/" & Token & "/" & Size, Rel, Sha1Hex(Pattern(Size, Token)), Size)), Opts), Rel)
+        Dim BadOk As Boolean = Bad IsNot Nothing AndAlso Bad.Status = "Failed" AndAlso Bad.Message.Contains("只收到")
+        Check("resume-norange-restart",
+              BadOk AndAlso Good IsNot Nothing AndAlso Good.Status = "Ok" AndAlso Good.Bytes = Size,
+              "忽略Range=" & Desc(Bad) & " 改正常源=" & Desc(Good))
+    End Sub
+
+    ''' <summary>206 的 Content-Range 总长与声明不符：丢掉半截文件从头重下，最终成功。</summary>
+    Private Sub CaseResumeBadTotal()
+        Dim Rel = "probe\resume-badtotal\a.bin", Token = "resume-badtotal", Size = 4 * 64 * KiB
+        Dim Opts As New PluginDownloadOptions With {.Resume = True}
+        '先用忽略 Range 的源制造 64 KiB 半截临时文件
+        Dim Seed = Find(Batch(One(Req(BaseUrl & "/drop/" & Token & "/" & Size, Rel, Sha1Hex(Pattern(Size, Token)), Size)), Opts), Rel)
+        Dim R = Find(Batch(One(Req(BaseUrl & "/badrange/" & Token & "/" & Size, Rel, Sha1Hex(Pattern(Size, Token)), Size)), Opts), Rel)
+        Check("resume-badtotal-restart",
+              Seed IsNot Nothing AndAlso Seed.Status = "Failed" AndAlso R IsNot Nothing AndAlso R.Status = "Ok" AndAlso R.Bytes = Size,
+              "造半截=" & Desc(Seed) & " 总长不符后=" & Desc(R))
+    End Sub
+
+    ' ---------- 场景 11–12：逐文件取消 ----------
+
+    ''' <summary>取消正在下载的文件：只终止这一条。</summary>
+    Private Sub CaseCancelRunning()
+        Dim Rel = "probe\cancel-run\a.bin", Token = "cancel-run", Size = 192 * KiB
+        Dim Files = One(Req(BaseUrl & "/slowish/" & Token & "/" & Size, Rel, "", Size))
+        Dim Opts As New PluginDownloadOptions With {.Resume = True}
+        EventResults = Nothing
+        EventGate.Reset()
+        Dim Handle = HostRef.DownloadFiles(Files, Opts)
+        Dim Canceller As New System.Threading.Thread(
+            Sub()
+                System.Threading.Thread.Sleep(700)
+                Handle.CancelFile(Rel)
+            End Sub)
+        Canceller.IsBackground = True
+        Canceller.Start()
+        Handle.Wait()
+        Dim Ignored As Boolean = EventGate.Wait(3000)
+        Dim R = Find(EventResults, Rel)
+        Check("cancel-running", R IsNot Nothing AndAlso R.Status = "Canceled", Desc(R))
+    End Sub
+
+    ''' <summary>取消还在排队的文件：前一个照常完成，被取消的那条记为 Canceled。</summary>
+    Private Sub CaseCancelQueued()
+        Dim RelA = "probe\cancel-queue\a.bin", RelB = "probe\cancel-queue\b.bin"
+        Dim Files As New List(Of PluginDownloadRequest) From {
+            Req(BaseUrl & "/slowish/cancel-queue-a/196608", RelA, "", 192 * KiB),
+            Req(BaseUrl & "/ok/cancel-queue-b/1024", RelB, "", 1024)}
+        Dim Opts As New PluginDownloadOptions With {.Resume = True}
+        EventResults = Nothing
+        EventGate.Reset()
+        Dim Handle = HostRef.DownloadFiles(Files, Opts)
+        Dim Canceller As New System.Threading.Thread(
+            Sub()
+                System.Threading.Thread.Sleep(500)
+                Handle.CancelFile(RelB)
+            End Sub)
+        Canceller.IsBackground = True
+        Canceller.Start()
+        Handle.Wait()
+        Dim Ignored As Boolean = EventGate.Wait(3000)
+        Dim A = Find(EventResults, RelA)
+        Dim B = Find(EventResults, RelB)
+        Check("cancel-queued", A IsNot Nothing AndAlso A.Status = "Ok" AndAlso B IsNot Nothing AndAlso B.Status = "Canceled",
+              "前一个=" & Desc(A) & " 排队取消=" & Desc(B))
+    End Sub
+
+    ' ---------- 场景 13–15：超时 / 限速 / 并发 ----------
+
+    ''' <summary>连接建立后服务器不再发数据：读超时必须打断，不能挂死。</summary>
+    Private Sub CaseTimeout()
+        Dim Rel = "probe\timeout\a.bin"
+        Dim Opts As New PluginDownloadOptions With {.Resume = True, .ConnectTimeoutMs = 2000, .ReadTimeoutMs = 2000}
+        Dim Files = One(Req(BaseUrl & "/stall/timeout-1", Rel, "", 0))
+        Dim Watch As Date = Date.UtcNow
+        Dim R = Find(Batch(Files, Opts), Rel)
+        Dim Seconds = (Date.UtcNow - Watch).TotalSeconds
+        Check("read-timeout", R IsNot Nothing AndAlso R.Status <> "Ok" AndAlso Seconds < 30,
+              Desc(R) & " 耗时=" & Seconds.ToString("0.0") & "s")
+    End Sub
+
+    ''' <summary>限速：196608 字节按 200000 B/s 不该快过理论值。</summary>
+    Private Sub CaseRateLimit()
+        Dim Rel = "probe\rate\a.bin", Token = "rate-1", Size = 192 * KiB
+        Dim Opts As New PluginDownloadOptions With {.Resume = True, .MaxBytesPerSecond = 200000}
+        Dim Files = One(Req(BaseUrl & "/ok/" & Token & "/" & Size, Rel, Sha1Hex(Pattern(Size, Token)), Size))
+        Dim Watch As Date = Date.UtcNow
+        Dim R = Find(Batch(Files, Opts), Rel)
+        Dim Ms = (Date.UtcNow - Watch).TotalMilliseconds
+        Dim Floor As Double = Size / 200000.0 * 1000 * 0.8
+        Check("rate-limit", R IsNot Nothing AndAlso R.Status = "Ok" AndAlso Ms >= Floor,
+              Desc(R) & " 耗时=" & Ms.ToString("0") & "ms 理论下限=" & Floor.ToString("0") & "ms")
+    End Sub
+
+    ''' <summary>4 路并发必须明显快于串行。</summary>
+    Private Sub CaseParallel()
+        Dim Size = 96 * KiB
+        Dim Par = ParallelBatch("par", 4, Size, 4)
+        Dim Ser = ParallelBatch("ser", 4, Size, 1)
+        Check("parallel-4-vs-serial",
+              Par.AllOk AndAlso Ser.AllOk AndAlso Par.Ms < Ser.Ms * 0.85,
+              "4路=" & Par.Ms.ToString("0") & "ms 串行=" & Ser.Ms.ToString("0") & "ms 文件数=" & Par.Count.ToString())
+    End Sub
+
+    Private Class BatchStat
+        Public Count As Integer
+        Public AllOk As Boolean
+        Public Ms As Double
+    End Class
+
+    Private Function ParallelBatch(Prefix As String, N As Integer, Size As Long, Parallelism As Integer) As BatchStat
+        Dim Files As New List(Of PluginDownloadRequest)
+        For I As Integer = 1 To N
+            Files.Add(Req(BaseUrl & "/slowish/" & Prefix & "-" & I & "/" & Size, "probe\parallel\" & Prefix & "\" & I & ".bin", "", Size))
+        Next
+        Dim Opts As New PluginDownloadOptions With {.Resume = True, .MaxParallelDownloads = Parallelism}
+        Dim Watch As Date = Date.UtcNow
+        Dim Results = Batch(Files, Opts)
+        Dim Stat As New BatchStat With {.Count = If(Results Is Nothing, 0, Results.Count), .Ms = (Date.UtcNow - Watch).TotalMilliseconds}
+        Stat.AllOk = Results IsNot Nothing AndAlso Results.Count = N AndAlso
+            Results.TrueForAll(Function(R) R.Status = "Ok")
+        Return Stat
+    End Function
+
+    ' ---------- 基础设施 ----------
+
+    Private Function Batch(Files As List(Of PluginDownloadRequest), Opts As PluginDownloadOptions) As List(Of PluginDownloadItemResult)
+        EventResults = Nothing
+        EventGate.Reset()
+        Dim Handle = HostRef.DownloadFiles(Files, Opts)
+        Handle.Wait()
+        Dim Ignored As Boolean = EventGate.Wait(3000)
+        Return EventResults
+    End Function
+
+    Private Shared Function Req(Url As String, RelPath As String, Sha As String, Size As Long) As PluginDownloadRequest
+        Return New PluginDownloadRequest With {.Url = Url, .RelativePath = RelPath, .Sha1 = If(Sha, ""), .Size = Size}
+    End Function
+
+    Private Shared Function One(Item As PluginDownloadRequest) As List(Of PluginDownloadRequest)
+        Return New List(Of PluginDownloadRequest) From {Item}
+    End Function
+
+    Private Shared Function Find(Results As List(Of PluginDownloadItemResult), RelPath As String) As PluginDownloadItemResult
+        If Results Is Nothing Then Return Nothing
+        For Each Item In Results
+            If Item IsNot Nothing AndAlso String.Equals(Item.RelativePath, RelPath, StringComparison.OrdinalIgnoreCase) Then Return Item
+        Next
+        Return Nothing
+    End Function
+
+    Private Shared Function Desc(Item As PluginDownloadItemResult) As String
+        If Item Is Nothing Then Return "<无结果>"
+        Return Item.Status & "(" & Item.Bytes.ToString() & "B)" & If(String.IsNullOrEmpty(Item.Message), "", "：" & Item.Message)
+    End Function
+
+    Private Shared Function CountOf(Text As String, Needle As String) As Integer
+        If Text Is Nothing OrElse Needle Is Nothing OrElse Needle.Length = 0 Then Return 0
+        Dim Count As Integer = 0, Index As Integer = 0
+        While True
+            Index = Text.IndexOf(Needle, Index, StringComparison.Ordinal)
+            If Index < 0 Then Exit While
+            Count += 1
+            Index += Needle.Length
+        End While
+        Return Count
+    End Function
+
+    ' ---------- 内容公式：必须与 download-server.ps1 的 ProbeServer 完全一致 ----------
+
+    ''' <summary>FNV-1a(32) 的最低字节，作为内容种子。</summary>
+    Private Shared Function SeedOf(Token As String) As Integer
+        Dim Hash As ULong = 2166136261UL
+        For Each Ch As Char In If(Token, "")
+            Hash = Hash Xor CULng(AscW(Ch) And &HFF)
+            Hash = (Hash * 16777619UL) And &HFFFFFFFFUL
+        Next
+        Return CInt(Hash And &HFFUL)
+    End Function
+
+    ''' <summary>byte[i] = (i*31 + seed) &amp; 0xFF。</summary>
+    Private Shared Function Pattern(Size As Long, Token As String) As Byte()
+        If Size <= 0 Then Return New Byte() {}
+        Dim Buffer(CInt(Size) - 1) As Byte
+        Dim Seed As Integer = SeedOf(Token)
+        For I As Long = 0 To Size - 1
+            Buffer(CInt(I)) = CByte((I * 31 + Seed) And &HFFL)
+        Next
+        Return Buffer
+    End Function
+
+    Private Shared Function Sha1Hex(Data As Byte()) As String
+        Using Hasher = System.Security.Cryptography.SHA1.Create()
+            Dim Hash = Hasher.ComputeHash(Data)
+            Return BitConverter.ToString(Hash).Replace("-", "").ToLowerInvariant()
+        End Using
+    End Function
+
+    ' ---------- 报告 ----------
+
+    Private Sub Record(Name As String, Pass As Boolean, Detail As String)
+        Dim Line As String = "{""name"":""" & Esc(Name) & """,""pass"":" & If(Pass, "true", "false") & ",""detail"":""" & Esc(Detail) & """}"
+        SyncLock ReportGate
+            Lines.Add(Line)
+        End SyncLock
+        HostRef.LogInfo("[下载探针] " & If(Pass, "PASS ", "FAIL ") & Name & "  " & Detail)
+    End Sub
+
+    Private Sub Check(Name As String, Pass As Boolean, Detail As String)
+        Record(Name, Pass, Detail)
+    End Sub
+
+    Private Sub WriteReport(Started As DateTime)
+        Try
+            Dim Builder As New StringBuilder()
+            Builder.Append("{""base"":""" & Esc(BaseUrl) & """,""startedAt"":""" & Esc(Started.ToString("o")) & """,""finishedAt"":""" & Esc(DateTime.UtcNow.ToString("o")) & """,""cases"":[")
+            SyncLock ReportGate
+                Builder.Append(String.Join(",", Lines))
+            End SyncLock
+            Builder.Append("]}")
+            IO.Directory.CreateDirectory(HostRef.DataFolder)
+            IO.File.WriteAllText(IO.Path.Combine(HostRef.DataFolder, "report.json"), Builder.ToString(), New UTF8Encoding(False))
+            HostRef.LogInfo("[下载探针] 报告已写入 " & IO.Path.Combine(HostRef.DataFolder, "report.json"))
+        Catch ex As Exception
+            HostRef.LogWarn("下载探针写报告失败：" & ex.ToString())
+        End Try
+    End Sub
+
+    Private Shared Function Esc(Text As String) As String
+        If Text Is Nothing Then Return ""
+        Dim Builder As New StringBuilder(Text.Length + 16)
+        For Each Ch As Char In Text
+            Select Case Ch
+                Case """"c : Builder.Append("\""")
+                Case "\"c : Builder.Append("\\")
+                Case ChrW(10) : Builder.Append("\n")
+                Case ChrW(13) : Builder.Append("\r")
+                Case ChrW(9) : Builder.Append("\t")
+                Case Else
+                    If AscW(Ch) < 32 Then
+                        Builder.Append("\u" & AscW(Ch).ToString("x4"))
+                    Else
+                        Builder.Append(Ch)
+                    End If
+            End Select
+        Next
+        Return Builder.ToString()
+    End Function
+End Class

@@ -353,3 +353,7 @@ samples/**/*.pclplugin
 
 # 本地页面审视工具输出（不入库）
 .taste-skill/
+
+# 下载引擎 e2e 的隔离工作目录与探针编译产物（运行测试才会生成）
+tools/tests/.work/
+tools/tests/download-probe/*.dll

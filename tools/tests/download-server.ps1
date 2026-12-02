@@ -1,0 +1,646 @@
+﻿<#
+.SYNOPSIS
+    插件下载探针用的本地测试服务器（127.0.0.1:18760）。
+
+.DESCRIPTION
+    这是 handoff 第 6 节里那个「自建 18760 测试服务器」的可复用版本。用 TcpListener 手写
+    HTTP/1.1，而不是 HttpListener，原因是这些用例必须能被精确控制：
+
+      * 忽略 Range 的 200、总长不符的 206、半路 RST 掉线、只发头部不发正文的 stall，
+        HttpListener 都做不到（它会把响应缓冲完再发，也不让你中途断开）；
+      * HttpListener 在非管理员账户下需要 urlacl 预留，TcpListener 不需要。
+
+    内容按 token 生成：byte[i] = (i * 31 + Seed(token)) & 0xFF，Seed 是 FNV-1a 32 位哈希
+    的最低字节。探针插件用同一套算法在本机算出期望的 SHA-1，所以不需要额外传文件。
+
+    路由（方法不敏感，只认 GET）：
+      /ok/<token>/<size>        200 或 206（支持 Range），size 字节
+      /404/<token>              404
+      /wrong/<token>[/<size>]     200，size 字节（默认 1024）且内容与 /ok/<token> 不同（触发 SHA-1 不符）
+      /slow/<token>             200，196608 字节，48 KiB/s（约 4 秒）
+      /stall/<token>            200，声明 1 MiB，只发 4096 字节后挂住
+      /drop/<token>[/<size>]      200，声明 size（默认 512 KiB），只发 65536 字节就 FIN（模拟半路掉线）
+      /droponce/<token>/<size>  第一次（无 Range）RST，带 Range 的后续请求正常续传
+      /norange/<token>/<size>   永远 200 全量，忽略 Range
+      /badrange/<token>/<size>  带 Range 时回 206，但 Content-Range 总长比真实大 1
+      /huge/<token>             200，声明 16 GiB，不发正文
+      /_stats                   统计 JSON（hits / bytes / 每行日志）
+      /_log                     原始日志文本（path|range|status|bytes）
+      /_reset                   清零统计
+      /_shutdown                停止服务器
+
+.PARAMETER SelfTest
+    起服务、跑一组针对路由与边界行为的自检、打印结果并退出。用来验证服务器本身，
+    不需要启动器，也不需要探针插件。
+
+.EXAMPLE
+    pwsh -File tools\tests\download-server.ps1
+    pwsh -File tools\tests\download-server.ps1 -SelfTest
+#>
+[CmdletBinding()]
+param(
+    [int]$Port = 18760,
+    [string]$LogPath = '',
+    [switch]$SelfTest
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$source = @'
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+
+public static class ProbeServer
+{
+    const int KiB = 1024;
+    static TcpListener _listener;
+    static volatile bool _stop;
+    static readonly object Gate = new object();
+    static readonly Dictionary<string, int> Hits = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    static readonly Dictionary<string, long> Sent = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+    static readonly List<string> Log = new List<string>();
+    static readonly object LogGate = new object();
+    static string _logPath;
+    static string _started;
+    public static int Port;
+
+    public static void Run(int port, string logPath)
+    {
+        Port = port;
+        _logPath = logPath;
+        _started = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+        _stop = false;
+        _listener = new TcpListener(IPAddress.Loopback, port);
+        _listener.Start(64);
+        try
+        {
+            while (!_stop)
+            {
+                TcpClient client;
+                try { client = _listener.AcceptTcpClient(); }
+                catch (SocketException) { if (_stop) break; throw; }
+                catch (InvalidOperationException) { break; }
+                ThreadPool.QueueUserWorkItem(delegate(object state) { Handle((TcpClient)state); }, client);
+            }
+        }
+        finally
+        {
+            try { _listener.Stop(); } catch { }
+            _listener = null;
+        }
+    }
+
+    public static void Stop()
+    {
+        _stop = true;
+        try { if (_listener != null) _listener.Stop(); } catch { }
+    }
+
+    // ---------- 内容生成：与 VB 探针共用同一套公式 ----------
+    public static int SeedOf(string token)
+    {
+        uint hash = 2166136261u;
+        foreach (char c in (token ?? ""))
+        {
+            hash ^= (byte)(c & 0xFF);
+            hash *= 16777619u;
+        }
+        return (int)(hash & 0xFF);
+    }
+
+    public static byte[] Pattern(long size, string token)
+    {
+        if (size < 0) size = 0;
+        byte[] buf = new byte[size];
+        int seed = SeedOf(token);
+        for (long i = 0; i < size; i++) buf[i] = (byte)((i * 31 + seed) & 0xFF);
+        return buf;
+    }
+
+    // ---------- 连接处理 ----------
+    static void Handle(TcpClient client)
+    {
+        string path = ""; string rangeHeader = ""; int status = 0; long written = 0;
+        bool abort = false;
+        try
+        {
+            using (client)
+            {
+                client.NoDelay = true;
+                client.ReceiveTimeout = 5000;
+                client.SendTimeout = 120000;
+                NetworkStream stream = client.GetStream();
+                string head = ReadHead(stream);
+                if (head == null) return;
+                string[] lines = head.Split(new string[] { "\r\n" }, StringSplitOptions.None);
+                string[] requestLine = lines[0].Split(' ');
+                if (requestLine.Length < 2) return;
+                path = requestLine[1];
+                int query = path.IndexOf('?');
+                if (query >= 0) path = path.Substring(0, query);
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    int colon = lines[i].IndexOf(':');
+                    if (colon <= 0) continue;
+                    if (string.Equals(lines[i].Substring(0, colon).Trim(), "Range", StringComparison.OrdinalIgnoreCase))
+                        rangeHeader = lines[i].Substring(colon + 1).Trim();
+                }
+                Count(path);
+                status = Serve(stream, path, rangeHeader, out written, out abort);
+            }
+        }
+        catch (Exception ex)
+        {
+            status = status == 0 ? -1 : status;
+            Note(path, rangeHeader, status, written, "EX " + ex.GetType().Name);
+            return;
+        }
+        Note(path, rangeHeader, status, written, abort ? "abort" : "");
+    }
+
+    static string ReadHead(NetworkStream stream)
+    {
+        MemoryStream buffer = new MemoryStream();
+        byte[] one = new byte[1];
+        int matched = 0;
+        while (true)
+        {
+            int n = stream.Read(one, 0, 1);
+            if (n <= 0) return null;
+            buffer.WriteByte(one[0]);
+            if ((matched == 0 || matched == 2) && one[0] == (byte)'\r') matched++;
+            else if ((matched == 1 || matched == 3) && one[0] == (byte)'\n') matched++;
+            else if (one[0] == (byte)'\r') matched = 1;
+            else matched = 0;
+            if (matched == 4) break;
+            if (buffer.Length > 64 * 1024) return null;
+        }
+        return Encoding.ASCII.GetString(buffer.ToArray());
+    }
+
+    static string Segment(string path, int index)
+    {
+        string[] parts = path.Trim('/').Split('/');
+        return index < parts.Length ? parts[index] : "";
+    }
+
+    static long SegmentLong(string path, int index, long fallback)
+    {
+        long value;
+        if (long.TryParse(Segment(path, index), NumberStyles.Integer, CultureInfo.InvariantCulture, out value) && value >= 0)
+            return value;
+        return fallback;
+    }
+
+    static long ParseRangeStart(string rangeHeader)
+    {
+        if (string.IsNullOrEmpty(rangeHeader)) return -1;
+        string value = rangeHeader.Trim();
+        if (!value.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase)) return -1;
+        value = value.Substring(6).Trim();
+        int dash = value.IndexOf('-');
+        if (dash <= 0) return -1;
+        long start;
+        if (!long.TryParse(value.Substring(0, dash), NumberStyles.Integer, CultureInfo.InvariantCulture, out start)) return -1;
+        return start;
+    }
+
+    static int Serve(NetworkStream stream, string path, string rangeHeader, out long written, out bool abort)
+    {
+        written = 0; abort = false;
+        string kind = Segment(path, 0).ToLowerInvariant();
+        string token = Segment(path, 1);
+        long rangeStart = ParseRangeStart(rangeHeader);
+
+        switch (kind)
+        {
+            case "_stats":
+                return WriteJson(stream, StatsJson(), out written);
+            case "_log":
+                return WriteText(stream, LogText(), out written);
+            case "_reset":
+                lock (Gate) { Hits.Clear(); Sent.Clear(); Log.Clear(); }
+                return WriteText(stream, "reset", out written);
+            case "_shutdown":
+                WriteText(stream, "bye", out written);
+                Stop();
+                return 200;
+            case "404":
+                return WriteText(stream, "not found", out written, 404);
+            case "wrong":
+            {
+                long wrongSize = SegmentLong(path, 2, KiB);
+                return WriteBytes(stream, Pattern(wrongSize, "wrong:" + token), false, 0, out written, 200);
+            }
+            case "huge":
+                WriteHead(stream, 200, 17179869184L, false, 0, out written);
+                while (!_stop) Thread.Sleep(200);
+                return 200;
+            case "stall":
+                WriteHead(stream, 200, 1048576, false, 0, out written);
+                WriteChunk(stream, Pattern(4096, "stall:" + token), ref written);
+                for (int i = 0; i < 600 && !_stop; i++) Thread.Sleep(200);
+                return 200;
+            case "drop":
+            {
+                long dropSize = SegmentLong(path, 2, 524288);
+                WriteHead(stream, 200, dropSize, false, 0, out written);
+                WriteChunk(stream, Pattern(Math.Min(65536, dropSize), token), ref written);
+                abort = true;
+                try { return 200; }
+                finally { GracefulClose(stream); }
+            }
+            case "droponce":
+            {
+                long size = SegmentLong(path, 2, 262144);
+                if (rangeStart >= 0)
+                    return WriteBytes(stream, Pattern(size, token), true, rangeStart, out written, 206);
+                WriteHead(stream, 200, size, false, 0, out written);
+                WriteChunk(stream, Pattern(65536, token), ref written);
+                abort = true;
+                try { return 200; }
+                finally { GracefulClose(stream); }
+            }
+            case "norange":
+            {
+                long size = SegmentLong(path, 2, 65536);
+                return WriteBytes(stream, Pattern(size, token), false, 0, out written, 200);
+            }
+            case "badrange":
+            {
+                long size = SegmentLong(path, 2, 65536);
+                if (rangeStart >= 0)
+                    return WriteBytes(stream, Pattern(size, token), true, rangeStart, out written, 206, size + 1);
+                return WriteBytes(stream, Pattern(size, token), false, 0, out written, 200);
+            }
+            case "slow":
+                return WriteSlow(stream, Pattern(196608, token), 4096, 85, out written);
+            case "slowish":
+            {
+                long size = SegmentLong(path, 2, 98304);
+                return WriteSlow(stream, Pattern(size, token), 4096, 85, out written);
+            }
+            case "ok":
+            case "":
+            {
+                long size = SegmentLong(path, 2, 65536);
+                if (rangeStart >= 0)
+                    return WriteBytes(stream, Pattern(size, token), true, rangeStart, out written, 206);
+                return WriteBytes(stream, Pattern(size, token), false, 0, out written, 200);
+            }
+            default:
+                return WriteText(stream, "unknown route: " + path, out written, 404);
+        }
+    }
+
+    static void GracefulClose(NetworkStream stream)
+    {
+        try { stream.Socket.Shutdown(SocketShutdown.Send); } catch { }
+    }
+
+    static void ResetConnection(NetworkStream stream)
+    {
+        try
+        {
+            Socket socket = stream.Socket;
+            if (socket != null)
+            {
+                socket.LingerState = new LingerOption(true, 0);
+                socket.Close();
+            }
+        }
+        catch { }
+    }
+
+    // ---------- 响应写入 ----------
+    static void WriteHead(NetworkStream stream, int status, long length, bool range, long rangeStart, out long written)
+    {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("HTTP/1.1 ").Append(status.ToString(CultureInfo.InvariantCulture)).Append(status == 206 ? " Partial Content" : (status == 404 ? " Not Found" : " OK")).Append("\r\n");
+        sb.Append("Content-Type: text/plain; charset=utf-8\r\n");
+        sb.Append("Accept-Ranges: bytes\r\n");
+        sb.Append("Content-Length: ").Append(length.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+        if (status == 206)
+            sb.Append("Content-Range: bytes ").Append(rangeStart.ToString(CultureInfo.InvariantCulture)).Append("-")
+              .Append((rangeStart + length - 1).ToString(CultureInfo.InvariantCulture)).Append("/")
+              .Append((rangeStart + length).ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+        sb.Append("Connection: close\r\n\r\n");
+        byte[] head = Encoding.ASCII.GetBytes(sb.ToString());
+        stream.Write(head, 0, head.Length);
+        stream.Flush();
+        written = 0;
+    }
+
+    static int WriteBytes(NetworkStream stream, byte[] body, bool range, long rangeStart, out long written, int status, long totalOverride = -1)
+    {
+        long total = totalOverride >= 0 ? totalOverride : body.Length;
+        long start = range && rangeStart > 0 ? Math.Min(rangeStart, body.Length) : 0;
+        long length = body.Length - start;
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("HTTP/1.1 ").Append(status.ToString(CultureInfo.InvariantCulture)).Append(status == 206 ? " Partial Content" : " OK").Append("\r\n");
+        sb.Append("Content-Type: text/plain; charset=utf-8\r\n");
+        sb.Append("Accept-Ranges: bytes\r\n");
+        sb.Append("Content-Length: ").Append(length.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+        if (status == 206)
+            sb.Append("Content-Range: bytes ").Append(start.ToString(CultureInfo.InvariantCulture)).Append("-")
+              .Append((start + length - 1).ToString(CultureInfo.InvariantCulture)).Append("/")
+              .Append(total.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+        sb.Append("Connection: close\r\n\r\n");
+        byte[] head = Encoding.ASCII.GetBytes(sb.ToString());
+        stream.Write(head, 0, head.Length);
+        stream.Flush();
+
+        written = 0;
+        WriteChunk(stream, Slice(body, start), ref written);
+        return status;
+    }
+
+    static int WriteSlow(NetworkStream stream, byte[] body, int chunkSize, int delayMs, out long written)
+    {
+        WriteHead(stream, 200, body.Length, false, 0, out written);
+        for (int offset = 0; offset < body.Length; offset += chunkSize)
+        {
+            int count = Math.Min(chunkSize, body.Length - offset);
+            byte[] chunk = new byte[count];
+            Buffer.BlockCopy(body, offset, chunk, 0, count);
+            stream.Write(chunk, 0, count);
+            stream.Flush();
+            written += count;
+            Thread.Sleep(delayMs);
+        }
+        return 200;
+    }
+
+    static int WriteText(NetworkStream stream, string text, out long written, int status = 200)
+    {
+        byte[] body = Encoding.UTF8.GetBytes(text);
+        return WriteBytes(stream, body, false, 0, out written, status);
+    }
+
+    static int WriteJson(NetworkStream stream, string text, out long written)
+    {
+        return WriteText(stream, text, out written);
+    }
+
+    static void WriteChunk(NetworkStream stream, byte[] body, ref long written)
+    {
+        if (body == null || body.Length == 0) return;
+        const int Step = 16384;
+        for (int offset = 0; offset < body.Length; offset += Step)
+        {
+            int count = Math.Min(Step, body.Length - offset);
+            stream.Write(body, offset, count);
+            written += count;
+        }
+        stream.Flush();
+    }
+
+    static byte[] Slice(byte[] body, long start)
+    {
+        if (start <= 0) return body;
+        if (start >= body.Length) return new byte[0];
+        int count = (int)(body.Length - start);
+        byte[] tail = new byte[count];
+        Buffer.BlockCopy(body, (int)start, tail, 0, count);
+        return tail;
+    }
+
+    // ---------- 统计 ----------
+    static void Count(string path)
+    {
+        string key = NormalizeKey(path);
+        lock (Gate)
+        {
+            int value;
+            Hits.TryGetValue(key, out value);
+            Hits[key] = value + 1;
+        }
+    }
+
+    static string NormalizeKey(string path)
+    {
+        // /ok/t1/65536 与 /ok/t1 视为同一条，便于按 token 统计请求次数
+        string[] parts = path.Trim('/').Split('/');
+        if (parts.Length >= 2 && parts[1].Length > 0) return "/" + parts[0].ToLowerInvariant() + "/" + parts[1];
+        return "/" + (parts.Length > 0 ? parts[0].ToLowerInvariant() : "");
+    }
+
+    static void Note(string path, string range, int status, long bytes, string extra)
+    {
+        string key = NormalizeKey(path);
+        lock (Gate)
+        {
+            long value;
+            Sent.TryGetValue(key, out value);
+            Sent[key] = value + bytes;
+        }
+        string line = key + "|" + (string.IsNullOrEmpty(range) ? "-" : range) + "|" + status.ToString(CultureInfo.InvariantCulture) + "|" + bytes.ToString(CultureInfo.InvariantCulture) + (string.IsNullOrEmpty(extra) ? "" : "|" + extra);
+        lock (LogGate)
+        {
+            Log.Add(line);
+            if (_logPath != null && _logPath.Length > 0)
+            {
+                try { File.AppendAllText(_logPath, line + Environment.NewLine, new UTF8Encoding(false)); } catch { }
+            }
+        }
+    }
+
+    static string StatsJson()
+    {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\"started\":\"").Append(_started).Append("\",\"hits\":{");
+        lock (Gate)
+        {
+            bool first = true;
+            foreach (KeyValuePair<string, int> pair in Hits)
+            {
+                if (!first) sb.Append(',');
+                first = false;
+                sb.Append(Escape(pair.Key)).Append(':').Append(pair.Value.ToString(CultureInfo.InvariantCulture));
+            }
+            sb.Append("},\"bytes\":{");
+            first = true;
+            foreach (KeyValuePair<string, long> pair in Sent)
+            {
+                if (!first) sb.Append(',');
+                first = false;
+                sb.Append(Escape(pair.Key)).Append(':').Append(pair.Value.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+        sb.Append("}}");
+        return sb.ToString();
+    }
+
+    static string LogText()
+    {
+        lock (LogGate) { return string.Join("\n", Log.ToArray()); }
+    }
+
+    static string Escape(string value)
+    {
+        StringBuilder sb = new StringBuilder("\"");
+        foreach (char c in value)
+        {
+            if (c == '"' || c == '\\') sb.Append('\\').Append(c);
+            else if (c < ' ') sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+            else sb.Append(c);
+        }
+        return sb.Append('"').ToString();
+    }
+}
+'@
+
+if (-not ('ProbeServer' -as [type])) {
+    Add-Type -TypeDefinition $source -Language CSharp -ErrorAction Stop
+}
+
+function Invoke-ProbeServer {
+    param([int]$ListenPort, [string]$ServerLog)
+
+    if (-not $ServerLog) { $ServerLog = [IO.Path]::Combine($env:TEMP, "pcl-download-probe-$ListenPort.log") }
+    Remove-Item $ServerLog -ErrorAction SilentlyContinue
+    [ProbeServer]::Run($ListenPort, $ServerLog)
+}
+
+function Test-ProbeServer {
+    param([int]$ListenPort)
+
+    $base = "http://127.0.0.1:$ListenPort"
+    $results = New-Object System.Collections.Generic.List[object]
+    $client = New-Object System.Net.Http.HttpClient
+    $client.Timeout = [TimeSpan]::FromSeconds(30)
+
+    function Add-Result {
+        param([string]$Name, [bool]$Pass, [string]$Detail)
+        $results.Add([pscustomobject]@{ Name = $Name; Pass = $Pass; Detail = $Detail })
+    }
+
+    try {
+        # 1) 全量 200
+        $resp = $client.GetAsync("$base/ok/selftest/4096").GetAwaiter().GetResult()
+        $body = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+        Add-Result 'ok:200' ($resp.StatusCode -eq 200 -and $body.Length -eq 4096) ("status=$([int]$resp.StatusCode) len=$($body.Length)")
+
+        # 2) Range 206，Content-Range 正确
+        $req = New-Object System.Net.Http.HttpRequestMessage ([System.Net.Http.HttpMethod]::Get), "$base/ok/selftest/4096"
+        $req.Headers.Range = New-Object System.Net.Http.Headers.RangeHeaderValue (1024, $null)
+        $resp = $client.SendAsync($req).GetAwaiter().GetResult()
+        $body = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+        $contentRange = $resp.Content.Headers.ContentRange.ToString()
+        Add-Result 'ok:206-range' ($resp.StatusCode -eq 206 -and $body.Length -eq 3072 -and $contentRange -eq 'bytes 1024-4095/4096') ("status=$([int]$resp.StatusCode) len=$($body.Length) cr=$contentRange")
+
+        # 3) 404 路由
+        $resp = $client.GetAsync("$base/404/t1").GetAwaiter().GetResult()
+        Add-Result '404' ($resp.StatusCode -eq 404) ("status=$([int]$resp.StatusCode)")
+
+        # 4) 忽略 Range 的 200
+        $req = New-Object System.Net.Http.HttpRequestMessage ([System.Net.Http.HttpMethod]::Get), "$base/norange/t1/2048"
+        $req.Headers.Range = New-Object System.Net.Http.Headers.RangeHeaderValue (512, $null)
+        $resp = $client.SendAsync($req).GetAwaiter().GetResult()
+        $body = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+        Add-Result 'norange:200-full' ($resp.StatusCode -eq 200 -and $body.Length -eq 2048) ("status=$([int]$resp.StatusCode) len=$($body.Length)")
+
+        # 5) 总长不符的 206
+        $req = New-Object System.Net.Http.HttpRequestMessage ([System.Net.Http.HttpMethod]::Get), "$base/badrange/t1/2048"
+        $req.Headers.Range = New-Object System.Net.Http.Headers.RangeHeaderValue (0, $null)
+        $resp = $client.SendAsync($req).GetAwaiter().GetResult()
+        $contentRange = $resp.Content.Headers.ContentRange.ToString()
+        Add-Result 'badrange:206-wrong-total' ($resp.StatusCode -eq 206 -and $contentRange -eq 'bytes 0-2047/2049') ("status=$([int]$resp.StatusCode) cr=$contentRange")
+
+        # 6) 半路 RST：读到的字节数少于声明长度
+        $partial = 0
+        try {
+            $resp = $client.GetAsync("$base/drop/t1", [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+            $buffer = New-Object byte[] 65536
+            while ($true) {
+                $n = $stream.Read($buffer, 0, $buffer.Length)
+                if ($n -le 0) { break }
+                $partial += $n
+            }
+        }
+        catch { }
+        Add-Result 'drop:truncated' ($partial -lt 524288) ("read=$partial")
+
+        # 7) stall：读超时
+        $stallTimedOut = $false
+        try {
+            $fast = New-Object System.Net.Http.HttpClient
+            $fast.Timeout = [TimeSpan]::FromSeconds(2)
+            $resp = $fast.GetAsync("$base/stall/t1", [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+            $buffer = New-Object byte[] 8192
+            while ($true) {
+                $n = $stream.Read($buffer, 0, $buffer.Length)
+                if ($n -le 0) { break }
+            }
+        }
+        catch [System.OperationCanceledException] { $stallTimedOut = $true }
+        catch { $stallTimedOut = $true }
+        Add-Result 'stall:timeout' $stallTimedOut 'reader cancelled'
+
+        # 8) 统计可读且计数在累加
+        $stats = $client.GetStringAsync("$base/_stats").GetAwaiter().GetResult() | ConvertFrom-Json
+        $hits = 0
+        foreach ($property in $stats.hits.PSObject.Properties) { if ($property.Name -eq '/ok/selftest') { $hits = [int]$property.Value } }
+        Add-Result 'stats:hits' ($hits -ge 2) ("/ok/selftest=$hits")
+    }
+    finally {
+        $client.Dispose()
+    }
+
+    $failed = @($results | Where-Object { -not $_.Pass })
+    foreach ($item in $results) {
+        $mark = if ($item.Pass) { 'PASS' } else { 'FAIL' }
+        Write-Host ('  [{0}] {1}  {2}' -f $mark, $item.Name, $item.Detail)
+    }
+    if ($failed.Count -eq 0) {
+        Write-Host ('自检通过：{0} 项' -f $results.Count)
+        return 0
+    }
+    Write-Host ('自检失败：{0}/{1} 项' -f $failed.Count, $results.Count)
+    return 1
+}
+
+if ($SelfTest) {
+    # 自检用独立进程跑服务器，避免 Add-Type 的静态状态在 Runspace 之间的差异
+    $selfExe = (Get-Process -Id $PID).Path
+    if (-not $selfExe) { $selfExe = [IO.Path]::Combine($PSHOME, 'pwsh.exe') }
+    $child = Start-Process -FilePath $selfExe -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Port', $Port
+    ) -PassThru -WindowStyle Hidden
+    try {
+        $ready = $false
+        for ($i = 0; $i -lt 50; $i++) {
+            Start-Sleep -Milliseconds 200
+            try {
+                $probe = New-Object System.Net.Sockets.TcpClient
+                $probe.Connect('127.0.0.1', $Port)
+                $probe.Close()
+                $ready = $true
+                break
+            }
+            catch { }
+        }
+        if (-not $ready) { throw "测试服务器未能在端口 $Port 上启动" }
+        $code = Test-ProbeServer -ListenPort $Port
+        try { Invoke-WebRequest -Uri "http://127.0.0.1:$Port/_shutdown" -TimeoutSec 5 -UseBasicParsing | Out-Null } catch { }
+    }
+    finally {
+        if (-not $child.HasExited) {
+            try { $child.WaitForExit(3000) | Out-Null } catch { }
+            if (-not $child.HasExited) { Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    exit $code
+}
+
+Invoke-ProbeServer -ListenPort $Port -ServerLog $LogPath

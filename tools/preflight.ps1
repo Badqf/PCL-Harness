@@ -101,6 +101,10 @@ $rules = @(
 foreach ($ps in (Get-ChildItem (Join-Path $root 'tools') -Filter *.ps1)) {
     $rules += @{ Path = ('tools/' + $ps.Name); Bom = $true; Eol = 'CRLF' }
 }
+# tools/tests 下的编排脚本同属 PowerShell 5.1 兼容契约（BOM + CRLF）
+foreach ($ps in (Get-ChildItem (Join-Path $root 'tools\tests') -Filter *.ps1 -ErrorAction SilentlyContinue)) {
+    $rules += @{ Path = ('tools/tests/' + $ps.Name); Bom = $true; Eol = 'CRLF' }
+}
 if (Test-Path (Join-Path $root 'build.ps1')) { $rules += @{ Path = 'build.ps1'; Bom = $true; Eol = 'CRLF' } }
 
 foreach ($rule in $rules) {

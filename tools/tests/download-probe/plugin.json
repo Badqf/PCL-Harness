@@ -1,0 +1,14 @@
+{
+  "id": "download-probe",
+  "name": "下载探针",
+  "version": "1.0.0",
+  "author": "PCL Harness",
+  "description": "tools/tests 自动化用的下载引擎探针：跑 14 个场景，把每条结果写进插件数据目录的 report.json。跑测试才装，平时别启用。",
+  "entry": "DownloadProbePlugin",
+  "dll": "DownloadProbe.dll",
+  "minApiVersion": 10,
+  "permissions": {
+    "net": { "hosts": [ "127.0.0.1" ] },
+    "instance.write": true
+  }
+}
