@@ -134,6 +134,56 @@ try {
     $env:PCL_PROBE_ABS_DIR = $absDir
     Info "可写白名单目录 $absDir（已通过 PCL_PROBE_ABS_DIR 传给探针）"
 
+    # 3.10.15 的整合包可选文件识别：造两个只够识别、不需要联网的整合包
+    Step '生成整合包样本'
+    $packDir = Join-Path $absDir 'packs'
+    New-Item -ItemType Directory -Path $packDir -Force | Out-Null
+    $utf8NoBom = New-Object Text.UTF8Encoding($false)
+    $rpSrc = Join-Path $packDir 'rp-src'
+    New-Item -ItemType Directory -Path $rpSrc -Force | Out-Null
+    $rpIndex = @'
+{
+  "formatVersion": 1,
+  "game": "minecraft",
+  "versionId": "1.0.0",
+  "name": "探针 Modrinth 包",
+  "files": [
+    { "path": "mods/optional-a.jar", "hashes": { "sha1": "0000000000000000000000000000000000000000" }, "env": { "client": "optional" }, "downloads": [ "http://127.0.0.1/optional-a.jar" ] },
+    { "path": "mods/optional-b.jar", "hashes": { "sha1": "0000000000000000000000000000000000000000" }, "env": { "client": "optional" }, "downloads": [ "http://127.0.0.1/optional-b.jar" ] },
+    { "path": "mods/required.jar", "hashes": { "sha1": "0000000000000000000000000000000000000000" }, "env": { "client": "required" }, "downloads": [ "http://127.0.0.1/required.jar" ] }
+  ],
+  "dependencies": { "minecraft": "1.20.1", "fabric-loader": "0.15.0" }
+}
+'@
+    [IO.File]::WriteAllText((Join-Path $rpSrc 'modrinth.index.json'), $rpIndex, $utf8NoBom)
+    $rpPack = Join-Path $packDir 'probe.mrpack'
+    if (Test-Path -LiteralPath $rpPack) { Remove-Item -LiteralPath $rpPack -Force }
+    Compress-Archive -Path (Join-Path $rpSrc '*') -DestinationPath $rpPack -CompressionLevel Optimal
+
+    $cfSrc = Join-Path $packDir 'cf-src'
+    New-Item -ItemType Directory -Path $cfSrc -Force | Out-Null
+    $cfManifest = @'
+{
+  "minecraft": { "version": "1.20.1", "modLoaders": [ { "id": "forge-47.2.0", "primary": true } ] },
+  "manifestType": "minecraftModpack",
+  "manifestVersion": 1,
+  "name": "探针 CurseForge 包",
+  "version": "1.0",
+  "files": [
+    { "projectID": 1, "fileID": 111, "required": true },
+    { "projectID": 2, "fileID": 222, "required": false },
+    { "projectID": 3, "fileID": 333, "required": false }
+  ]
+}
+'@
+    [IO.File]::WriteAllText((Join-Path $cfSrc 'manifest.json'), $cfManifest, $utf8NoBom)
+    $cfPack = Join-Path $packDir 'probe-cf.zip'
+    if (Test-Path -LiteralPath $cfPack) { Remove-Item -LiteralPath $cfPack -Force }
+    Compress-Archive -Path (Join-Path $cfSrc '*') -DestinationPath $cfPack -CompressionLevel Optimal
+    $env:PCL_PROBE_MODPACK_RP = $rpPack
+    $env:PCL_PROBE_MODPACK_CF = $cfPack
+    Good "整合包样本：$rpPack、$cfPack"
+
     Step '编译探针插件'
     if (-not $SkipBuild) {
         # 单独进程跑 SDK 编译脚本：它没按 StrictMode Latest 写，同一个进程里调用会撞属性访问
@@ -151,6 +201,7 @@ try {
     # 而测试目录在别处，所以按本次工作目录重写，同时也验证了绝对路径白名单本身。
     $manifestPath = Join-Path $pluginDst 'plugin.json'
     $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $manifest.permissions.files.read = @((Join-Path $absDir '*'))
     $manifest.permissions.files.write = @((Join-Path $absDir '*'))
     [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding($false)))
     # 启用状态：ModPlugin.vb ReadEnabled → {"enabled":["<id>"]}
@@ -212,7 +263,8 @@ try {
             'headers-auth', 'headers-batch-merge', 'headers-rejected', 'headers-download',
             'headers-download-denied', 'header-host-scope', 'http-post-body', 'http-head',
             'http-method-reject',
-            'base-datafolder-ok', 'base-datafolder-escape', 'base-absolute-ok', 'base-absolute-denied')
+            'base-datafolder-ok', 'base-datafolder-escape', 'base-absolute-ok', 'base-absolute-denied',
+            'modpack-inspect')
         foreach ($name in $expected) {
             if (-not ($cases | Where-Object { $_.name -eq $name })) { Bad "缺少场景：$name" }
         }

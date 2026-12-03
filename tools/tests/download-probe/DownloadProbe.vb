@@ -88,6 +88,7 @@ Public Class DownloadProbePlugin
             Guard("base-datafolder-escape", AddressOf CaseBaseDataFolderEscape)
             Guard("base-absolute-ok", AddressOf CaseBaseAbsolute)
             Guard("base-absolute-denied", AddressOf CaseBaseAbsoluteDenied)
+            Guard("modpack-inspect", AddressOf CaseModpackInspect)
         Catch ex As Exception
             Record("probe-harness", False, "探针本身异常：" & ex.ToString())
         Finally
@@ -503,6 +504,44 @@ Public Class DownloadProbePlugin
         Dim Ok = R IsNot Nothing AndAlso R.Status = "Denied" AndAlso R.Message IsNot Nothing AndAlso R.Message.Contains("未包含该路径")
         Check("base-absolute-denied", Ok, Desc(R) & If(IO.File.Exists(Target), "；不该产生文件：" & Target, ""))
     End Sub
+
+    ''' <summary>识别整合包：可选文件清单必须能被读出来（3.10.15 的 OptionalFiles）。</summary>
+    Private Sub CaseModpackInspect()
+        Dim Rp = Environment.GetEnvironmentVariable("PCL_PROBE_MODPACK_RP")
+        Dim Cf = Environment.GetEnvironmentVariable("PCL_PROBE_MODPACK_CF")
+        If String.IsNullOrWhiteSpace(Rp) OrElse String.IsNullOrWhiteSpace(Cf) Then
+            Check("modpack-inspect", False, "缺少环境变量 PCL_PROBE_MODPACK_RP / PCL_PROBE_MODPACK_CF（由 downloads.e2e.ps1 提供）")
+            Return
+        End If
+
+        Dim RpInfo = HostRef.InspectModpack(Rp)
+        Dim RpOk As Boolean = RpInfo IsNot Nothing AndAlso RpInfo.Format = "modrinth" AndAlso RpInfo.OptionalCount = 2 AndAlso
+            RpInfo.OptionalFiles IsNot Nothing AndAlso RpInfo.OptionalFiles.Count = 2 AndAlso
+            RpInfo.OptionalFiles.Any(Function(F) F.Key = "mods/optional-a.jar") AndAlso
+            RpInfo.OptionalFiles.Any(Function(F) F.Key = "mods/optional-b.jar") AndAlso
+            RpInfo.OptionalFiles.Any(Function(F) F.Name = "optional-a.jar" AndAlso F.Target = "mods/optional-a.jar")
+        Dim RpDetail As String = If(RpInfo Is Nothing, "识别失败（Nothing）",
+            RpInfo.Format & " count=" & RpInfo.OptionalCount.ToString() & " keys=" & JoinOptional(RpInfo))
+
+        Dim CfInfo = HostRef.InspectModpack(Cf)
+        Dim CfOk As Boolean = CfInfo IsNot Nothing AndAlso CfInfo.Format = "curseforge" AndAlso CfInfo.OptionalCount = 2 AndAlso
+            CfInfo.OptionalFiles IsNot Nothing AndAlso CfInfo.OptionalFiles.Count = 2 AndAlso
+            CfInfo.OptionalFiles.Any(Function(F) F.Key = "222") AndAlso CfInfo.OptionalFiles.Any(Function(F) F.Key = "333") AndAlso
+            CfInfo.OptionalFiles.Any(Function(F) F.Name = "项目 2 / 文件 222")
+        Dim CfDetail As String = If(CfInfo Is Nothing, "识别失败（Nothing）",
+            CfInfo.Format & " count=" & CfInfo.OptionalCount.ToString() & " keys=" & JoinOptional(CfInfo))
+
+        Check("modpack-inspect", RpOk AndAlso CfOk, "modrinth[" & RpDetail & "] curseforge[" & CfDetail & "]")
+    End Sub
+
+    Private Shared Function JoinOptional(Info As PluginModpackInfo) As String
+        If Info?.OptionalFiles Is Nothing Then Return ""
+        Dim Keys As New List(Of String)
+        For Each Item In Info.OptionalFiles
+            If Item IsNot Nothing Then Keys.Add(Item.Key)
+        Next
+        Return String.Join(",", Keys)
+    End Function
 
     Private Function Batch(Files As List(Of PluginDownloadRequest), Opts As PluginDownloadOptions) As List(Of PluginDownloadItemResult)
         EventResults = Nothing

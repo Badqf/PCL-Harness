@@ -4362,8 +4362,25 @@ Public Class PluginModpackInfo
     Public Property FileCount As Integer
     ''' <summary>其中标记为客户端可选的文件数（CurseForge 的 optional / Modrinth 的 env.client="optional"）。</summary>
     Public Property OptionalCount As Integer
+    ''' <summary>
+    ''' 可选文件清单（3.10.15），按包内声明顺序；把希望安装的 Key 放进
+    ''' <see cref="PluginModpackOptions.OptionalFiles"/> 即可指定装哪些。
+    ''' </summary>
+    Public Property OptionalFiles As New List(Of PluginModpackOptionalFile)
     ''' <summary>能否在不弹出任何对话框的情况下装完；False 表示需要人工选目录或填版本名。</summary>
     Public Property CanInstallSilently As Boolean
+End Class
+
+''' <summary>
+''' 整合包里的一个可选文件（3.10.15）。
+''' </summary>
+Public Class PluginModpackOptionalFile
+    ''' <summary>选择用的键：CurseForge 是 fileID，Modrinth 是包内路径（如 mods/foo.jar）。</summary>
+    Public Property Key As String = ""
+    ''' <summary>给人看的名字：CurseForge 是「项目 ID / 文件 ID」，Modrinth 是文件名。</summary>
+    Public Property Name As String = ""
+    ''' <summary>装好后在实例里的相对位置；CurseForge 由文件类型决定，这里留空。</summary>
+    Public Property Target As String = ""
 End Class
 
 ''' <summary>
@@ -4374,6 +4391,11 @@ Public Class PluginModpackOptions
     Public Property InstanceName As String = ""
     ''' <summary>实例图标路径（可选，需要在 files 权限的授权范围内）。</summary>
     Public Property Logo As String = ""
+    ''' <summary>
+    ''' 要一并安装的可选文件 Key（取自 PluginModpackInfo.OptionalFiles），3.10.15 起支持。
+    ''' 留空则一个都不装；只有交互安装（非插件静默安装）才会逐个询问用户时，这里传 Nothing。
+    ''' </summary>
+    Public Property OptionalFiles As List(Of String) = Nothing
 End Class
 
 ''' <summary>
@@ -5196,6 +5218,10 @@ Public Class PluginHost
             Dim R = ModModpack.InspectModpack(FilePath)
             If R Is Nothing Then Return Nothing
             Info.AddEvent($"识别整合包：{R.Name}（{R.Format}）")
+            Dim OptionalList As New List(Of PluginModpackOptionalFile)
+            For Each Item In R.OptionalFiles
+                OptionalList.Add(New PluginModpackOptionalFile With {.Key = Item.Key, .Name = Item.Name, .Target = Item.Target})
+            Next
             Return New PluginModpackInfo With {
                 .Format = R.Format,
                 .Name = R.Name,
@@ -5205,6 +5231,7 @@ Public Class PluginHost
                 .LoaderVersion = R.LoaderVersion,
                 .FileCount = R.FileCount,
                 .OptionalCount = R.OptionalCount,
+                .OptionalFiles = OptionalList,
                 .CanInstallSilently = R.SilentInstallable
             }
         Catch ex As Exception
@@ -5239,7 +5266,7 @@ Public Class PluginHost
                     Ctx.ThrowIfCancelled()
                     Ctx.Report(0.05, "安装整合包：" & Name)
                     ModModpack.ModpackSilentInstall = True
-                    Dim Loader = ModModpack.ModpackInstall(FilePath, Name, Opts.Logo)
+                    Dim Loader = ModModpack.ModpackInstall(FilePath, Name, Opts.Logo, Opts.OptionalFiles)
                     Do While Loader.State = LoadState.Loading OrElse Loader.State = LoadState.Waiting
                         If Ctx.Cancelled Then
                             Try

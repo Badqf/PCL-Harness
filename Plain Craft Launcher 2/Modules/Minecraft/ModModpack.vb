@@ -9,6 +9,16 @@ Public Module ModModpack
     ''' </summary>
     Friend ModpackSilentInstall As Boolean = False
 
+    ''' <summary>
+    ''' 可选文件是否安装（3.10.15）。Selection 为 Nothing 时沿用旧行为：静默安装一律跳过，
+    ''' 交互安装逐个弹窗询问；给了集合就只看集合，不弹窗。
+    ''' </summary>
+    Friend Function WantOptionalFile(Selection As ICollection(Of String), Key As String, Prompt As String) As Boolean
+        If Selection IsNot Nothing Then Return Selection.Contains(Key)
+        If ModpackSilentInstall Then Return False
+        Return MyMsgBox(Prompt, "下载可选文件", "是", "否") <> 2
+    End Function
+
     '触发整合包安装的外部接口
     ''' <summary>
     ''' 弹窗要求选择一个整合包文件并进行安装。
@@ -30,7 +40,8 @@ Public Module ModModpack
     ''' 构建并启动安装给定的整合包文件的加载器，并返回该加载器。若失败则抛出异常。
     ''' 必须在工作线程执行。
     ''' </summary>
-    Public Function ModpackInstall(File As String, Optional InstanceName As String = Nothing, Optional Logo As String = Nothing) As LoaderCombo(Of String)
+    Public Function ModpackInstall(File As String, Optional InstanceName As String = Nothing, Optional Logo As String = Nothing,
+                                  Optional OptionalFiles As ICollection(Of String) = Nothing) As LoaderCombo(Of String)
         Logger.Info($"整合包安装请求：{If(File, "null")}")
         Dim Archive As ZipArchive = Nothing
         Dim ArchiveBaseFolder As String = ""
@@ -100,7 +111,7 @@ Public Module ModModpack
                 Select Case PackType
                     Case 0
                         Logger.Info("整合包种类：CurseForge")
-                        Return InstallPackCurseForge(File, Archive, ArchiveBaseFolder, InstanceName, Logo)
+                        Return InstallPackCurseForge(File, Archive, ArchiveBaseFolder, InstanceName, Logo, OptionalFiles)
                     Case 1
                         Logger.Info("整合包种类：HMCL")
                         Return InstallPackHMCL(File, Archive, ArchiveBaseFolder)
@@ -112,7 +123,7 @@ Public Module ModModpack
                         Return InstallPackMCBBS(File, Archive, ArchiveBaseFolder, InstanceName)
                     Case 4
                         Logger.Info("整合包种类：Modrinth")
-                        Return InstallPackModrinth(File, Archive, ArchiveBaseFolder, InstanceName, Logo)
+                        Return InstallPackModrinth(File, Archive, ArchiveBaseFolder, InstanceName, Logo, OptionalFiles)
                     Case 9
                         Logger.Info("整合包种类：带启动器的压缩包")
                         Return InstallPackLauncherPack(File, Archive, ArchiveBaseFolder)
@@ -234,7 +245,8 @@ Public Module ModModpack
 
     'CurseForge
     Private Function InstallPackCurseForge(FileAddress As String, Archive As ZipArchive, ArchiveBaseFolder As String,
-                                           Optional InstanceName As String = Nothing, Optional Logo As String = Nothing) As LoaderCombo(Of String)
+                                           Optional InstanceName As String = Nothing, Optional Logo As String = Nothing,
+                                           Optional OptionalFiles As ICollection(Of String) = Nothing) As LoaderCombo(Of String)
 
         '读取 Json 文件
         Dim Json As JObject
@@ -352,10 +364,7 @@ Public Module ModModpack
                     If FileList.ContainsKey(Id) Then Continue For
                     '可选 Mod 提示
                     If ModOptionalList.Contains(Id) Then
-                        If ModpackSilentInstall Then Continue For
-                        If MyMsgBox("是否要下载整合包中的可选文件 " & ModJson("displayName").ToString & "？", "下载可选文件", "是", "否") = 2 Then
-                            Continue For
-                        End If
+                        If Not WantOptionalFile(OptionalFiles, Id.ToString, "是否要下载整合包中的可选文件 " & ModJson("displayName").ToString & "？") Then Continue For
                     End If
                     '根据 modules 和文件名后缀判断资源类型
                     Dim TargetFolder As String, Type As ResourceTypes
@@ -443,7 +452,8 @@ Public Module ModModpack
     End Function
 
     'Modrinth
-    Private Function InstallPackModrinth(FileAddress As String, Archive As ZipArchive, ArchiveBaseFolder As String, Optional InstanceName As String = Nothing, Optional Logo As String = Nothing) As LoaderCombo(Of String)
+    Private Function InstallPackModrinth(FileAddress As String, Archive As ZipArchive, ArchiveBaseFolder As String, Optional InstanceName As String = Nothing, Optional Logo As String = Nothing,
+                                   Optional OptionalFiles As ICollection(Of String) = Nothing) As LoaderCombo(Of String)
 
         '读取 Json 文件
         Dim Json As JObject
@@ -499,11 +509,7 @@ Public Module ModModpack
             If File("env") IsNot Nothing Then
                 Select Case File("env")("client").ToString
                     Case "optional"
-                        If ModpackSilentInstall Then Continue For
-                        If MyMsgBox("是否要下载可选文件 " & PathUtils.GetLastPart(File("path").ToString) & "？",
-                                    "下载可选文件", "是", "否") = 2 Then
-                            Continue For
-                        End If
+                        If Not WantOptionalFile(OptionalFiles, File("path").ToString, "是否要下载可选文件 " & PathUtils.GetLastPart(File("path").ToString) & "？") Then Continue For
                     Case "unsupported"
                         Continue For
                 End Select
@@ -952,6 +958,18 @@ Public Module ModModpack
 
     '整合包识别（供插件 API 使用，只读，不解压不安装）
 
+    ''' <summary>
+    ''' 整合包里的一个可选文件（3.10.15）。Key 是安装时用来指认它的字符串。
+    ''' </summary>
+    Public Class ModpackOptionalFile
+        ''' <summary>CurseForge 是 fileID，Modrinth 是包内声明路径（如 mods/foo.jar）。</summary>
+        Public Key As String = ""
+        ''' <summary>展示名：CurseForge 是「项目 ID / 文件 ID」，Modrinth 是文件名。</summary>
+        Public Name As String = ""
+        ''' <summary>装好后在实例里的相对位置；CurseForge 由文件类型决定，这里留空。</summary>
+        Public Target As String = ""
+    End Class
+
     Public Class ModpackInspectResult
         ''' <summary>curseforge / modrinth / mcbbs / mmc / hmcl / launcher / archive</summary>
         Public Format As String = ""
@@ -966,6 +984,8 @@ Public Module ModModpack
         Public FileCount As Integer = 0
         ''' <summary>其中标记为可选的文件数</summary>
         Public OptionalCount As Integer = 0
+        ''' <summary>可选文件清单（CurseForge / Modrinth 才有），按包内声明顺序；Key 用于安装时选择</summary>
+        Public OptionalFiles As New List(Of ModpackOptionalFile)
         ''' <summary>能否被插件静默安装（带启动器与纯压缩包需要选目录，不能）</summary>
         Public SilentInstallable As Boolean = False
     End Class
@@ -1038,11 +1058,15 @@ Public Module ModModpack
                         If Json("files") IsNot Nothing Then
                             Dim CfFiles = CType(Json("files"), JArray)
                             Result.FileCount = CfFiles.Count
-                            Dim CfOpt As Integer = 0
                             For Each Item In CfFiles
-                                If TextOf(Item("required")).ToLowerInvariant() = "false" Then CfOpt += 1
+                                If TextOf(Item("required")).ToLowerInvariant() <> "false" Then Continue For
+                                Dim FileId As String = TextOf(Item("fileID"))
+                                If FileId = "" Then Continue For
+                                Result.OptionalFiles.Add(New ModpackOptionalFile With {
+                                    .Key = FileId,
+                                    .Name = $"项目 {TextOf(Item("projectID"))} / 文件 {FileId}"})
                             Next
-                            Result.OptionalCount = CfOpt
+                            Result.OptionalCount = Result.OptionalFiles.Count
                         End If
                         Dim LoaderId As String = TextOf(Json("minecraft")?("modLoaders")?.First?("id"))
                         If LoaderId <> "" Then
@@ -1060,11 +1084,15 @@ Public Module ModModpack
                         Dim Files = TryCast(Json("files"), JArray)
                         If Files IsNot Nothing Then
                             Result.FileCount = Files.Count
-                            Dim OptCount As Integer = 0
                             For Each F In Files
-                                If TextOf(F("env")?("client")) = "optional" Then OptCount += 1
+                                If TextOf(F("env")?("client")) <> "optional" Then Continue For
+                                Dim RelPath As String = TextOf(F("path"))
+                                Result.OptionalFiles.Add(New ModpackOptionalFile With {
+                                    .Key = RelPath,
+                                    .Name = PathUtils.GetLastPart(RelPath),
+                                    .Target = RelPath})
                             Next
-                            Result.OptionalCount = OptCount
+                            Result.OptionalCount = Result.OptionalFiles.Count
                         End If
                         Dim LoaderPairs As String()() = {({"forge", "forge"}), ({"neoforge", "neoforge"}), ({"fabric-loader", "fabric"}), ({"quilt-loader", "quilt"})}
                         For Each Pair As String() In LoaderPairs

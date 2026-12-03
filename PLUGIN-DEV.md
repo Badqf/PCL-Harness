@@ -1357,6 +1357,14 @@ Dim Task = Host.InstallModpack("D:\packs\MyPack.mrpack", New PluginModpackOption
 Task.ProgressChanged += Sub(P) Host.LogInfo($"安装进度 {P:P0}")
 Task.Wait()   ' 不想阻塞可以不等，结果通过事件回调
 
+' 3.10.15：先看可选清单，挑要装的再装（OptionalFiles 传 Key）
+For Each Item In Info.OptionalFiles
+    Host.LogInfo($"{Item.Key} · {Item.Name}" & If(Item.Target = "", "", " → " & Item.Target))
+Next
+Dim Chosen As New List(Of String) From {Info.OptionalFiles(0).Key}
+Host.InstallModpack("D:\packs\MyPack.mrpack",
+                    New PluginModpackOptions With {.InstanceName = "我的整合包", .OptionalFiles = Chosen})
+
 ' 安装结束（成功 / 失败 / 取消都会来）
 Public Sub OnModpackInstalled(Result As PluginModpackResult) Implements IPclPluginModpack.OnModpackInstalled
     If Result.Success Then
@@ -1390,7 +1398,8 @@ Handle.CancelFile("mods\a.jar")
 - `InstallModpack` 会新建实例、写入文件并刷新下载页；它**不会**自动启动游戏，要启动请另外调用 `LaunchGame()`（需要 `launch`）。
 - 重名会自动加 `(2)`、`(3)`；也可以自己传 `InstanceName`，非法字符会被替换成 `_`。
 - 安装期间启动器自己的界面不受影响，进度同时出现在「任务管理」里；`Task.Cancel()` 会中止并清理未完成的步骤。
-- **静默安装会跳过可选内容**：CurseForge 的可选文件、Modrinth 里 `env.client = "optional"` 的文件都不会装，跳过数量见 `InspectModpack` 的 `OptionalCount`；需要用户选择时请提示改用「下载 → 安装整合包」。
+- **可选内容默认不装，3.10.15 起可以指定**：`Info.OptionalFiles` 给出清单（CurseForge 的 `Required=false` 条目、Modrinth 里 `env.client = "optional"` 的文件），把想装的 `Key` 放进 `PluginModpackOptions.OptionalFiles` 即可；留空（默认）仍然一个都不装，传 `Nothing` 也等于留空。想装的键不在清单里会被静默忽略，不会让整次安装失败。
+- 清单里的 `Key` 是稳定标识：CurseForge 用 `fileID`（字符串形式），Modrinth 用包内声明路径（如 `mods/foo.jar`）；`Name` 只用于展示，`Target` 是 Modrinth 的落点，CurseForge 留空（装到哪个目录由文件类型决定）。
 - **失败会清理本次新建的实例**：安装失败或取消时，本次新出现的 `versions\<名字>` 会被删掉；安装前就存在的实例不受影响。插件不要在安装期间往那个目录写自己的文件。
 
 ## API v8（历史版本）
