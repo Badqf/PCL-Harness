@@ -60,6 +60,24 @@ jobs:
         with:
           path: site
 
+      # 产物刚上传完时，deploy-pages 会读到「Found 0 artifact(s)」然后报
+      # “Fetching artifact metadata failed”（2026-12-03 连续两次踩到，公共 API
+      # 却能查到该产物）。这是 GitHub 侧产物索引的短暂延迟，先等一会儿再取。
+      - name: Wait for artifact index
+        run: sleep 20
+
+      # 第一次失败时在同一 run 内重试：同 run 重试不会多出一份产物
+      # （re-run 会，反而触发 “Artifact count is 2” 而无法部署）
       - name: Deploy
         id: deploy
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+
+      - name: Wait before deploy retry
+        if: steps.deploy.outcome == 'failure'
+        run: sleep 45
+
+      - name: Deploy (retry)
+        if: steps.deploy.outcome == 'failure'
+        id: deploy_retry
         uses: actions/deploy-pages@v5
