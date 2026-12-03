@@ -27,6 +27,14 @@ Public Class FormMain
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
+            If LastVersion < 491 Then 'PCL Harness 3.10.14
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 插件可以把文件下到实例以外的地方——批量下载新增三种目标基准：当前实例目录、插件自己的数据目录、声明过的绝对路径，导出整合包、缓存、日志打包不用再先落实例再手动搬。"))
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(1, "变更: instance.write 只在真的往实例里写文件时才需要；整批都下到插件数据目录或已授权路径时，没有这项权限的插件也能下载。"))
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(1, "修复: 声明了 files 权限的插件不会再失去实例写入能力——两类权限取并集，实例目录照旧可写。"))
+            End If
             If LastVersion < 490 Then 'PCL Harness 3.10.13
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 插件可以给网络请求加自定义请求头，并可以用 GET、HEAD、POST 发请求，私有源或需要鉴权的镜像不用再拼接 URL 参数。"))
