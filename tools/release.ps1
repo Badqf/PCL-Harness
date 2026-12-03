@@ -790,10 +790,28 @@ if ($NoRelease) {
         } catch {
             $apiMsg = [string]$_.Exception.Message
             if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $apiMsg = $apiMsg + ' ' + [string]$_.ErrorDetails.Message }
-            if ($apiMsg -match '(?i)\b422\b|already_exists') {
-                throw "创建 Release 失败：$Tag 的 Release 已存在（HTTP 422 already_exists）。请先删除旧 Release 或改用新版本号"
+            # 422 有两种含义，必须分开处理：新 tag 刚推上去时 GitHub 侧的引用还没同步，
+            # 这时 POST /releases 会瞬时 422；真正「已存在」也是 422。
+            # 旧实现把所有 422 都当成 already_exists，导致 3.10.13 / 3.10.14 两次发版
+            # 都停在「tag 已推、Release 没建」的半成品状态，只能手工补建。
+            $existing = $null
+            try { $existing = Invoke-GitHubApi -Method Get -Path "/repos/$Owner/$Repo/releases/tags/$Tag" } catch { $existing = $null }
+            if ($existing -and $existing.id) {
+                throw "创建 Release 失败：$Tag 的 Release 已存在（id=$($existing.id)）。请先删除旧 Release 或改用新版本号"
             }
-            throw
+            $rel = $null
+            for ($attempt = 1; $attempt -le 3 -and -not $rel; $attempt++) {
+                Start-Sleep -Seconds (2 * $attempt)
+                try {
+                    $rel = Invoke-GitHubApi -Method Post -Path "/repos/$Owner/$Repo/releases" -Body $payload
+                } catch {
+                    $apiMsg = [string]$_.Exception.Message
+                    if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $apiMsg = $apiMsg + ' ' + [string]$_.ErrorDetails.Message }
+                    if ($attempt -ge 3) { throw "创建 Release 失败（已重试 3 次）：$apiMsg" }
+                    Warn "创建 Release 第 $attempt 次失败，稍后重试：$apiMsg"
+                }
+            }
+            if (-not $rel) { throw '创建 Release 失败：重试后仍未成功' }
         }
         $script:releaseId = $rel.id
         Ok "Release $($rel.id) $($rel.tag_name) target=$headSha"
