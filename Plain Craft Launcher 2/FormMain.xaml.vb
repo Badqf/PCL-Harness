@@ -27,6 +27,16 @@ Public Class FormMain
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
+            If LastVersion < 493 Then 'PCL Harness 3.11.0
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 插件 API 升到 v11——任务结束可以只订阅自己这次任务的结果、装整合包前能拿到可选文件清单、能指定装进已有实例、能直接给一个 http(s) 地址安装，老插件不受影响。"))
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 支持安装 Quilt 整合包，实例列表与版本信息会把 Quilt 实例单独标出来。"))
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(1, "变更: 插件发起多个整合包安装时改为排队执行，不会两个任务交叉写同一个实例目录。"))
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(1, "变更: 介绍页与文档的插件框架说明更新到 API v11。"))
+            End If
             If LastVersion < 492 Then 'PCL Harness 3.10.15
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 插件装整合包之前可以先拿到包里的可选文件清单，自己挑要装哪些；CurseForge 与 Modrinth 整合包都支持。"))

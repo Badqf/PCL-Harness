@@ -14,6 +14,7 @@ var V = D.version || '—';
 var SIZE = D.sizeLabel || '—';
 var PERMS = D.perms || '—';
 var IFACES = D.ifaces || '—';
+var API = D.apiVersion ? 'API v' + D.apiVersion : 'API v11';
 
 window.SITE = {
   /* ---------- 1. 品牌 ---------- */
@@ -51,11 +52,11 @@ window.SITE = {
 
     heroTitleLead: '能装插件的',
     heroTitleAccent: 'Minecraft 启动器',
-    heroDesc: '基于 PCL2 开源版。装一个插件，启动器就多一块界面；API v11 和 SDK 都在，你自己也能写。PCL2 原有的版本、下载、Mod、账号，一个不少。',
+    heroDesc: '基于 PCL2 开源版。装一个插件，启动器就多一块界面；' + API + ' 和 SDK 都在，你自己也能写。PCL2 原有的版本、下载、Mod、账号，一个不少。',
     heroPrimary: '下载最新版',
     heroSecondary: '看它怎么装',
     chipPerms: PERMS + ' 项权限 · 三级',
-    chipApi: 'API v11 · ' + IFACES + ' 个接口',
+    chipApi: API + ' · ' + IFACES + ' 个接口',
 
     overviewEyebrow: '产品概览',
     overviewTitle: '启动器该做的事没变，能加的东西变多了',
@@ -135,7 +136,7 @@ window.SITE = {
       icon: 'code',
       tag: '开发',
       title: '三样东西写插件',
-      desc: 'plugin.json、一个 DLL、一个目录。API v11 提供 ' + IFACES + ' 个接口，VB 和 C# 都能写。'
+      desc: 'plugin.json、一个 DLL、一个目录。' + API + ' 提供 ' + IFACES + ' 个接口，VB 和 C# 都能写。'
     }
   ],
 

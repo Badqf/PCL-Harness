@@ -3,6 +3,7 @@
  * ----------------------------------------------------------------------------
  * 数据来源（能取到哪个用哪个，取不到的沿用文件里的旧值，不凭空编）：
  *   version / sizeBytes / published  ← GitHub Releases 的最新发布（tag 与 .exe 资产）
+ *   apiVersion                       ← 源码 ModPlugin.vb（ApiVersionUi 常量）
  *   perms / ifaces                   ← 源码 ModPlugin.vb（DescribePermission 的 Case 数、Public Interface 数）
  *   market                           ← 插件市场的 index.json（名称 / 简介 / 版本 / 体积 / 日期 / 是否官方）
  *
@@ -71,10 +72,19 @@ async function readSourceCounts() {
         : 0;
 
     const ifaces = lines.filter((l) => /^\s*Public Interface\s+\w+/.test(l)).length;
-    return { perms, ifaces };
+
+    // 插件 API 版本：站点上「API vNN」不再写死，跟着源码常量走
+    let apiVersion = 0;
+    const apiLine = lines.find((l) => /Public Const ApiVersionUi As Integer\s*=/.test(l));
+    if (apiLine) {
+      const m = apiLine.match(/=\s*(\d+)/);
+      if (m) apiVersion = Number(m[1]) || 0;
+    }
+
+    return { perms, ifaces, apiVersion };
   } catch (err) {
     warn(`读不到 ModPlugin.vb：${err.message}`);
-    return { perms: 0, ifaces: 0 };
+    return { perms: 0, ifaces: 0, apiVersion: 0 };
   }
 }
 
@@ -189,6 +199,7 @@ const next = {
   sizeBytes,
   sizeLabel: mb(sizeBytes),
   published: (rel && rel.published) || prev.published || '',
+  apiVersion: counts.apiVersion || prev.apiVersion || 0,
   perms: counts.perms || prev.perms,
   ifaces: counts.ifaces || prev.ifaces,
   market: market || prev.market || [],
@@ -210,6 +221,7 @@ console.log(
   JSON.stringify({
     version: next.version,
     sizeLabel: next.sizeLabel,
+    apiVersion: next.apiVersion,
     perms: next.perms,
     ifaces: next.ifaces,
     market: next.market.length,

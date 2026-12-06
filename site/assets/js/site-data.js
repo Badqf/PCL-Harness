@@ -8,8 +8,9 @@
 window.SITE_DATA = {
   "version": "3.10.10",
   "sizeBytes": 6230016,
-  "sizeLabel": "6.2MB",
+  "sizeLabel": "6.2 MB",
   "published": "2026-11-26",
+  "apiVersion": 11,
   "perms": 21,
   "ifaces": 13,
   "market": [
