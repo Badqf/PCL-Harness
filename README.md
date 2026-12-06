@@ -4,7 +4,7 @@
 
 - 下载（镜像）：<https://ghfast.top/https://github.com/Badqf/PCL-Harness/releases/latest>
 - 插件市场：<https://github.com/Badqf/PCL-Harness-Market>
-- 插件开发：[PLUGIN-DEV.md](PLUGIN-DEV.md)（API v10）；发版规范：[docs/发布流程.md](docs/发布流程.md)
+- 插件开发：[PLUGIN-DEV.md](PLUGIN-DEV.md)（API v11）；发版规范：[docs/发布流程.md](docs/发布流程.md)
 - 反馈问题：<https://github.com/Badqf/PCL-Harness/issues>
 
 ## 下载与联机由插件提供
