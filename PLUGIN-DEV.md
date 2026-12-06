@@ -1427,6 +1427,19 @@ Handle.CancelFile("mods\a.jar")
 - **可以直接给 http(s) 地址（3.11）**：`InspectModpack` / `InstallModpack` 的第一个参数既可以是本地文件路径，也可以是 `http://` / `https://` 地址。远程包会先按 `net` 权限与 `net.hosts` 白名单校验，下载到插件数据目录的 `modpack-cache`（同一地址第二次调用直接复用缓存），再走同一套识别/安装链路；单包上限 4 GiB。请求头放在 `PluginModpackOptions.Http`（与批量下载同一套规则：只在同一主机发送，`Range` / `Host` / `Content-Length` 这类框架头不允许覆盖）。
 - 远程包只需要 `net` 权限，**不需要** `instance.read` 或 `files`——缓存目录由宿主自己管；本地文件仍然要过 `instance.read`（识别）与 `files` 只读白名单。
 - `CanInstallSilently` 的判断对远程包同样有效：识别不了或被判定不能静默安装时，`InstallModpack` 会在下载前就失败（`InspectModpack` 返回 `Nothing`）。
+- **装进已有实例（3.11）**：`PluginModpackOptions.TargetInstance` 填一个已存在的实例名，整合包就装进那个目录（升级/打补丁），不再新建实例。同名文件会被覆盖，覆盖了哪些列在 `PluginModpackResult.Conflicts`（实例内相对路径，已排序；只算装之前就存在、装之后长度或修改时间变了的文件，新增文件不列）。安装失败不会删除这个实例。`TargetInstance` 指向的目录不存在、或者里面没有同名 `.json` 时，`InstallModpack` 在联网前就抛 `ArgumentException`。
+- 升级时 `InspectModpack` 看到的名字只用于展示；`Result.InstanceName` 始终是 `TargetInstance`，不会被包内的名字顶掉。
+
+```vb
+' 3.11：升级一个已有实例，装完看看压了哪些文件
+Dim H3 = Host.InstallModpack("https://mirror.example.com/packs/MyPack-1.1.mrpack",
+                             New PluginModpackOptions With {.TargetInstance = "我的整合包"})
+AddHandler H3.Completed, Sub(R)
+                                Dim M = DirectCast(R, PluginModpackResult)
+                                If Not M.Success Then Host.LogWarn("升级失败：" & M.Message) : Return
+                                If M.Conflicts.Count > 0 Then Host.Hint($"覆盖了 {M.Conflicts.Count} 个文件，例如 {M.Conflicts(0)}")
+                            End Sub
+```
 
 ## API v8（历史版本）
 

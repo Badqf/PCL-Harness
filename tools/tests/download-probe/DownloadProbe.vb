@@ -91,6 +91,7 @@ Public Class DownloadProbePlugin
             Guard("modpack-inspect", AddressOf CaseModpackInspect)
             Guard("remote-modpack", AddressOf CaseModpackRemote)
         Guard("task-callback", AddressOf CaseTaskCallback)
+        Guard("modpack-target", AddressOf CaseTargetInstance)
         Catch ex As Exception
             Record("probe-harness", False, "探针本身异常：" & ex.ToString())
         Finally
@@ -595,6 +596,19 @@ Public Class DownloadProbePlugin
             " 等待抛出=" & Threw.ToString() &
             " 结果=" & If(Result Is Nothing, "null", "success=" & Result.Success.ToString() & " msg=" & Result.Message)
         Check("task-callback", Result IsNot Nothing AndAlso Handle.IsCompleted AndAlso CountNow = 1 AndAlso Threw, Detail)
+    End Sub
+
+    ''' <summary>3.11：TargetInstance 指向不存在的实例时必须在下载前就拒绝，并给出看得懂的原因。</summary>
+    Private Sub CaseTargetInstance()
+        Dim Message As String = ""
+        Try
+            HostRef.InstallModpack(BaseUrl & "/pack/ti1", New PluginModpackOptions With {.TargetInstance = "不存在的实例-probe"})
+        Catch ex As ArgumentException
+            Message = ex.GetBaseException().Message
+        Catch ex As Exception
+            Message = "异常类型不对：" & ex.GetType().Name
+        End Try
+        Check("modpack-target", Message.Contains("实例不存在"), "message=" & If(Message = "", "(没有抛异常)", Message))
     End Sub
 
     Private Shared Function JoinOptional(Info As PluginModpackInfo) As String

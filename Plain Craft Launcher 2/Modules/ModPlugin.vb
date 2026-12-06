@@ -4515,6 +4515,12 @@ Public Class PluginModpackOptions
     ''' 与批量下载同一套规则：只在同一主机发送，Range / Host / Content-Length 这类框架头不允许覆盖。
     ''' </summary>
     Public Property Http As PluginHttpOptions = Nothing
+    ''' <summary>
+    ''' 3.11：装到一个已经存在的实例里（整合包升级 / 打补丁），填那个实例的名字。
+    ''' 留空则照旧新建实例。装进已有实例时同名文件会被覆盖，覆盖了哪些会写进
+    ''' PluginModpackResult.Conflicts；安装失败不会删除这个实例。
+    ''' </summary>
+    Public Property TargetInstance As String = ""
 End Class
 
 ''' <summary>
@@ -4531,6 +4537,11 @@ Public Class PluginModpackResult
     Public Property Success As Boolean
     ''' <summary>失败原因或取消说明；成功时为空。</summary>
     Public Property Message As String = ""
+    ''' <summary>
+    ''' 3.11：装进已有实例时被覆盖的实例内相对路径（例如 "mods\foo.jar"），按 OrdinalIgnoreCase 排序。
+    ''' 新建实例时为空。只报告「装之前就有、装之后内容或时间变了」的文件，不报告新增文件。
+    ''' </summary>
+    Public Property Conflicts As New List(Of String)
 End Class
 
 ''' <summary>批量下载目标路径的基准目录（3.10.14）。</summary>
@@ -5466,7 +5477,9 @@ Public Class PluginHost
         If Not Remote AndAlso Not IO.File.Exists(FilePath) Then Throw New ArgumentException("整合包文件不存在：" & FilePath)
         If Not Remote Then CheckFileAccess(FilePath, False)
         Dim Opts = If(Options Is Nothing, New PluginModpackOptions(), Options)
-        Dim Title As String = "安装整合包：" & If(Remote, RemoteFileName(FilePath), IO.Path.GetFileNameWithoutExtension(FilePath))
+        Dim TargetInstance = NormalizeTargetInstance(Opts.TargetInstance)
+        Dim Title As String = If(TargetInstance <> "", "升级实例：" & TargetInstance,
+                                 "安装整合包：" & If(Remote, RemoteFileName(FilePath), IO.Path.GetFileNameWithoutExtension(FilePath)))
         Dim Completion As New PluginTaskCompletion()
         Dim Handle = Tasks.Run(Title,
             Sub(Ctx)
@@ -5490,8 +5503,14 @@ Public Class PluginHost
                     If Inspect Is Nothing Then Throw New Exception("认不出这个整合包的格式：" & IO.Path.GetFileName(Local))
                     Result.Format = Inspect.Format
                     If Not Inspect.SilentInstallable Then Throw New Exception("这个整合包需要手动选择安装目录，请在「下载 → 安装整合包」里装")
-                    Dim Name = NormalizeInstanceName(If(String.IsNullOrWhiteSpace(Opts.InstanceName), Inspect.Name, Opts.InstanceName))
+                    Dim Name = If(TargetInstance <> "", TargetInstance,
+                                  NormalizeInstanceName(If(String.IsNullOrWhiteSpace(Opts.InstanceName), Inspect.Name, Opts.InstanceName)))
                     Result.InstanceName = Name
+                    Dim Before As Dictionary(Of String, String) = Nothing
+                    If TargetInstance <> "" Then
+                        Ctx.Report(0.04, "记录实例现状：" & Name)
+                        Before = SnapshotInstanceFiles(IO.Path.Combine(IO.Path.Combine(McFolderSelected, "versions"), Name))
+                    End If
                     Ctx.ThrowIfCancelled()
                     Ctx.Report(0.05, "安装整合包：" & Name)
                     Dim Loader = ModModpack.ModpackInstall(Local, Name, Opts.Logo, Opts.OptionalFiles)
@@ -5510,6 +5529,9 @@ Public Class PluginHost
                     'State 只会在成功时是 Finished；Failed / Canceled 不能当成功上报
                     If Loader.State <> LoadState.Finished Then Throw New Exception("安装整合包失败，加载器最终状态：" & Loader.State.ToString())
                     Result.Success = True
+                    If Before IsNot Nothing Then
+                        Result.Conflicts = DiffInstanceFiles(IO.Path.Combine(IO.Path.Combine(McFolderSelected, "versions"), Name), Before)
+                    End If
                     Ctx.Report(1, "整合包安装完成：" & Name)
                     Catch ex As Exception
                         Result.Message = ex.Message
@@ -6738,6 +6760,62 @@ Public Class PluginHost
             If Idx > 999 Then Exit Do
         Loop
         Return Name
+    End Function
+
+    ''' <summary>
+    ''' 3.11：校验 TargetInstance 指向的实例确实存在且完整，返回实例名；空串表示要新建实例。
+    ''' 实例目录里必须有同名 json（Minecraft 版本文件），否则第三方启动器残留目录会被当成实例写坏。
+    ''' </summary>
+    Private Shared Function NormalizeTargetInstance(Raw As String) As String
+        If String.IsNullOrWhiteSpace(Raw) Then Return ""
+        Dim Name = Raw.Trim()
+        If Name.Contains("\"c) OrElse Name.Contains("/"c) OrElse Name.IndexOfAny(IO.Path.GetInvalidFileNameChars()) >= 0 Then
+            Throw New ArgumentException("实例名不合法：" & Raw)
+        End If
+        Dim Folder = IO.Path.Combine(IO.Path.Combine(McFolderSelected, "versions"), Name)
+        If Not IO.Directory.Exists(Folder) Then Throw New ArgumentException("实例不存在：" & Name)
+        If Not IO.File.Exists(IO.Path.Combine(Folder, Name & ".json")) Then
+            Throw New ArgumentException($"目标目录不是完整的游戏实例（缺少 {Name}.json）：{Name}")
+        End If
+        Return Name
+    End Function
+
+    ''' <summary>3.11：把实例目录里的文件拍成「相对路径 → 长度|修改时间」快照，用来算覆盖冲突。</summary>
+    Private Shared Function SnapshotInstanceFiles(Folder As String) As Dictionary(Of String, String)
+        Dim Map As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
+        If String.IsNullOrEmpty(Folder) OrElse Not IO.Directory.Exists(Folder) Then Return Map
+        Dim Root = IO.Path.GetFullPath(Folder).TrimEnd("\"c) & "\"
+        Try
+            For Each Path In IO.Directory.EnumerateFiles(Folder, "*", IO.SearchOption.AllDirectories)
+                Dim Rel = Path.Substring(Root.Length)
+                Dim Info As New IO.FileInfo(Path)
+                Map(Rel) = Info.Length.ToString() & "|" & Info.LastWriteTimeUtc.Ticks.ToString()
+            Next
+        Catch ex As Exception
+            Logger.Warn($"拍实例快照失败：{ex.Message}")
+        End Try
+        Return Map
+    End Function
+
+    ''' <summary>3.11：对比安装前后的快照，返回被覆盖的实例内相对路径（只算装之前就存在的文件）。</summary>
+    Private Shared Function DiffInstanceFiles(Folder As String, Before As Dictionary(Of String, String)) As List(Of String)
+        Dim List As New List(Of String)
+        If Before Is Nothing OrElse Before.Count = 0 OrElse String.IsNullOrEmpty(Folder) OrElse Not IO.Directory.Exists(Folder) Then Return List
+        Dim Root = IO.Path.GetFullPath(Folder).TrimEnd("\"c) & "\"
+        Try
+            For Each Path In IO.Directory.EnumerateFiles(Folder, "*", IO.SearchOption.AllDirectories)
+                Dim Rel = Path.Substring(Root.Length)
+                Dim Old As String = Nothing
+                If Not Before.TryGetValue(Rel, Old) Then Continue For
+                Dim Info As New IO.FileInfo(Path)
+                Dim Now = Info.Length.ToString() & "|" & Info.LastWriteTimeUtc.Ticks.ToString()
+                If Now <> Old Then List.Add(Rel)
+            Next
+        Catch ex As Exception
+            Logger.Warn($"对比实例快照失败：{ex.Message}")
+        End Try
+        List.Sort(StringComparer.OrdinalIgnoreCase)
+        Return List
     End Function
 
     ''' <summary>把安装结果广播给所有实现了 IPclPluginModpack 的已加载插件。</summary>
