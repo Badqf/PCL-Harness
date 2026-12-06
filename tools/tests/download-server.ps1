@@ -332,6 +332,17 @@ public static class ProbeServer
                 long wrongSize = SegmentLong(path, 2, KiB);
                 return WriteBytes(stream, Pattern(wrongSize, "wrong:" + token), false, 0, out written, 200);
             }
+            case "pack":
+            {
+                // 3.11：把磁盘上的整合包样本原样发出去，供远程整合包用例使用
+                string packPath = Environment.GetEnvironmentVariable("PCL_PROBE_PACK_RP");
+                if (string.IsNullOrEmpty(packPath) || !File.Exists(packPath))
+                {
+                    return WriteText(stream, "pack not configured", out written, 404);
+                }
+                byte[] packBytes = File.ReadAllBytes(packPath);
+                return WriteBytes(stream, packBytes, false, 0, out written, 200);
+            }
             case "huge":
                 WriteHead(stream, 200, 17179869184L, false, 0, out written);
                 while (!_stop) Thread.Sleep(200);

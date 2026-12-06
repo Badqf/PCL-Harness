@@ -4396,6 +4396,11 @@ Public Class PluginModpackOptions
     ''' 留空则一个都不装；只有交互安装（非插件静默安装）才会逐个询问用户时，这里传 Nothing。
     ''' </summary>
     Public Property OptionalFiles As List(Of String) = Nothing
+    ''' <summary>
+    ''' 3.11：整合包来源是 http(s) 地址时，拉取这个文件用的请求头（私有源、鉴权镜像）。
+    ''' 与批量下载同一套规则：只在同一主机发送，Range / Host / Content-Length 这类框架头不允许覆盖。
+    ''' </summary>
+    Public Property Http As PluginHttpOptions = Nothing
 End Class
 
 ''' <summary>
@@ -5205,17 +5210,110 @@ Public Class PluginHost
         End Try
     End Function
 
+    ''' <summary>3.11：地址是不是 http(s)，用来区分「远程整合包」与本地文件。</summary>
+    Private Shared Function IsHttpSource(Text As String) As Boolean
+        If String.IsNullOrWhiteSpace(Text) Then Return False
+        Dim T = Text.Trim()
+        Return T.StartsWithF("http://", True) OrElse T.StartsWithF("https://", True)
+    End Function
+
+    ''' <summary>3.11：把远程地址最后一段当成展示名（去掉扩展名），取不到时给个通用名字。</summary>
+    Private Shared Function RemoteFileName(Source As String) As String
+        Try
+            Dim Name = IO.Path.GetFileName(New Uri(Source).AbsolutePath)
+            If String.IsNullOrWhiteSpace(Name) Then Return "远程整合包"
+            Return IO.Path.GetFileNameWithoutExtension(Name)
+        Catch
+            Return "远程整合包"
+        End Try
+    End Function
+
+    ''' <summary>3.11：把地址归一成稳定的短标识，用作远程整合包的缓存文件名。</summary>
+    Private Shared Function ShortHash(Text As String) As String
+        Using Sha = System.Security.Cryptography.SHA1.Create()
+            Return BitConverter.ToString(Sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(Text))).Replace("-", "").Substring(0, 12)
+        End Using
+    End Function
+
+    ''' <summary>
+    ''' 3.11：整合包来源可以是 http(s) 地址。远程地址会先经过 net 权限与 net.hosts 白名单，
+    ''' 下载到插件数据目录的 modpack-cache 里再交给识别/安装链路；本地路径原样返回。
+    ''' Report 用来把下载进度回填给任务条，(进度 0–1, 说明文字)。
+    ''' </summary>
+    Private Function DownloadModpackSource(Source As String, Http As PluginHttpOptions, CallerName As String,
+                                           Refresh As Boolean, IsCancelled As Func(Of Boolean),
+                                           Report As Action(Of Double, String)) As String
+        If Not IsHttpSource(Source) Then Return Source
+        Info.EnsurePermission("net")
+        EnsureHostAllowed(Info, Source)
+        Dim CacheDir = IO.Path.Combine(DataFolder, "modpack-cache")
+        IO.Directory.CreateDirectory(CacheDir)
+        Dim Ext As String = ""
+        Try
+            Ext = IO.Path.GetExtension(New Uri(Source).AbsolutePath).ToLowerInvariant()
+        Catch
+        End Try
+        If Ext.Length < 2 OrElse Ext.Length > 8 OrElse Ext.IndexOfAny(IO.Path.GetInvalidFileNameChars()) >= 0 Then Ext = ".zip"
+        Dim Target = IO.Path.Combine(CacheDir, "pack-" & ShortHash(Source) & Ext)
+        If Not Refresh AndAlso IO.File.Exists(Target) AndAlso New IO.FileInfo(Target).Length > 0 Then Return Target
+        Dim Temp = Target & ".part"
+        Try
+            If IO.File.Exists(Temp) Then IO.File.Delete(Temp)
+            If Report IsNot Nothing Then Report(0, "下载整合包")
+            Dim RequestOptions As PluginHttpOptions = Nothing
+            If Http IsNot Nothing AndAlso Http.Headers IsNot Nothing AndAlso Http.Headers.Count > 0 Then
+                RequestOptions = New PluginHttpOptions With {.Method = "GET", .Headers = Http.Headers}
+            End If
+            Dim Notes As New List(Of String)
+            Using Resp = OpenHttp(Source, Nothing, 30000, 30000, RequestOptions, New Uri(Source).Host, Notes)
+                Dim Total = Resp.ContentLength
+                Using Input = Resp.GetResponseStream()
+                    Using Output = IO.File.Create(Temp)
+                        Dim Buffer(65535) As Byte
+                        Dim Received As Long = 0
+                        Dim N = Input.Read(Buffer, 0, Buffer.Length)
+                        Do While N > 0
+                            If IsCancelled IsNot Nothing AndAlso IsCancelled() Then Throw New OperationCanceledException()
+                            Received += N
+                            If Received > MaxRemoteModpackBytes Then Throw New Exception($"{CallerName}：整合包超过 4 GiB 上限")
+                            Output.Write(Buffer, 0, N)
+                            If Report IsNot Nothing AndAlso Total > 0 Then Report(Math.Min(1.0, Received / Total), "下载整合包")
+                            N = Input.Read(Buffer, 0, Buffer.Length)
+                        Loop
+                        If Received <= 0 Then Throw New Exception($"{CallerName}：下载到的整合包是空的")
+                    End Using
+                End Using
+            End Using
+            For Each Note In Notes
+                Info.AddEvent(Note)
+            Next
+            If IO.File.Exists(Target) Then IO.File.Delete(Target)
+            IO.File.Move(Temp, Target)
+            Info.AddEvent($"已下载整合包：{Target}")
+            Return Target
+        Catch
+            Try
+                If IO.File.Exists(Temp) Then IO.File.Delete(Temp)
+            Catch
+            End Try
+            Throw
+        End Try
+    End Function
+
     ''' <summary>
     ''' API v9：只读识别一个整合包文件（需要 instance.read）。
     ''' 支持 CurseForge / Modrinth / MultiMC / HMCL / MCBBS / 带启动器的包 / 普通压缩包。
+    ''' 3.11 起第一个参数也可以是 http(s) 地址：会先下载到插件数据目录的缓存里再识别（另需 net 权限）。
     ''' 文件不存在或包结构认不出来时返回 Nothing（不会抛异常）。
     ''' </summary>
-    Public Function InspectModpack(FilePath As String) As PluginModpackInfo
+    Public Function InspectModpack(FilePath As String, Optional SourceHttp As PluginHttpOptions = Nothing) As PluginModpackInfo
         Info.EnsurePermission("instance.read")
         Try
-            If String.IsNullOrWhiteSpace(FilePath) OrElse Not IO.File.Exists(FilePath) Then Return Nothing
-            CheckFileAccess(FilePath, False)
-            Dim R = ModModpack.InspectModpack(FilePath)
+            If String.IsNullOrWhiteSpace(FilePath) Then Return Nothing
+            Dim Local = DownloadModpackSource(FilePath, SourceHttp, "InspectModpack", False, Nothing, Nothing)
+            If Not IO.File.Exists(Local) Then Return Nothing
+            CheckFileAccess(Local, False)
+            Dim R = ModModpack.InspectModpack(Local)
             If R Is Nothing Then Return Nothing
             Info.AddEvent($"识别整合包：{R.Name}（{R.Format}）")
             Dim OptionalList As New List(Of PluginModpackOptionalFile)
@@ -5242,23 +5340,37 @@ Public Class PluginHost
 
     ''' <summary>
     ''' API v9：把整合包装成一个新实例（需要 modpack.install）。
+    ''' 3.11 起第一个参数也可以是 http(s) 地址：先下载到插件数据目录的缓存里再安装（另需 net 权限，
+    ''' 请求头用 PluginModpackOptions.Http）。
     ''' 返回任务句柄，进度与「任务管理」里的双向同步；结束时（成功 / 失败 / 取消）广播 IPclPluginModpack.OnModpackInstalled。
     ''' 需要人工选目录或填版本名的包（例如带启动器的包）会直接失败，请在「下载 → 安装整合包」里装。
     ''' </summary>
     Public Function InstallModpack(FilePath As String, Optional Options As PluginModpackOptions = Nothing) As PluginTaskHandle
         Info.EnsurePermission("modpack.install")
-        If String.IsNullOrWhiteSpace(FilePath) OrElse Not IO.File.Exists(FilePath) Then Throw New ArgumentException("整合包文件不存在：" & FilePath)
-        CheckFileAccess(FilePath, False)
+        If String.IsNullOrWhiteSpace(FilePath) Then Throw New ArgumentException("整合包地址或路径不能为空")
+        Dim Remote = IsHttpSource(FilePath)
+        If Not Remote AndAlso Not IO.File.Exists(FilePath) Then Throw New ArgumentException("整合包文件不存在：" & FilePath)
+        If Not Remote Then CheckFileAccess(FilePath, False)
         Dim Opts = If(Options Is Nothing, New PluginModpackOptions(), Options)
-        Dim Title As String = "安装整合包：" & IO.Path.GetFileNameWithoutExtension(FilePath)
+        Dim Title As String = "安装整合包：" & If(Remote, RemoteFileName(FilePath), IO.Path.GetFileNameWithoutExtension(FilePath))
         Return Tasks.Run(Title,
             Sub(Ctx)
                 Dim Result As New PluginModpackResult With {.File = FilePath}
                 Dim PrevSilent As Boolean = ModModpack.ModpackSilentInstall
                 Try
-                    Ctx.Report(0.02, "识别整合包")
-                    Dim Inspect = ModModpack.InspectModpack(FilePath)
-                    If Inspect Is Nothing Then Throw New Exception("认不出这个整合包的格式：" & IO.Path.GetFileName(FilePath))
+                    Dim Local = FilePath
+                    If Remote Then
+                        Ctx.Report(0.02, "下载整合包")
+                        Local = DownloadModpackSource(FilePath, Opts.Http, "InstallModpack", True,
+                                                       Function() Ctx.Cancelled,
+                                                       Sub(P, M) Ctx.Report(0.02 + 0.13 * P, M))
+                        If Ctx.Cancelled Then Throw New OperationCanceledException()
+                        Ctx.Report(0.15, "识别整合包")
+                    Else
+                        Ctx.Report(0.02, "识别整合包")
+                    End If
+                    Dim Inspect = ModModpack.InspectModpack(Local)
+                    If Inspect Is Nothing Then Throw New Exception("认不出这个整合包的格式：" & IO.Path.GetFileName(Local))
                     Result.Format = Inspect.Format
                     If Not Inspect.SilentInstallable Then Throw New Exception("这个整合包需要手动选择安装目录，请在「下载 → 安装整合包」里装")
                     Dim Name = NormalizeInstanceName(If(String.IsNullOrWhiteSpace(Opts.InstanceName), Inspect.Name, Opts.InstanceName))
@@ -5266,7 +5378,7 @@ Public Class PluginHost
                     Ctx.ThrowIfCancelled()
                     Ctx.Report(0.05, "安装整合包：" & Name)
                     ModModpack.ModpackSilentInstall = True
-                    Dim Loader = ModModpack.ModpackInstall(FilePath, Name, Opts.Logo, Opts.OptionalFiles)
+                    Dim Loader = ModModpack.ModpackInstall(Local, Name, Opts.Logo, Opts.OptionalFiles)
                     Do While Loader.State = LoadState.Loading OrElse Loader.State = LoadState.Waiting
                         If Ctx.Cancelled Then
                             Try
@@ -5299,6 +5411,12 @@ Public Class PluginHost
     ''' 声明得更大视为调用级配置错误，整批在联网前直接记 TooLarge。
     ''' </summary>
     Private Const HostDownloadLimitBytes As Long = 16L * 1024 * 1024 * 1024
+
+    ''' <summary>
+    ''' 3.11：从 http(s) 地址下载整合包时的硬上限（4 GiB）。插件数据目录里的缓存文件由宿主管理，
+    ''' 超过上限直接失败并删掉半截文件。
+    ''' </summary>
+    Private Const MaxRemoteModpackBytes As Long = 4L * 1024 * 1024 * 1024
 
     ''' <summary>3.10.3 新下载路径里单个源的一次尝试结果（内部）。</summary>
     Private Enum PluginSourceOutcome

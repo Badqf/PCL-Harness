@@ -182,6 +182,8 @@ try {
     Compress-Archive -Path (Join-Path $cfSrc '*') -DestinationPath $cfPack -CompressionLevel Optimal
     $env:PCL_PROBE_MODPACK_RP = $rpPack
     $env:PCL_PROBE_MODPACK_CF = $cfPack
+    # 3.11：测试服务器的 /pack 路由直接把这个文件发出去，模拟「远程整合包」下载源
+    $env:PCL_PROBE_PACK_RP = $rpPack
     Good "整合包样本：$rpPack、$cfPack"
 
     Step '编译探针插件'
@@ -264,7 +266,7 @@ try {
             'headers-download-denied', 'header-host-scope', 'http-post-body', 'http-head',
             'http-method-reject',
             'base-datafolder-ok', 'base-datafolder-escape', 'base-absolute-ok', 'base-absolute-denied',
-            'modpack-inspect')
+            'modpack-inspect', 'remote-modpack')
         foreach ($name in $expected) {
             if (-not ($cases | Where-Object { $_.name -eq $name })) { Bad "缺少场景：$name" }
         }

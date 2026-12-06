@@ -1365,6 +1365,13 @@ Dim Chosen As New List(Of String) From {Info.OptionalFiles(0).Key}
 Host.InstallModpack("D:\packs\MyPack.mrpack",
                     New PluginModpackOptions With {.InstanceName = "我的整合包", .OptionalFiles = Chosen})
 
+' 3.11：直接给下载地址（缓存到插件数据目录的 modpack-cache，同一地址第二次调用复用）
+Host.InstallModpack("https://mirror.example.com/packs/MyPack.mrpack",
+                    New PluginModpackOptions With {
+                        .InstanceName = "远程整合包",
+                        .Http = New PluginHttpOptions With {.Headers = AuthHeaders()}
+                    })
+
 ' 安装结束（成功 / 失败 / 取消都会来）
 Public Sub OnModpackInstalled(Result As PluginModpackResult) Implements IPclPluginModpack.OnModpackInstalled
     If Result.Success Then
@@ -1401,6 +1408,9 @@ Handle.CancelFile("mods\a.jar")
 - **可选内容默认不装，3.10.15 起可以指定**：`Info.OptionalFiles` 给出清单（CurseForge 的 `Required=false` 条目、Modrinth 里 `env.client = "optional"` 的文件），把想装的 `Key` 放进 `PluginModpackOptions.OptionalFiles` 即可；留空（默认）仍然一个都不装，传 `Nothing` 也等于留空。想装的键不在清单里会被静默忽略，不会让整次安装失败。
 - 清单里的 `Key` 是稳定标识：CurseForge 用 `fileID`（字符串形式），Modrinth 用包内声明路径（如 `mods/foo.jar`）；`Name` 只用于展示，`Target` 是 Modrinth 的落点，CurseForge 留空（装到哪个目录由文件类型决定）。
 - **失败会清理本次新建的实例**：安装失败或取消时，本次新出现的 `versions\<名字>` 会被删掉；安装前就存在的实例不受影响。插件不要在安装期间往那个目录写自己的文件。
+- **可以直接给 http(s) 地址（3.11）**：`InspectModpack` / `InstallModpack` 的第一个参数既可以是本地文件路径，也可以是 `http://` / `https://` 地址。远程包会先按 `net` 权限与 `net.hosts` 白名单校验，下载到插件数据目录的 `modpack-cache`（同一地址第二次调用直接复用缓存），再走同一套识别/安装链路；单包上限 4 GiB。请求头放在 `PluginModpackOptions.Http`（与批量下载同一套规则：只在同一主机发送，`Range` / `Host` / `Content-Length` 这类框架头不允许覆盖）。
+- 远程包只需要 `net` 权限，**不需要** `instance.read` 或 `files`——缓存目录由宿主自己管；本地文件仍然要过 `instance.read`（识别）与 `files` 只读白名单。
+- `CanInstallSilently` 的判断对远程包同样有效：识别不了或被判定不能静默安装时，`InstallModpack` 会在下载前就失败（`InspectModpack` 返回 `Nothing`）。
 
 ## API v8（历史版本）
 

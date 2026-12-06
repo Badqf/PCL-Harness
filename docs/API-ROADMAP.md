@@ -42,7 +42,6 @@
 | --- | --- | --- |
 | P3 | 安装到已有实例 / 整合包升级 | 现在只能新建实例，没有版本更新流程 |
 | P3 | 按任务回调 + 并发安装隔离 | 完成事件是全局广播；`ModpackSilentInstall` 是全局标志，两个安装不能并行 |
-| P3 | URL 直接安装整合包 / 指定下载源 | 只能装本地文件，镜像沿用全局设置 |
 | P3 | Quilt 整合包安装 | Inspect 能识别，安装链路只支持 Forge/NeoForge/Fabric |
 
 已从计划移出（已完成，保留记录）：
@@ -54,4 +53,5 @@
 - P2 自定义请求头 / 请求方法 —— 3.10.13 实现：`PluginHttpOptions`（`Headers` / `Method` / `Body` / `ContentType`）覆盖 `HttpGetString` / `HttpDownload` / `HttpDownloadResult`；批量下载另有 `PluginDownloadOptions.Headers` 与 `PluginDownloadRequest.Headers`。自定义头只在同一主机发送（重定向/换源跨主机时去掉），`Range`、`Host`、`Content-Length` 等框架字段仍由宿主管理。
 - P2 下载到实例以外的目录 —— 3.10.14 实现：`PluginDownloadRequest.Base`（`PluginDownloadBase.Instance` / `DataFolder` / `Absolute`）。`DataFolder` 落在插件自己的数据目录、不需要额外权限；`Absolute` 复用 `files` 权限的可写白名单，没有新增权限位；`instance.write` 改为按需索要（只有 `Base = Instance` 的文件才检查）。
 - P2 可选文件选择 —— 3.10.15 实现：`PluginModpackInfo.OptionalFiles` 给出可选清单（`Key` / `Name` / `Target`），`PluginModpackOptions.OptionalFiles` 指定要装哪些；CurseForge 用 `fileID`、Modrinth 用包内路径做键，留空仍是一个都不装。
+- P3 URL 直接安装整合包 —— 3.11.0 实现：`InspectModpack` / `InstallModpack` 的第一个参数可以是 `http(s)` 地址，先按 `net` 权限与 `net.hosts` 白名单校验、下载到插件数据目录的 `modpack-cache`（同一地址复用缓存），再走同一套识别/安装链路；请求头走 `PluginModpackOptions.Http`（同样只在同一主机发送），单包上限 4 GiB。
 - P4 `PluginModpackInfo.Format` / `Loader` 注释与实际值统一 —— 自 API v9 起两者返回的就是小写标识（`curseforge` / `modrinth` / `forge` / `fabric` / `quilt` / 空），代码注释也已按小写写，口径一致，无剩余待办。

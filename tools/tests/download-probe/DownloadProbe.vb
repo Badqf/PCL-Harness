@@ -89,6 +89,7 @@ Public Class DownloadProbePlugin
             Guard("base-absolute-ok", AddressOf CaseBaseAbsolute)
             Guard("base-absolute-denied", AddressOf CaseBaseAbsoluteDenied)
             Guard("modpack-inspect", AddressOf CaseModpackInspect)
+            Guard("remote-modpack", AddressOf CaseModpackRemote)
         Catch ex As Exception
             Record("probe-harness", False, "探针本身异常：" & ex.ToString())
         Finally
@@ -532,6 +533,32 @@ Public Class DownloadProbePlugin
             CfInfo.Format & " count=" & CfInfo.OptionalCount.ToString() & " keys=" & JoinOptional(CfInfo))
 
         Check("modpack-inspect", RpOk AndAlso CfOk, "modrinth[" & RpDetail & "] curseforge[" & CfDetail & "]")
+    End Sub
+
+    ''' <summary>3.11：整合包可以直接给 http(s) 地址——第一次下载进 modpack-cache，第二次复用不再下载。</summary>
+    Private Sub CaseModpackRemote()
+        Dim Rp = Environment.GetEnvironmentVariable("PCL_PROBE_MODPACK_RP")
+        If String.IsNullOrWhiteSpace(Rp) Then
+            Check("remote-modpack", False, "缺少环境变量 PCL_PROBE_MODPACK_RP（由 downloads.e2e.ps1 提供）")
+            Return
+        End If
+        Dim Url = BaseUrl & "/pack/r1"
+        Dim First = HostRef.InspectModpack(Url)
+        Dim CacheDir = IO.Path.Combine(HostRef.DataFolder, "modpack-cache")
+        Dim CacheFiles = If(IO.Directory.Exists(CacheDir), IO.Directory.GetFiles(CacheDir), New String() {})
+        Dim SizeOk As Boolean = CacheFiles.Length = 1 AndAlso New IO.FileInfo(CacheFiles(0)).Length = New IO.FileInfo(Rp).Length
+        Dim Stamp As DateTime = If(SizeOk, IO.File.GetLastWriteTimeUtc(CacheFiles(0)), DateTime.MinValue)
+        System.Threading.Thread.Sleep(1100)
+        Dim Second = HostRef.InspectModpack(Url)
+        Dim CountAfter As Integer = If(IO.Directory.Exists(CacheDir), IO.Directory.GetFiles(CacheDir).Length, 0)
+        Dim Reused As Boolean = SizeOk AndAlso CountAfter = 1 AndAlso IO.File.GetLastWriteTimeUtc(CacheFiles(0)) = Stamp
+        Dim FirstOk As Boolean = First IsNot Nothing AndAlso First.Format = "modrinth" AndAlso First.OptionalCount = 2
+        Dim SecondOk As Boolean = Second IsNot Nothing AndAlso Second.OptionalCount = 2
+        Dim Detail As String = "首次=" & If(First Is Nothing, "Nothing", First.Format & "/" & First.OptionalCount.ToString()) &
+            " 再次=" & If(Second Is Nothing, "Nothing", Second.OptionalCount.ToString()) &
+            " 缓存文件=" & CacheFiles.Length.ToString() &
+            If(SizeOk, "（大小匹配）", "（大小不符）") & If(Reused, " 复用=是", " 复用=否")
+        Check("remote-modpack", FirstOk AndAlso SecondOk AndAlso Reused, Detail)
     End Sub
 
     Private Shared Function JoinOptional(Info As PluginModpackInfo) As String
