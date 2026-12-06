@@ -308,6 +308,10 @@ Public Module ModModpack
                 'Fabric 指定
                 Logger.Info($"整合包 Fabric 版本：{Id}")
                 TargetVersion.ModLoaderVersions(ModLoaders.Fabric) = Id.Replace("fabric-", "")
+            ElseIf Id.StartsWithF("quilt-") Then
+                'Quilt 指定
+                Logger.Info($"整合包 Quilt 版本：{Id}")
+                TargetVersion.ModLoaderVersions(ModLoaders.Quilt) = Id.Replace("quilt-", "")
             Else
                 NotifyIncompatibleLoader(Id)
             End If
@@ -502,6 +506,9 @@ Public Module ModModpack
                 Case "fabric-loader" 'eg. 0.14.14
                     TargetVersion.ModLoaderVersions(ModLoaders.Fabric) = Entry.Value.ToString
                     Logger.Info($"整合包 Fabric 版本：{TargetVersion.ModLoaderVersions(ModLoaders.Fabric)}")
+                Case "quilt-loader" 'eg. 0.26.4
+                    TargetVersion.ModLoaderVersions(ModLoaders.Quilt) = Entry.Value.ToString
+                    Logger.Info($"整合包 Quilt 版本：{TargetVersion.ModLoaderVersions(ModLoaders.Quilt)}")
                 Case Else
                     NotifyIncompatibleLoader(Entry.Name)
             End Select
@@ -829,14 +836,11 @@ Public Module ModModpack
             Addons.Add(Entry("id"), Entry("version"))
         Next
         If Not Addons.ContainsKey("game") Then Throw New Exception("该 MCBBS 整合包未提供游戏版本信息，无法安装！")
-        If Addons.ContainsKey("quilt") Then
-            Hint("PCL 不支持安装 Quilt 整合包！", HintType.Red)
-            Throw New OperationCanceledException
-        End If
         Dim ModLoaderVersions As New Dictionary(Of ModLoaders, String)
         If Addons.ContainsKey("forge") Then ModLoaderVersions(ModLoaders.Forge) = Addons("forge")
         If Addons.ContainsKey("neoforge") Then ModLoaderVersions(ModLoaders.NeoForge) = Addons("neoforge")
         If Addons.ContainsKey("fabric") Then ModLoaderVersions(ModLoaders.Fabric) = Addons("fabric")
+        If Addons.ContainsKey("quilt") Then ModLoaderVersions(ModLoaders.Quilt) = Addons("quilt")
         Dim OptiFineEntry As JObject = Nothing
         If Addons.ContainsKey("optifine") Then
             Dim MinecraftVersion = Addons("game")

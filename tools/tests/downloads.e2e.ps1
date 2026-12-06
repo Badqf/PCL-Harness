@@ -180,11 +180,29 @@ try {
     $cfPack = Join-Path $packDir 'probe-cf.zip'
     if (Test-Path -LiteralPath $cfPack) { Remove-Item -LiteralPath $cfPack -Force }
     Compress-Archive -Path (Join-Path $cfSrc '*') -DestinationPath $cfPack -CompressionLevel Optimal
+    $quiltSrc = Join-Path $packDir 'quilt-src'
+    New-Item -ItemType Directory -Path $quiltSrc -Force | Out-Null
+    $quiltIndex = @'
+{
+  "formatVersion": 1,
+  "game": "minecraft",
+  "versionId": "1.0.0",
+  "name": "探针 Quilt 包",
+  "summary": "只用来验证 Quilt 加载器识别，不下载任何文件",
+  "dependencies": { "minecraft": "1.20.1", "quilt-loader": "0.26.4" },
+  "files": []
+}
+'@
+    [IO.File]::WriteAllText((Join-Path $quiltSrc 'modrinth.index.json'), $quiltIndex, $utf8NoBom)
+    $quiltPack = Join-Path $packDir 'probe-quilt.mrpack'
+    if (Test-Path -LiteralPath $quiltPack) { Remove-Item -LiteralPath $quiltPack -Force }
+    Compress-Archive -Path (Join-Path $quiltSrc '*') -DestinationPath $quiltPack -CompressionLevel Optimal
     $env:PCL_PROBE_MODPACK_RP = $rpPack
     $env:PCL_PROBE_MODPACK_CF = $cfPack
+    $env:PCL_PROBE_MODPACK_QUILT = $quiltPack
     # 3.11：测试服务器的 /pack 路由直接把这个文件发出去，模拟「远程整合包」下载源
     $env:PCL_PROBE_PACK_RP = $rpPack
-    Good "整合包样本：$rpPack、$cfPack"
+    Good "整合包样本：$rpPack、$cfPack、$quiltPack"
 
     Step '编译探针插件'
     if (-not $SkipBuild) {
@@ -266,7 +284,7 @@ try {
             'headers-download-denied', 'header-host-scope', 'http-post-body', 'http-head',
             'http-method-reject',
             'base-datafolder-ok', 'base-datafolder-escape', 'base-absolute-ok', 'base-absolute-denied',
-            'modpack-inspect', 'remote-modpack', 'task-callback', 'modpack-target')
+            'modpack-inspect', 'remote-modpack', 'task-callback', 'modpack-target', 'modpack-quilt')
         foreach ($name in $expected) {
             if (-not ($cases | Where-Object { $_.name -eq $name })) { Bad "缺少场景：$name" }
         }

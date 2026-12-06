@@ -229,6 +229,7 @@ Public Module ModMinecraft
             NeoForge
             LiteLoader
             Fabric
+            Quilt
         End Enum
 
         ''' <summary>
@@ -653,8 +654,10 @@ Recheck:
                         If Version.ModLoaders.HasFlagF(ModLoaders.LiteLoader) Then
                             State = McInstanceState.LiteLoader
                         End If
-                        'Fabric、Forge、NeoForge
-                        If Version.ModLoaders.HasFlagF(ModLoaders.Fabric) Then
+                        'Quilt、Fabric、Forge、NeoForge
+                        If Version.ModLoaders.HasFlagF(ModLoaders.Quilt) Then
+                            State = McInstanceState.Quilt
+                        ElseIf Version.ModLoaders.HasFlagF(ModLoaders.Fabric) Then
                             State = McInstanceState.Fabric
                         ElseIf Version.ModLoaders.HasFlagF(ModLoaders.Forge) Then
                             State = McInstanceState.Forge
@@ -679,6 +682,8 @@ ExitDataLoad:
                         Case McInstanceState.NeoForge
                             Logo = PathImage & "Blocks/NeoForge.png"
                         Case McInstanceState.Fabric
+                            Logo = PathImage & "Blocks/Fabric.png"
+                        Case McInstanceState.Quilt
                             Logo = PathImage & "Blocks/Fabric.png"
                         Case McInstanceState.OptiFine
                             Logo = PathImage & "Blocks/GrassPath.png"
@@ -705,6 +710,7 @@ ExitDataLoad:
                 If State <> McInstanceState.Error AndAlso Version.Reliable Then
                     WriteIni(PathVersion & "PCL\Setup.ini", "ReleaseTime", ReleaseTime.ToString("yyyy'-'MM'-'dd HH':'mm"))
                     WriteIni(PathVersion & "PCL\Setup.ini", "VersionFabric", If(Version.ModLoaders.HasFlagF(ModLoaders.Fabric), Version.ModLoaderVersions(ModLoaders.Fabric), Nothing))
+                    WriteIni(PathVersion & "PCL\Setup.ini", "VersionQuilt", If(Version.ModLoaders.HasFlagF(ModLoaders.Quilt), Version.ModLoaderVersions(ModLoaders.Quilt), Nothing))
                     WriteIni(PathVersion & "PCL\Setup.ini", "VersionOptiFine", If(Version.OptiFineAsMod, Nothing, Version.OptiFine))
                     WriteIni(PathVersion & "PCL\Setup.ini", "VersionLiteLoader", Version.ModLoaders.HasFlagF(ModLoaders.LiteLoader))
                     WriteIni(PathVersion & "PCL\Setup.ini", "VersionForge", If(Version.ModLoaders.HasFlagF(ModLoaders.Forge), Version.ModLoaderVersions(ModLoaders.Forge), Nothing))
@@ -750,12 +756,13 @@ ExitDataLoad:
             If Version.ModLoaders.HasFlagF(ModLoaders.Forge) Then ModLoaderInfo += ", Forge" & If(Version.ModLoaderVersions(ModLoaders.Forge) = "未知版本", "", " " & Version.ModLoaderVersions(ModLoaders.Forge))
             If Version.ModLoaders.HasFlagF(ModLoaders.NeoForge) Then ModLoaderInfo += ", NeoForge" & If(Version.ModLoaderVersions(ModLoaders.NeoForge) = "未知版本", "", " " & Version.ModLoaderVersions(ModLoaders.NeoForge))
             If Version.ModLoaders.HasFlagF(ModLoaders.Fabric) Then ModLoaderInfo += ", Fabric" & If(Version.ModLoaderVersions(ModLoaders.Fabric) = "未知版本", "", " " & Version.ModLoaderVersions(ModLoaders.Fabric))
+            If Version.ModLoaders.HasFlagF(ModLoaders.Quilt) Then ModLoaderInfo += ", Quilt" & If(Version.ModLoaderVersions(ModLoaders.Quilt) = "未知版本", "", " " & Version.ModLoaderVersions(ModLoaders.Quilt))
             If Version.HasOptiFine Then ModLoaderInfo += ", OptiFine" & If(Version.OptiFine = "未知版本", "", " " & Version.OptiFine.Replace("-", " ").Replace("_", " "))
             If Version.ModLoaders.HasFlagF(ModLoaders.LiteLoader) Then ModLoaderInfo += ", LiteLoader"
             '基础信息
             Dim Info As String
             Select Case State
-                Case McInstanceState.Snapshot, McInstanceState.Original, McInstanceState.Forge, McInstanceState.NeoForge, McInstanceState.Fabric, McInstanceState.OptiFine, McInstanceState.LiteLoader
+                Case McInstanceState.Snapshot, McInstanceState.Original, McInstanceState.Forge, McInstanceState.NeoForge, McInstanceState.Fabric, McInstanceState.Quilt, McInstanceState.OptiFine, McInstanceState.LiteLoader
                     If Version.VanillaName.ContainsIgnoreCase("pre") Then
                         Info = "预发布版 " & Version.VanillaName
                     ElseIf Version.VanillaName.ContainsIgnoreCase("rc") Then
@@ -1188,7 +1195,7 @@ OnLoaded:
             McInstanceFilter(InstanceList, InstanceListOriginal, {McInstance.McInstanceState.Fool}, McInstanceCardType.Fool)
 
             '筛选 API 版本
-            McInstanceFilter(InstanceList, InstanceListOriginal, {McInstance.McInstanceState.Forge, McInstance.McInstanceState.NeoForge, McInstance.McInstanceState.LiteLoader, McInstance.McInstanceState.Fabric}, McInstanceCardType.API)
+            McInstanceFilter(InstanceList, InstanceListOriginal, {McInstance.McInstanceState.Forge, McInstance.McInstanceState.NeoForge, McInstance.McInstanceState.LiteLoader, McInstance.McInstanceState.Fabric, McInstance.McInstanceState.Quilt}, McInstanceCardType.API)
 
             '将老版本预先分类入不常用，只剩余原版、快照、OptiFine
             Dim InstanceUseful As New List(Of McInstance)

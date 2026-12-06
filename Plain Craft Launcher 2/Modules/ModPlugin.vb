@@ -474,7 +474,7 @@ Public Module ModPlugin
     ''' v9 整合包识别与静默安装（InspectModpack / InstallModpack，需 instance.read / modpack.install）。
     ''' v10 实例内写文件（WriteInstanceFile）、批量下载到实例（DownloadFiles），权限读写分家并新增 instance.write。
     ''' </summary>
-    Public Const ApiVersionUi As Integer = 10
+    Public Const ApiVersionUi As Integer = 11
 
     ''' <summary>插件注册的全部自定义页面。</summary>
     Public ReadOnly PluginPages As New List(Of PluginPageInfo)

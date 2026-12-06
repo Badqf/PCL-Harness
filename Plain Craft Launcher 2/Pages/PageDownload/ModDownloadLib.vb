@@ -1636,6 +1636,33 @@ Retry:
         Return Loaders
     End Function
 
+    ''' <summary>
+    ''' 获取下载某个 Quilt 版本的加载器列表。
+    ''' 这不会补全所需的支持库文件，需要后续手动补全支持库。
+    ''' </summary>
+    Private Function McDownloadQuiltLoader(QuiltVersion As String, MinecraftName As String, McFolder As String) As List(Of LoaderBase)
+
+        '参数初始化
+        Dim Id As String = "quilt-loader-" & QuiltVersion & "-" & MinecraftName
+        Dim VersionFolder As String = McFolder & "versions\" & Id & "\"
+        Dim Loaders As New List(Of LoaderBase)
+
+        '下载 Json
+        'Quilt Meta 的 profile/json 与 Fabric 的结构一致，后续会按其中的 libraries 统一补全支持库
+        'Quilt 没有 bmclapi 镜像（quilt-meta 返回 404），只走官方源
+        MinecraftName = MinecraftName.Replace("∞", "infinite") '放在 ID 后面避免影响版本文件夹名称
+        Dim EncodedVersion As String = System.Net.WebUtility.UrlEncode(QuiltVersion)
+        Loaders.Add(New LoaderTask(Of String, List(Of NetFile))("获取 Quilt 主文件下载地址",
+        Sub(Task As LoaderTask(Of String, List(Of NetFile)))
+            Task.Output = New List(Of NetFile) From {New NetFile({
+                "https://meta.quiltmc.org/v3/versions/loader/" & MinecraftName & "/" & EncodedVersion & "/profile/json"
+            }, VersionFolder & Id & ".json", New FileChecker With {.IsJson = True})} '构造文件请求
+        End Sub) With {.ProgressWeight = 0.5})
+        Loaders.Add(New LoaderDownload("下载 Quilt 主文件", New List(Of NetFile)) With {.ProgressWeight = 2.5})
+
+        Return Loaders
+    End Function
+
 #End Region
 
 #Region "Fabric 下载菜单"
@@ -1746,6 +1773,8 @@ Retry:
         Dim LiteLoaderFolder = If(LiteLoaderVersion Is Nothing, Nothing, $"{TempMcFolder}versions\{Request.Components.MinecraftVersion}-LiteLoader")
         Dim FabricVersion = If(Request.Components.ModLoaderVersions.ContainsKey(ModLoaders.Fabric), Request.Components.ModLoaderVersions(ModLoaders.Fabric), Nothing)
         Dim FabricFolder = If(FabricVersion Is Nothing, Nothing, $"{TempMcFolder}versions\fabric-loader-{FabricVersion}-{Request.Components.MinecraftVersion}")
+        Dim QuiltVersion = If(Request.Components.ModLoaderVersions.ContainsKey(ModLoaders.Quilt), Request.Components.ModLoaderVersions(ModLoaders.Quilt), Nothing)
+        Dim QuiltFolder = If(QuiltVersion Is Nothing, Nothing, $"{TempMcFolder}versions\quilt-loader-{QuiltVersion}-{Request.Components.MinecraftVersion}")
 
         '判断 OptiFine 是否作为 Mod 进行下载
         Dim Modable = Request.Components.ModLoaderVersions.Any
@@ -1765,6 +1794,7 @@ Retry:
         If ForgeFolder IsNot Nothing Then Logger.Info($"Forge 缓存：{ForgeFolder}")
         If NeoForgeFolder IsNot Nothing Then Logger.Info($"NeoForge 缓存：{NeoForgeFolder}")
         If FabricFolder IsNot Nothing Then Logger.Info($"Fabric 缓存：{FabricFolder}")
+        If QuiltFolder IsNot Nothing Then Logger.Info($"Quilt 缓存：{QuiltFolder}")
         If LiteLoaderFolder IsNot Nothing Then Logger.Info($"LiteLoader 缓存：{LiteLoaderFolder}")
         Logger.Info($"对应的原版版本：{Request.Components.MinecraftVersion}")
 
@@ -1829,6 +1859,12 @@ Retry:
         If FabricVersion IsNot Nothing Then
             LoaderList.Add(New LoaderCombo(Of String)("下载 Fabric " & FabricVersion,
                 McDownloadFabricLoader(FabricVersion, Request.Components.MinecraftVersion, TempMcFolder)) With {
+                .ProgressWeight = 2, .Show = False, .Block = True})
+        End If
+        'Quilt
+        If QuiltVersion IsNot Nothing Then
+            LoaderList.Add(New LoaderCombo(Of String)("下载 Quilt " & QuiltVersion,
+                McDownloadQuiltLoader(QuiltVersion, Request.Components.MinecraftVersion, TempMcFolder)) With {
                 .ProgressWeight = 2, .Show = False, .Block = True})
         End If
         '合并安装

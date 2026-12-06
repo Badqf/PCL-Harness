@@ -1178,7 +1178,41 @@ v8 继续兼容这些接口，v7 及更早的插件无需改代码即可加载�
 
 > 示例代码只放在本仓库 `samples\DemoPlugin\`，不进插件 SDK：SDK 只带接口与文档，避免示例被当成模板复制进生产插件。
 
-## API v10（当前版本）
+## API v11（当前版本）
+
+3.11 / v11 把「整合包安装」补成完整能力：装进已有实例、装远程包、装 Quilt 包，并且任务结束能被发起方准确感知。
+
+**新增权限**：无。`modpack.install` 覆盖全部整合包安装；`net` 与 `instance.read` / `instance.write` 的用法不变。
+
+| 能力 | 用法 |
+| --- | --- |
+| 任务完成事件 | `AddHandler Task.Completed, Sub(R) … End Sub`，`R` 是 `PluginModpackResult`；晚订阅会立即补发，在任务线程上执行 |
+| 可选文件 | `InspectModpack(...).OptionalFiles` 取清单，`PluginModpackOptions.OptionalFiles` 指定要装的键 |
+| 装进已有实例 | `PluginModpackOptions.TargetInstance = "现有实例名"`，被覆盖的路径由 `PluginModpackResult.Conflicts` 报告 |
+| 远程整合包 | `InstallModpack("https://…/pack.mrpack", …)`，主机须在 `net.hosts`；`PluginModpackOptions.Http` 可带请求头 |
+| Quilt 整合包 | Modrinth 依赖里写 `quilt-loader` 的包会安装对应 Quilt 版本并新建 `quilt-loader-<版本>-<MC>` 实例；CurseForge 包的 `quilt-…` 加载器 id 同样识别 |
+
+```vb
+Dim Task = Host.InstallModpack("https://example.com/packs/a.mrpack", New PluginModpackOptions With {
+    .InstanceName = "社群服",
+    .TargetInstance = "",          ' 留空 = 新建；填已有实例名 = 覆盖升级
+    .OptionalFiles = New List(Of String) From {"mods/optional-a.jar"},
+    .Http = New PluginHttpOptions With {
+        .Headers = New Dictionary(Of String, String) From {{"Authorization", "Bearer xxx"}}
+    }
+})
+AddHandler Task.Completed, Sub(R)
+    Dim Mine = DirectCast(R, PluginModpackResult)
+    Host.LogInfo($"成功={Mine.Success}，覆盖 {Mine.Conflicts.Count} 个文件")
+End Sub
+Task.Wait()
+```
+
+- 全局广播 `IPclPluginModpack.OnModpackInstalled` 仍会调用（兼容旧插件），但 3.11 起建议改用任务事件，避免收到不属于自己的安装结果。
+- 插件发起的安装会串行执行：同一时刻只跑一个，后到的在任务列表里排队。
+- Quilt 安装只走官方 Quilt Meta（`meta.quiltmc.org`），没有 bmclapi 镜像；版本号形如 `0.26.4`，实例图标沿用 Fabric 的。
+
+## API v10（历史版本）
 
 v10 把「往实例里写文件」和「批量下载到实例」做成宿主能力：插件只要给一份清单（地址 + 相对路径 + 期望 SHA-1），并发、重试、进度、取消、校验都由启动器负责，进度会出现在「任务管理」里。
 

@@ -40,7 +40,7 @@
 
 | 优先级 | 能力 | 说明 / 影响 |
 | --- | --- | --- |
-| P3 | Quilt 整合包安装 | Inspect 能识别，安装链路只支持 Forge/NeoForge/Fabric |
+| — | （没有待实现的计划项） | 3.11 把 P2 / P3 全部落地，下一轮按实际需求再排 |
 
 已从计划移出（已完成，保留记录）：
 
@@ -54,4 +54,5 @@
 - P3 URL 直接安装整合包 —— 3.11.0 实现：`InspectModpack` / `InstallModpack` 的第一个参数可以是 `http(s)` 地址，先按 `net` 权限与 `net.hosts` 白名单校验、下载到插件数据目录的 `modpack-cache`（同一地址复用缓存），再走同一套识别/安装链路；请求头走 `PluginModpackOptions.Http`（同样只在同一主机发送），单包上限 4 GiB。
 - P3 按任务回调 + 并发安装隔离 —— 3.11.0 实现：`PluginTaskHandle` 新增 `Completed` 事件（成功 / 失败 / 取消都会触发一次，参数是任务结果）与 `Result` / `IsCompleted`；晚订阅会补发缓存结果。`ModpackSilentInstall` 全局布尔换成作用域计数（`BeginSilentScope` / `EndSilentScope`），插件发起的安装用 `PluginInstallGate` 串行化，第二个安装排队而不是交叉写实例目录。API v9 的 `IPclPluginModpack.OnModpackInstalled` 全局广播保留一版做兼容。
 - P3 安装到已有实例 / 整合包升级 —— 3.11.0 实现：`PluginModpackOptions.TargetInstance` 指向一个已存在的实例，安装结果写进那个目录而不是新建；`PluginModpackResult.Conflicts` 列出被覆盖的实例内相对路径（只算装之前就存在、装之后长度或时间变了的文件），同名文件保留新内容并逐条报告，安装失败不会删除原实例。
+- P3 Quilt 整合包安装 —— 3.11.0 实现：`ModLoaders` 增加 `Quilt`（位 8），安装引擎从 `https://meta.quiltmc.org/v3/versions/loader/<MC>/<版本>/profile/json` 取官方加载器 profile（与 Fabric 同构，支持库按 profile 统一补全），Modrinth 依赖 `quilt-loader`、CurseForge 加载器 id `quilt-…`、MCBBS addons 的 `quilt` 三条路径都能落成 Quilt 实例；不再提示「PCL 不支持安装 Quilt 整合包」。Quilt Meta 没有 bmclapi 镜像，只走官方源。
 - P4 `PluginModpackInfo.Format` / `Loader` 注释与实际值统一 —— 自 API v9 起两者返回的就是小写标识（`curseforge` / `modrinth` / `forge` / `fabric` / `quilt` / 空），代码注释也已按小写写，口径一致，无剩余待办。

@@ -44,8 +44,9 @@ public enum ModLoaders {
     Forge = 1,
     LiteLoader = 2,
     Fabric = 4,
+    Quilt = 8,
     NeoForge = 16,
-    All = Forge | LiteLoader | Fabric | NeoForge,
+    All = Forge | LiteLoader | Fabric | Quilt | NeoForge,
 }
 
 /// <summary>

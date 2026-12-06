@@ -92,6 +92,7 @@ Public Class DownloadProbePlugin
             Guard("remote-modpack", AddressOf CaseModpackRemote)
         Guard("task-callback", AddressOf CaseTaskCallback)
         Guard("modpack-target", AddressOf CaseTargetInstance)
+        Guard("modpack-quilt", AddressOf CaseModpackQuilt)
         Catch ex As Exception
             Record("probe-harness", False, "探针本身异常：" & ex.ToString())
         Finally
@@ -535,6 +536,19 @@ Public Class DownloadProbePlugin
             CfInfo.Format & " count=" & CfInfo.OptionalCount.ToString() & " keys=" & JoinOptional(CfInfo))
 
         Check("modpack-inspect", RpOk AndAlso CfOk, "modrinth[" & RpDetail & "] curseforge[" & CfDetail & "]")
+    End Sub
+
+    ''' <summary>3.11：Quilt 整合包应当被识别成 quilt 加载器，并带出 MC 与加载器版本。</summary>
+    Private Sub CaseModpackQuilt()
+        Dim Path = Environment.GetEnvironmentVariable("PCL_PROBE_MODPACK_QUILT")
+        If String.IsNullOrWhiteSpace(Path) Then
+            Check("modpack-quilt", False, "缺少环境变量 PCL_PROBE_MODPACK_QUILT（由 downloads.e2e.ps1 提供）")
+            Return
+        End If
+        Dim Info = HostRef.InspectModpack(Path)
+        Dim Detail As String = If(Info Is Nothing, "识别失败（Nothing）",
+            "loader=" & If(Info.Loader, "<null>") & " version=" & If(Info.LoaderVersion, "<null>") & " mc=" & If(Info.MinecraftVersion, "<null>"))
+        Check("modpack-quilt", Info IsNot Nothing AndAlso Info.Loader = "quilt" AndAlso Info.LoaderVersion = "0.26.4" AndAlso Info.MinecraftVersion = "1.20.1", Detail)
     End Sub
 
     ''' <summary>3.11：整合包可以直接给 http(s) 地址——第一次下载进 modpack-cache，第二次复用不再下载。</summary>
