@@ -89,36 +89,52 @@ async function readSourceCounts() {
 }
 
 /* ---------- 3. 最新发布的 tag / exe 体积 / 发布日期 ---------- */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 async function readLatestRelease() {
   if (!TOKEN) {
     warn('没有 GITHUB_TOKEN，跳过 Releases 查询（版本号沿用旧值）');
     return null;
   }
-  try {
-    const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
-      signal: AbortSignal.timeout(15000),
-      headers: {
-        Authorization: `Bearer ${TOKEN}`,
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
-    });
-    if (!res.ok) {
-      warn(`Releases 接口返回 ${res.status}，版本号沿用旧值`);
-      return null;
+  // 用列表接口按 published_at 取最新，而不是 /releases/latest：
+  // 后者按 created_at 排序，且 release: published 事件刚触发时可能还没更新
+  // （3.11.0 首发就撞上过，站点停在上一版版本号）。顺带对 5xx / 超时重试两轮。
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=10`, {
+        signal: AbortSignal.timeout(15000),
+        headers: {
+          Authorization: `Bearer ${TOKEN}`,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+      });
+      if (!res.ok) {
+        warn(`Releases 接口返回 ${res.status}（第 ${attempt} 次）`);
+        if (attempt < 3) await sleep(5000 * attempt);
+        continue;
+      }
+      const list = (await res.json()).filter((r) => r && !r.draft && !r.prerelease);
+      if (!list.length) {
+        warn('Releases 列表为空，版本号沿用旧值');
+        return null;
+      }
+      const rel = list.sort(
+        (a, b) => Date.parse(b.published_at || b.created_at) - Date.parse(a.published_at || a.created_at),
+      )[0];
+      const version = String(rel.tag_name || '').replace(/^v/i, '').trim();
+      const exe = (rel.assets || []).find((a) => /\.exe$/i.test(a.name));
+      return {
+        version,
+        sizeBytes: exe ? Number(exe.size) : 0,
+        published: (rel.published_at || '').slice(0, 10),
+      };
+    } catch (err) {
+      warn(`Releases 查询失败（第 ${attempt} 次）：${err.message}`);
+      if (attempt < 3) await sleep(5000 * attempt);
     }
-    const rel = await res.json();
-    const version = String(rel.tag_name || '').replace(/^v/i, '').trim();
-    const exe = (rel.assets || []).find((a) => /\.exe$/i.test(a.name));
-    return {
-      version,
-      sizeBytes: exe ? Number(exe.size) : 0,
-      published: (rel.published_at || '').slice(0, 10),
-    };
-  } catch (err) {
-    warn(`Releases 查询失败：${err.message}`);
-    return null;
   }
+  return null;
 }
 
 /* ---------- 4. 插件市场索引 → 卡片数据 ---------- */
