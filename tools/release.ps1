@@ -478,11 +478,46 @@ function Invoke-GitHubApi {
         'X-GitHub-Api-Version' = '2022-11-28'
     }
     $p = @{ Method = $Method; Uri = $uri; Headers = $headers; TimeoutSec = $TimeoutSec }
+    # PowerShell 7 会把 byte[] 请求体按对象图序列化，GitHub 收到的是数字数组（报 422
+    # "links/0/schema: 123 is not an object"）；带请求体的调用统一改走 curl 直连。
     if ($null -ne $Body) {
-        $p.Body = if ($Body -is [byte[]]) { $Body } else { [Text.Encoding]::UTF8.GetBytes($Body) }
-        $p.ContentType = $ContentType
+        return Invoke-CurlJsonDirect -Method $Method -Uri $uri -Body $Body -ContentType $ContentType -TimeoutSec $TimeoutSec
     }
     return Invoke-RestMethod @p
+}
+
+<#
+    带请求体的 API 调用走 curl 直连（-NoPin 通道；不碰 hosts、不加 --resolve）。
+    为什么不用 Invoke-RestMethod：PowerShell 7 把 byte[] 体序列化成数字数组，
+    GitHub 会返回 422（links/0/schema ... 123 is not an object），3.11.0 发版时踩到过。
+#>
+function Invoke-CurlJsonDirect {
+    param([string]$Method, [string]$Uri, $Body, [string]$ContentType, [int]$TimeoutSec = 120)
+    $outFile = Join-Path $env:TEMP ("ghapi-direct-" + [guid]::NewGuid().ToString('N') + '.json')
+    $bodyFile = Join-Path $env:TEMP ("ghapi-direct-" + [guid]::NewGuid().ToString('N') + '.bin')
+    try {
+        if ($Body -is [byte[]]) { [IO.File]::WriteAllBytes($bodyFile, $Body) }
+        else { [IO.File]::WriteAllText($bodyFile, [string]$Body, (New-Object System.Text.UTF8Encoding($false))) }
+        $cliArgs = @('-sS', '--http1.1', '--max-time', "$TimeoutSec", '-X', $Method, '-o', $outFile, '-w', '%{http_code}',
+            '-H', "Authorization: token $(Get-GitHubToken)",
+            '-H', 'User-Agent: pcl-harness-release',
+            '-H', 'Accept: application/vnd.github+json',
+            '-H', 'X-GitHub-Api-Version: 2022-11-28',
+            '-H', "Content-Type: $ContentType",
+            '--data-binary', "@$bodyFile")
+        $r = Invoke-Native 'curl.exe' @($cliArgs + @($Uri))
+        $code = [string](@($r.Output | Where-Object { $_ -match '^\d{3}$' } | Select-Object -Last 1))
+        $text = if (Test-Path $outFile) { [IO.File]::ReadAllText($outFile, [Text.Encoding]::UTF8) } else { '' }
+        if ($r.ExitCode -eq 0 -and $code -match '^2\d\d$') {
+            if ([string]::IsNullOrWhiteSpace($text)) { return [pscustomobject]@{} }
+            return ($text | ConvertFrom-Json)
+        }
+        $snippet = if ($text.Length -gt 400) { $text.Substring(0, 400) } else { $text }
+        throw "GitHub API $Method $Uri 失败（curl exit=$($r.ExitCode)，HTTP $code$(Format-ApiHttpHint $code)）：$snippet"
+    } finally {
+        Remove-Item $outFile -Force -ErrorAction SilentlyContinue
+        Remove-Item $bodyFile -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Upload-Asset {
