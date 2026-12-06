@@ -5,9 +5,32 @@ Public Module ModModpack
 
     ''' <summary>
     ''' 插件调用时的静默模式：不弹任何对话框，按最保守的选项继续。
-    ''' 由 PluginHost.InstallModpack 在工作线程里临时置 True，结束后复原。
+    ''' 3.11 起改成计数：PluginHost.InstallModpack 进入时 +1、结束时 -1，同一时间只允许一个插件安装，
+    ''' 所以不会再出现两个任务互相把对方的状态复原成 False 的情况。
     ''' </summary>
-    Friend ModpackSilentInstall As Boolean = False
+    Private SilentScope As Integer
+
+    ''' <summary>
+    ''' 3.11：插件发起的整合包安装在这里串行化——第二个任务会等第一个装完再开始，不会交叉写实例目录。
+    ''' </summary>
+    Friend ReadOnly PluginInstallGate As New Object()
+
+    ''' <summary>进入插件静默安装作用域，返回作用域序号（调试用）。</summary>
+    Friend Function BeginSilentScope() As Integer
+        Return Threading.Interlocked.Increment(SilentScope)
+    End Function
+
+    ''' <summary>离开插件静默安装作用域。</summary>
+    Friend Sub EndSilentScope()
+        Threading.Interlocked.Decrement(SilentScope)
+    End Sub
+
+    ''' <summary>当前是否有插件发起的静默安装正在进行。</summary>
+    Friend ReadOnly Property InSilentScope As Boolean
+        Get
+            Return Threading.Volatile.Read(SilentScope) > 0
+        End Get
+    End Property
 
     ''' <summary>
     ''' 可选文件是否安装（3.10.15）。Selection 为 Nothing 时沿用旧行为：静默安装一律跳过，
@@ -15,7 +38,7 @@ Public Module ModModpack
     ''' </summary>
     Friend Function WantOptionalFile(Selection As ICollection(Of String), Key As String, Prompt As String) As Boolean
         If Selection IsNot Nothing Then Return Selection.Contains(Key)
-        If ModpackSilentInstall Then Return False
+        If InSilentScope Then Return False
         Return MyMsgBox(Prompt, "下载可选文件", "是", "否") <> 2
     End Function
 
@@ -233,7 +256,7 @@ Public Module ModModpack
     ''' 如果取消，则抛出 CancelledException。
     ''' </summary>
     Private Sub NotifyIncompatibleLoader(LoaderName As String)
-        If ModpackSilentInstall Then
+        If InSilentScope Then
             Logger.Warn($"整合包中存在不兼容的加载器：{LoaderName}，插件静默安装时已跳过")
             Return
         End If
@@ -262,7 +285,7 @@ Public Module ModModpack
             InstanceName = If(Json("name"), "")
             Dim Validate As New ValidateFolderName(McFolderSelected & "versions")
             If Validate.Validate(InstanceName) <> "" Then InstanceName = ""
-            If ModpackSilentInstall Then Throw New Exception("整合包没有提供合法的实例名，请在 Options.InstanceName 里指定一个")
+            If InSilentScope Then Throw New Exception("整合包没有提供合法的实例名，请在 Options.InstanceName 里指定一个")
         If InstanceName = "" Then InstanceName = MyMsgBoxInput("输入版本名称", "", "", New Collection(Of Validate) From {Validate})
             If String.IsNullOrEmpty(InstanceName) Then Throw New OperationCanceledException
         End If
@@ -345,7 +368,7 @@ Public Module ModModpack
                         MissingDesc.Add($"{Project.TranslatedName} (文件 ID {Missing.FileId})")
                     End If
                 Next
-                If Not ModpackSilentInstall Then
+                If Not InSilentScope Then
                     If MyMsgBox($"未找到该整合包所需的以下内容，它们可能已被原作者删除：{vbCrLf}- {MissingDesc.Join(vbCrLf + "- ")}{vbCrLf}{vbCrLf}是否继续安装？缺失这些内容可能导致整合包出现异常！",
                         "整合包内容缺失", "继续", "取消", IsWarn:=True) = 2 Then
                         Task.Cancel()
@@ -488,7 +511,7 @@ Public Module ModModpack
             InstanceName = If(Json("name"), "")
             Dim Validate As New ValidateFolderName(McFolderSelected & "versions")
             If Validate.Validate(InstanceName) <> "" Then InstanceName = ""
-            If ModpackSilentInstall Then Throw New Exception("整合包没有提供合法的实例名，请在 Options.InstanceName 里指定一个")
+            If InSilentScope Then Throw New Exception("整合包没有提供合法的实例名，请在 Options.InstanceName 里指定一个")
         If InstanceName = "" Then InstanceName = MyMsgBoxInput("输入版本名称", "", "", New Collection(Of Validate) From {Validate})
             If String.IsNullOrEmpty(InstanceName) Then Throw New OperationCanceledException
         End If
@@ -591,7 +614,7 @@ Public Module ModModpack
         Dim InstanceName As String = If(Json("name"), "")
         Dim Validate As New ValidateFolderName(McFolderSelected & "versions")
         If Validate.Validate(InstanceName) <> "" Then InstanceName = ""
-        If ModpackSilentInstall Then Throw New Exception("整合包没有提供合法的实例名，请在 Options.InstanceName 里指定一个")
+        If InSilentScope Then Throw New Exception("整合包没有提供合法的实例名，请在 Options.InstanceName 里指定一个")
         If InstanceName = "" Then InstanceName = MyMsgBoxInput("输入版本名称", "", "", New Collection(Of Validate) From {Validate})
         If String.IsNullOrEmpty(InstanceName) Then Throw New OperationCanceledException
         Dim VersionFolder As String = Path.Combine(McFolderSelected, "versions", InstanceName) & "\"
@@ -642,7 +665,7 @@ Public Module ModModpack
         Dim InstanceName As String = If(PackInstance.RegexSeek("(?<=\nname\=)[^\n]+"), "")
         Dim Validate As New ValidateFolderName(McFolderSelected & "versions")
         If Validate.Validate(InstanceName) <> "" Then InstanceName = ""
-        If ModpackSilentInstall Then Throw New Exception("整合包没有提供合法的实例名，请在 Options.InstanceName 里指定一个")
+        If InSilentScope Then Throw New Exception("整合包没有提供合法的实例名，请在 Options.InstanceName 里指定一个")
         If InstanceName = "" Then InstanceName = MyMsgBoxInput("输入版本名称", "", "", New Collection(Of Validate) From {Validate})
         If String.IsNullOrEmpty(InstanceName) Then Throw New OperationCanceledException
         Dim VersionFolder As String = Path.Combine(McFolderSelected, "versions", InstanceName) & "\"
@@ -779,7 +802,7 @@ Public Module ModModpack
             InstanceName = If(Json("name"), "")
             Dim Validate As New ValidateFolderName(McFolderSelected & "versions")
             If Validate.Validate(InstanceName) <> "" Then InstanceName = ""
-            If ModpackSilentInstall Then Throw New Exception("整合包没有提供合法的实例名，请在 Options.InstanceName 里指定一个")
+            If InSilentScope Then Throw New Exception("整合包没有提供合法的实例名，请在 Options.InstanceName 里指定一个")
         If InstanceName = "" Then InstanceName = MyMsgBoxInput("输入版本名称", "", "", New Collection(Of Validate) From {Validate})
             If String.IsNullOrEmpty(InstanceName) Then Throw New OperationCanceledException
         End If
@@ -853,7 +876,7 @@ Public Module ModModpack
 
     '带启动器的压缩包
     Private Function InstallPackLauncherPack(FileAddress As String, Archive As ZipArchive, ArchiveBaseFolder As String) As LoaderCombo(Of String)
-        If ModpackSilentInstall Then Throw New Exception("这个整合包里带了启动器，需要手动选择安装目录，请在「下载 → 安装整合包」里装")
+        If InSilentScope Then Throw New Exception("这个整合包里带了启动器，需要手动选择安装目录，请在「下载 → 安装整合包」里装")
         '获取解压路径
         MyMsgBox("接下来请选择一个空文件夹，它会被安装到这个文件夹里。", "安装", "继续", ForceWait:=True)
         Dim TargetFolder As String = Dialogs.SelectFolder("选择安装目标（必须是一个空文件夹）", False).FirstOrDefault
@@ -916,7 +939,7 @@ Public Module ModModpack
 
     '普通压缩包
     Private Function InstallPackCompress(FileAddress As String, Archive As ZipArchive) As LoaderCombo(Of String)
-        If ModpackSilentInstall Then Throw New Exception("这个压缩包需要手动选择安装目录，请在「下载 → 安装整合包」里装")
+        If InSilentScope Then Throw New Exception("这个压缩包需要手动选择安装目录，请在「下载 → 安装整合包」里装")
         '尝试定位 .minecraft 文件夹：寻找形如 “/versions/XXX/XXX.json” 的路径
         Dim Match As Match = Nothing
         Dim Regex As New Regex("^.*\/(?=versions\/(?<ver>[^\/]+)\/(\k<ver>)\.json$)", RegexOptions.IgnoreCase)

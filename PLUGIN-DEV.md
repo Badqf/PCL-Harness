@@ -1380,7 +1380,23 @@ Public Sub OnModpackInstalled(Result As PluginModpackResult) Implements IPclPlug
         Host.LogError($"安装失败：{Result.Message}")
     End If
 End Sub
+
+' 3.11 起更推荐：只订阅自己这次任务的完成事件，不会被别的插件的安装打扰
+Dim H2 = Host.InstallModpack("D:\packs\MyPack.mrpack",
+                             New PluginModpackOptions With {.InstanceName = "我的整合包"})
+AddHandler H2.Completed, Sub(R)
+                                Dim Mine = DirectCast(R, PluginModpackResult)
+                                Host.Hint(If(Mine.Success, "装好了：" & Mine.InstanceName, "失败：" & Mine.Message))
+                            End Sub
 ```
+
+**任务完成事件（3.11）**
+
+- 每个 `PluginTaskHandle` 都有 `Completed` 事件：任务结束（成功、失败、取消）时触发一次，参数是任务结果——整合包安装给 `PluginModpackResult`，`DownloadFiles` 给 `List(Of PluginDownloadItemResult)`。
+- 同时新增 `Result`（结果对象，未结束时为 `Nothing`）与 `IsCompleted`。晚于任务结束才订阅也会立刻补发缓存的结果，不会漏。
+- 回调在任务线程上跑，异常会被记日志、不影响其它订阅者；`Wait()` 仍然会抛任务失败时记录的异常。
+- 全局广播 `IPclPluginModpack.OnModpackInstalled` 保留一版做兼容，但它会把**所有**插件的安装结果发给**每个**实现者；新代码请用句柄的 `Completed`。
+- 插件发起的整合包安装会排队执行：同一时间只跑一个，第二个等第一个结束，不会两个任务交叉写同一个实例目录。
 
 **断点续传与逐文件取消（v10.5）**
 

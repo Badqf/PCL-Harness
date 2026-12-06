@@ -3296,6 +3296,120 @@ Public Module ModPlugin
         Public Sub Wait()
             Loader.WaitForExit()
         End Sub
+
+        Private ReadOnly _CompletedHandlers As New List(Of Action(Of Object))
+        Private _CompletedDone As Boolean
+        Private _CompletedResult As Object
+
+        ''' <summary>
+        ''' 3.11：任务结束时触发一次——成功、失败、取消都会触发，参数是任务结果
+        ''' （整合包安装给 PluginModpackResult，批量下载给 List(Of PluginDownloadItemResult)）。
+        ''' 在任务线程上调用；如果在触发之后才订阅，也会立刻补发缓存的结果。
+        ''' </summary>
+        Public Custom Event Completed As Action(Of Object)
+            AddHandler(Value As Action(Of Object))
+                Dim Fire As Boolean = False
+                Dim Cached As Object = Nothing
+                SyncLock _CompletedHandlers
+                    If _CompletedDone Then
+                        Fire = True
+                        Cached = _CompletedResult
+                    Else
+                        _CompletedHandlers.Add(Value)
+                    End If
+                End SyncLock
+                If Fire Then InvokeCompleted(Value, Cached)
+            End AddHandler
+            RemoveHandler(Value As Action(Of Object))
+                SyncLock _CompletedHandlers
+                    _CompletedHandlers.Remove(Value)
+                End SyncLock
+            End RemoveHandler
+            RaiseEvent(Value As Action(Of Object))
+                InvokeCompleted(Value, Result)
+            End RaiseEvent
+        End Event
+
+        ''' <summary>3.11：任务结果；还没结束时是 Nothing。</summary>
+        Public ReadOnly Property Result As Object
+            Get
+                SyncLock _CompletedHandlers
+                    Return _CompletedResult
+                End SyncLock
+            End Get
+        End Property
+
+        ''' <summary>任务已结束（成功、失败或取消）。</summary>
+        Public ReadOnly Property IsCompleted As Boolean
+            Get
+                SyncLock _CompletedHandlers
+                    Return _CompletedDone
+                End SyncLock
+            End Get
+        End Property
+
+        ''' <summary>3.11：把结果投递给所有订阅者，只投一次。</summary>
+        Friend Sub Complete(Result As Object)
+            Dim Handlers As Action(Of Object)()
+            SyncLock _CompletedHandlers
+                If _CompletedDone Then Return
+                _CompletedDone = True
+                _CompletedResult = Result
+                Handlers = _CompletedHandlers.ToArray()
+                _CompletedHandlers.Clear()
+            End SyncLock
+            For Each Handler In Handlers
+                InvokeCompleted(Handler, Result)
+            Next
+        End Sub
+
+        Private Shared Sub InvokeCompleted(Handler As Action(Of Object), Result As Object)
+            If Handler Is Nothing Then Return
+            Try
+                Handler(Result)
+            Catch ex As Exception
+                Logger.Error(ex, "插件任务完成回调失败", LogBehavior.None)
+            End Try
+        End Sub
+    End Class
+
+    ''' <summary>
+    ''' 3.11：任务线程可能比调用方拿到 PluginTaskHandle 更早结束，
+    ''' 这里把结果暂存起来，句柄绑定时再补投，保证结果只到达一次。
+    ''' </summary>
+    Friend NotInheritable Class PluginTaskCompletion
+        Private ReadOnly Gate As New Object()
+        Private _Handle As PluginTaskHandle
+        Private _Bound As Boolean
+        Private _Done As Boolean
+        Private _Result As Object
+
+        Friend Sub Publish(Result As Object)
+            Dim Handle As PluginTaskHandle = Nothing
+            SyncLock Gate
+                If _Bound Then
+                    Handle = _Handle
+                Else
+                    _Done = True
+                    _Result = Result
+                End If
+            End SyncLock
+            If Handle IsNot Nothing Then Handle.Complete(Result)
+        End Sub
+
+        Friend Sub Bind(Handle As PluginTaskHandle)
+            Dim Done As Boolean = False
+            Dim Result As Object = Nothing
+            SyncLock Gate
+                _Handle = Handle
+                _Bound = True
+                If _Done Then
+                    Done = True
+                    Result = _Result
+                End If
+            End SyncLock
+            If Done Then Handle.Complete(Result)
+        End Sub
     End Class
 
     ''' <summary>
@@ -5353,11 +5467,14 @@ Public Class PluginHost
         If Not Remote Then CheckFileAccess(FilePath, False)
         Dim Opts = If(Options Is Nothing, New PluginModpackOptions(), Options)
         Dim Title As String = "安装整合包：" & If(Remote, RemoteFileName(FilePath), IO.Path.GetFileNameWithoutExtension(FilePath))
-        Return Tasks.Run(Title,
+        Dim Completion As New PluginTaskCompletion()
+        Dim Handle = Tasks.Run(Title,
             Sub(Ctx)
                 Dim Result As New PluginModpackResult With {.File = FilePath}
-                Dim PrevSilent As Boolean = ModModpack.ModpackSilentInstall
-                Try
+                ' 3.11：插件安装串行化 + 作用域计数，替换原来「全局布尔 + 结束时复原」的写法
+                SyncLock ModModpack.PluginInstallGate
+                    ModModpack.BeginSilentScope()
+                    Try
                     Dim Local = FilePath
                     If Remote Then
                         Ctx.Report(0.02, "下载整合包")
@@ -5377,7 +5494,6 @@ Public Class PluginHost
                     Result.InstanceName = Name
                     Ctx.ThrowIfCancelled()
                     Ctx.Report(0.05, "安装整合包：" & Name)
-                    ModModpack.ModpackSilentInstall = True
                     Dim Loader = ModModpack.ModpackInstall(Local, Name, Opts.Logo, Opts.OptionalFiles)
                     Do While Loader.State = LoadState.Loading OrElse Loader.State = LoadState.Waiting
                         If Ctx.Cancelled Then
@@ -5395,15 +5511,19 @@ Public Class PluginHost
                     If Loader.State <> LoadState.Finished Then Throw New Exception("安装整合包失败，加载器最终状态：" & Loader.State.ToString())
                     Result.Success = True
                     Ctx.Report(1, "整合包安装完成：" & Name)
-                Catch ex As Exception
-                    Result.Message = ex.Message
-                    If Ctx.Cancelled AndAlso String.IsNullOrEmpty(Result.Message) Then Result.Message = "已取消"
-                    Throw
-                Finally
-                    ModModpack.ModpackSilentInstall = PrevSilent
-                    EmitModpackInstalled(Result)
-                End Try
+                    Catch ex As Exception
+                        Result.Message = ex.Message
+                        If Ctx.Cancelled AndAlso String.IsNullOrEmpty(Result.Message) Then Result.Message = "已取消"
+                        Throw
+                    Finally
+                        ModModpack.EndSilentScope()
+                        EmitModpackInstalled(Result)
+                        Completion.Publish(Result)
+                    End Try
+                End SyncLock
             End Sub)
+        Completion.Bind(Handle)
+        Return Handle
     End Function
 
     ''' <summary>

@@ -33,7 +33,7 @@ pwsh -NoProfile -File tools\tests\download-server.ps1 -SelfTest
 
 退出码：0 = 全部通过；1 = 有失败项，失败明细打印在最后。
 
-## 判定的 28 条场景
+## 判定的 31 条场景
 
 | 场景 | 断言 |
 | --- | --- |
@@ -65,6 +65,9 @@ pwsh -NoProfile -File tools\tests\download-server.ps1 -SelfTest
 | `base-datafolder-escape` | `DataFolder` 的 `..\` 越界被围栏挡住，记 `Denied` |
 | `base-absolute-ok` | `Base = Absolute` 配合 `files.write` 绝对路径白名单能下载 |
 | `base-absolute-denied` | 同一绝对路径能力，白名单没覆盖时记 `Denied` 且写明原因 |
+| `modpack-inspect` | 可选文件清单能读出来：Modrinth 的 `mods/optional-a.jar`、CurseForge 的 `fileID` 都在，`Name` / `Target` 形状正确 |
+| `remote-modpack` | `InspectModpack("http://…")` 下载进 `modpack-cache`，第二次调用复用缓存（文件数与修改时间不变） |
+| `task-callback` | `InstallModpack` 的句柄 `Completed` 只回调一次、结果对象带失败原因，`Wait()` 同时抛出 |
 
 `download-server.ps1` 自带 12 项自检（200/206、404、忽略 Range、假 Content-Range、半路掉线、
 403 鉴权、POST 回显、跨主机重定向、统计计数），`-SelfTest` 一条命令跑完。

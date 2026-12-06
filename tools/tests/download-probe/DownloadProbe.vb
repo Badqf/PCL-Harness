@@ -90,6 +90,7 @@ Public Class DownloadProbePlugin
             Guard("base-absolute-denied", AddressOf CaseBaseAbsoluteDenied)
             Guard("modpack-inspect", AddressOf CaseModpackInspect)
             Guard("remote-modpack", AddressOf CaseModpackRemote)
+        Guard("task-callback", AddressOf CaseTaskCallback)
         Catch ex As Exception
             Record("probe-harness", False, "探针本身异常：" & ex.ToString())
         Finally
@@ -559,6 +560,41 @@ Public Class DownloadProbePlugin
             " 缓存文件=" & CacheFiles.Length.ToString() &
             If(SizeOk, "（大小匹配）", "（大小不符）") & If(Reused, " 复用=是", " 复用=否")
         Check("remote-modpack", FirstOk AndAlso SecondOk AndAlso Reused, Detail)
+    End Sub
+
+    ''' <summary>3.11：任务句柄的完成回调——只投一次、带 PluginModpackResult、晚订阅也能补收。</summary>
+    Private Sub CaseTaskCallback()
+        Dim Rp = Environment.GetEnvironmentVariable("PCL_PROBE_MODPACK_RP")
+        If String.IsNullOrWhiteSpace(Rp) Then
+            Check("task-callback", False, "缺少环境变量 PCL_PROBE_MODPACK_RP（由 downloads.e2e.ps1 提供）")
+            Return
+        End If
+        Dim Url = BaseUrl & "/pack/cb1"
+        Dim Hits As New List(Of String)
+        Dim Gate As New Object()
+        Dim Handle = HostRef.InstallModpack(Url, New PluginModpackOptions With {.InstanceName = "探针回调测试"})
+        AddHandler Handle.Completed, Sub(R)
+                                         Dim MR = TryCast(R, PluginModpackResult)
+                                         SyncLock Gate
+                                             Hits.Add(If(MR Is Nothing, "null", "ok=" & MR.Success.ToString() & " msg=" & If(MR.Message, "")))
+                                         End SyncLock
+                                     End Sub
+        Dim Threw As Boolean = False
+        Try
+            Handle.Wait()
+        Catch
+            Threw = True
+        End Try
+        System.Threading.Thread.Sleep(500)
+        Dim CountNow As Integer = 0
+        SyncLock Gate
+            CountNow = Hits.Count
+        End SyncLock
+        Dim Result = TryCast(Handle.Result, PluginModpackResult)
+        Dim Detail As String = "完成=" & Handle.IsCompleted.ToString() & " 回调=" & CountNow.ToString() &
+            " 等待抛出=" & Threw.ToString() &
+            " 结果=" & If(Result Is Nothing, "null", "success=" & Result.Success.ToString() & " msg=" & Result.Message)
+        Check("task-callback", Result IsNot Nothing AndAlso Handle.IsCompleted AndAlso CountNow = 1 AndAlso Threw, Detail)
     End Sub
 
     Private Shared Function JoinOptional(Info As PluginModpackInfo) As String

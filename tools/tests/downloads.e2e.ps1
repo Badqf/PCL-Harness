@@ -266,7 +266,7 @@ try {
             'headers-download-denied', 'header-host-scope', 'http-post-body', 'http-head',
             'http-method-reject',
             'base-datafolder-ok', 'base-datafolder-escape', 'base-absolute-ok', 'base-absolute-denied',
-            'modpack-inspect', 'remote-modpack')
+            'modpack-inspect', 'remote-modpack', 'task-callback')
         foreach ($name in $expected) {
             if (-not ($cases | Where-Object { $_.name -eq $name })) { Bad "缺少场景：$name" }
         }
