@@ -27,6 +27,12 @@ Public Class FormMain
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
+            If LastVersion < 492 Then 'PCL Harness 3.10.15
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 插件装整合包之前可以先拿到包里的可选文件清单，自己挑要装哪些；CurseForge 与 Modrinth 整合包都支持。"))
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(1, "变更: 插件静默安装整合包时不再弹出可选文件确认，只按插件给定的清单装；你自己点「下载 → 安装整合包」时仍然逐项询问。"))
+            End If
             If LastVersion < 491 Then 'PCL Harness 3.10.14
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 插件可以把文件下到实例以外的地方——批量下载新增三种目标基准：当前实例目录、插件自己的数据目录、声明过的绝对路径，导出整合包、缓存、日志打包不用再先落实例再手动搬。"))
