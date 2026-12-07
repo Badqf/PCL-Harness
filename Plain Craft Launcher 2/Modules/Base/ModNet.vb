@@ -906,7 +906,8 @@ StartThread:
                 CancelToken As CancellationTokenSource = Nothing
             '部分下载源真的特别慢，并且只需要一个请求，例如 Ping 为 20s，如果增长太慢，就会造成类似 2.5s 5s 7.5s 10s 12.5s... 的极大延迟
             '延迟过长会导致某些特别慢的链接迟迟不被掐死
-            Dim Timeout As Integer = Math.Min(Math.Max(ConnectAverage, 15000) * (1 + Th.Source.FailCount), 30000)
+            '连接快的节点不必等满 15 秒：至少 8 秒，慢节点按实测连接耗时放大 3 倍，失败一次翻一倍
+            Dim Timeout As Integer = Math.Min(Math.Max(ConnectAverage * 3, 8000) * (1 + Th.Source.FailCount), 30000)
             Th.State = NetState.Connecting
             Try
                 Dim HttpDataCount As Integer = 0

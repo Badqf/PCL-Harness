@@ -1296,9 +1296,42 @@ Public Module ModDownload
             })
     End Function
     ''' <summary>
+    ''' 从 Maven 地址里取出仓库相对路径（group/artifact/version/文件名），无法解析时返回空字符串。
+    ''' </summary>
+    Private Function MavenRelativePath(Url As String) As String
+        If String.IsNullOrWhiteSpace(Url) Then Return ""
+        Try
+            Dim Path = New System.Uri(Url).AbsolutePath.Trim("/"c)
+            If Path.StartsWithF("maven2/", True) Then Return Path.Substring(7)
+            If Path.StartsWithF("repository/", True) Then
+                Dim After = Path.Substring(11)
+                Dim Slash = After.IndexOf("/"c)
+                If Slash > 0 Then Return After.Substring(Slash + 1)
+            End If
+            Return Path
+        Catch
+            Return ""
+        End Try
+    End Function
+    ''' <summary>
+    ''' 第三方 Maven 主机不可用时的通用回退源：bmclapi → 官方库站 → Maven 中央仓库。
+    ''' </summary>
+    Private Function MavenFallbackUrls(Original As String) As IEnumerable(Of String)
+        Dim Relative = MavenRelativePath(Original)
+        If Relative = "" Then Return {}
+        Return {
+            "https://bmclapi2.bangbang93.com/maven/" & Relative,
+            "https://libraries.minecraft.net/" & Relative,
+            "https://repo1.maven.org/maven2/" & Relative
+        }
+    End Function
+    ''' <summary>
     ''' 下载 Libraries 文件。
+    ''' 先按下载源设置排原地址与 bmclapi，再追加通用 Maven 回退源：多数整合包把库指向自家或公共镜像，
+    ''' 这类主机不可用时没有别的兜底，只能等超时（见 3.12.0 的 Outlands 案例）。
     ''' </summary>
     Public Function DlSourceLibraryGet(Original As String) As IEnumerable(Of String)
+        Dim Fallbacks = MavenFallbackUrls(Original)
         If {"minecraftforge", "fabricmc", "neoforged"}.Any(Function(k) Original.Contains(k)) Then '不添加原版源
             Return {
                 Original.
@@ -1309,7 +1342,7 @@ Public Module ModDownload
                     Replace("https://piston-data.mojang.com", "https://bmclapi2.bangbang93.com/libraries").
                     Replace("https://piston-meta.mojang.com", "https://bmclapi2.bangbang93.com/libraries").
                     Replace("https://libraries.minecraft.net", "https://bmclapi2.bangbang93.com/libraries")
-            }
+            }.Concat(Fallbacks)
         Else
             Return DlSourceOrder(
                 {Original},
@@ -1321,7 +1354,7 @@ Public Module ModDownload
                     Replace("https://piston-data.mojang.com", "https://bmclapi2.bangbang93.com/libraries").
                     Replace("https://piston-meta.mojang.com", "https://bmclapi2.bangbang93.com/libraries").
                     Replace("https://libraries.minecraft.net", "https://bmclapi2.bangbang93.com/libraries")
-                })
+                }.Concat(Fallbacks))
         End If
     End Function
     ''' <summary>
