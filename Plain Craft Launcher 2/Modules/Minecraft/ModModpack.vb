@@ -140,7 +140,7 @@ Public Module ModModpack
                         Return InstallPackHMCL(File, Archive, ArchiveBaseFolder)
                     Case 2
                         Logger.Info("整合包种类：MMC")
-                        Return InstallPackMMC(File, Archive, ArchiveBaseFolder)
+                        Return InstallPackMMC(File, Archive, ArchiveBaseFolder, InstanceName)
                     Case 3
                         Logger.Info("整合包种类：MCBBS")
                         Return InstallPackMCBBS(File, Archive, ArchiveBaseFolder, InstanceName)
@@ -659,7 +659,7 @@ Public Module ModModpack
     End Function
 
     'MMC
-    Private Function InstallPackMMC(FileAddress As String, Archive As ZipArchive, ArchiveBaseFolder As String) As LoaderCombo(Of String)
+    Private Function InstallPackMMC(FileAddress As String, Archive As ZipArchive, ArchiveBaseFolder As String, Optional InstanceName As String = "") As LoaderCombo(Of String)
         '读取 Json 文件
         Dim PackJson As JObject, PackInstance As String
         Try
@@ -668,13 +668,20 @@ Public Module ModModpack
         Catch ex As Exception
             Throw New Exception("MMC 整合包安装信息存在问题", ex)
         End Try
-        '获取版本名
-        Dim InstanceName As String = If(PackInstance.RegexSeek("(?<=\nname\=)[^\n]+"), "")
+        '获取版本名：调用方指定了就用它（插件静默安装依赖这个），否则用实例配置里的 name
+        Dim PackName As String = If(PackInstance.RegexSeek("(?<=\nname\=)[^\n]+"), "").Trim()
         Dim Validate As New ValidateFolderName(McFolderSelected & "versions")
         If Validate.Validate(InstanceName) <> "" Then InstanceName = ""
-        If InSilentScope Then Throw New Exception("整合包没有提供合法的实例名，请在 Options.InstanceName 里指定一个")
+        If InstanceName = "" Then InstanceName = PackName
+        If Validate.Validate(InstanceName) <> "" Then InstanceName = ""
+        If InstanceName = "" AndAlso InSilentScope Then Throw New Exception("整合包没有提供合法的实例名，请在 Options.InstanceName 里指定一个")
         If InstanceName = "" Then InstanceName = MyMsgBoxInput("输入版本名称", "", "", New Collection(Of Validate) From {Validate})
         If String.IsNullOrEmpty(InstanceName) Then Throw New OperationCanceledException
+        'Prism / MultiMC 的组件补丁：包内带 patches/ 时按补丁合成版本 json，不再去查官方加载器版本
+        If Archive.GetEntry(ArchiveBaseFolder & MmcPatchFolder & "net.minecraft.json") IsNot Nothing Then
+            Logger.Info("整合包种类：MMC（组件补丁）")
+            Return InstallPackMMCPatched(FileAddress, Archive, ArchiveBaseFolder, InstanceName)
+        End If
         Dim VersionFolder As String = Path.Combine(McFolderSelected, "versions", InstanceName) & "\"
         '解压
         Dim InstallTemp As String = RequestTaskTempFolder()
@@ -793,6 +800,216 @@ Public Module ModModpack
         Return Loader
     End Function
 
+#Region "MMC 组件补丁"
+
+    ''' <summary>Prism / MultiMC 组件补丁在整合包内的目录。</summary>
+    Private Const MmcPatchFolder As String = "patches/"
+
+    ''' <summary>
+    ''' Prism / MultiMC 的组件补丁（patches/uid.json）安装流程。
+    ''' 这类包的游戏版本来自补丁合成（例如自带启动主类），无法按官方加载器版本安装，
+    ''' 只能先把补丁合成成一份版本 json，再走通用的客户端、支持库与资源文件下载流程。
+    ''' </summary>
+    Private Function InstallPackMMCPatched(FileAddress As String, Archive As ZipArchive, ArchiveBaseFolder As String, InstanceName As String) As LoaderCombo(Of String)
+        Dim VersionFolder As String = Path.Combine(McFolderSelected, "versions", InstanceName) & "\"
+        If DirectoryUtils.Exists(VersionFolder) Then Throw New Exception("实例 " & InstanceName & " 已经存在，请换个名字")
+        '合成版本 json
+        Dim JvmArgs As New List(Of String)
+        Dim PatchedJson As JObject
+        Try
+            Dim PackJson As JObject = Archive.GetEntry(ArchiveBaseFolder & "mmc-pack.json").Open().ReadString(Encoding.UTF8).DeserializeJson()
+            PatchedJson = MergeMmcPatches(PackJson, Archive, ArchiveBaseFolder, InstanceName, JvmArgs)
+        Catch ex As Exception
+            Throw New Exception("合并 MMC 组件补丁失败", ex)
+        End Try
+        If PatchedJson Is Nothing Then Throw New Exception("该 MMC 整合包没有提供可用的游戏版本信息，无法安装！")
+        DirectoryUtils.Create(VersionFolder & "PCL\")
+        FileUtils.Write(VersionFolder & InstanceName & ".json", PatchedJson.ToString)
+        If JvmArgs.Count > 0 Then
+            WriteIni(VersionFolder & "PCL\Setup.ini", "VersionAdvanceJvm", String.Join(" ", JvmArgs))
+            Logger.Info($"已写入组件补丁自带的 JVM 参数：{String.Join(" ", JvmArgs)}")
+        End If
+        '实例配置里的图标需要趁 Archive 还没释放时读出来（#8210）
+        Dim IconBytes As Byte() = Nothing
+        Try
+            Dim CfgEntry = Archive.GetEntry(ArchiveBaseFolder & "instance.cfg")
+            If CfgEntry IsNot Nothing Then
+                Dim IconKey As String = CfgEntry.Open().ReadString(Encoding.UTF8).RegexSeek("(?<=\niconKey\=)[^\n]+").Trim()
+                If IconKey <> "" Then
+                    Dim IconEntry = Archive.GetEntry(ArchiveBaseFolder & IconKey & ".png")
+                    If IconEntry IsNot Nothing Then
+                        Using Ms As New MemoryStream()
+                            IconEntry.Open().CopyTo(Ms)
+                            IconBytes = Ms.ToArray()
+                        End Using
+                    End If
+                End If
+            End If
+        Catch ex As Exception
+            Logger.Warn(ex, "读取 MMC 图标失败：" & InstanceName)
+        End Try
+        '解压覆盖文件
+        Dim InstallTemp As String = RequestTaskTempFolder()
+        Dim InstallLoaders As New List(Of LoaderBase)
+        InstallLoaders.Add(New LoaderTask(Of String, Integer)("解压整合包文件",
+        Sub(Task As LoaderTask(Of String, Integer))
+            ExtractModpackFiles(InstallTemp, FileAddress, Task.CreateCancellationToken(), Task.CreateSyncProgressProvider(ToPercentage:=0.55))
+            Dim MmcGameRoot As String
+            If DirectoryUtils.Exists(InstallTemp & ArchiveBaseFolder & ".minecraft") AndAlso Not DirectoryUtils.Exists(InstallTemp & ArchiveBaseFolder & "minecraft") Then
+                MmcGameRoot = InstallTemp & ArchiveBaseFolder & ".minecraft"
+            Else
+                MmcGameRoot = InstallTemp & ArchiveBaseFolder & "minecraft"
+            End If
+            CopyOverrideDirectory(MmcGameRoot, VersionFolder, Task)
+            '写入事先读好的图标（#8210；Archive 在返回加载器后就会被释放，这里不能再去读它）
+            If IconBytes IsNot Nothing Then
+                FileUtils.Write(VersionFolder & "PCL\Logo.png", New MemoryStream(IconBytes))
+                WriteIni(VersionFolder & "PCL\Setup.ini", "LogoCustom", True)
+                WriteIni(VersionFolder & "PCL\Setup.ini", "Logo", "PCL\Logo.png")
+                Logger.Info("迁移 MMC 版本独立设置：版本图标")
+            End If
+        End Sub) With {.ProgressWeight = 5, .Block = False})
+        '构造总加载器
+        Dim Loaders As New List(Of LoaderBase)
+        Loaders.Add(New LoaderCombo(Of String)("整合包安装", InstallLoaders) With {.Show = False, .Block = False, .ProgressWeight = InstallLoaders.Sum(Function(l) l.ProgressWeight)})
+        Dim JsonLoaders = McInstallFromLocalJson(InstanceName, VersionFolder)
+        Loaders.Add(New LoaderCombo(Of String)("游戏安装", JsonLoaders) With {.Show = False, .ProgressWeight = JsonLoaders.Sum(Function(l) l.ProgressWeight)})
+
+        '重复任务检查
+        Dim LoaderName As String = "MMC 整合包安装：" & InstanceName & " "
+        If LoaderTaskbar.Any(Function(l) l.Name = LoaderName) Then
+            Hint("该整合包正在安装中！", HintType.Red)
+            Throw New OperationCanceledException
+        End If
+
+        '启动
+        Dim Loader As New LoaderCombo(Of String)(LoaderName, Loaders) With {.OnStateChanged = AddressOf McInstallState}
+        Loader.Start(VersionFolder)
+        LoaderTaskbarAdd(Loader)
+        FrmMain.BtnExtraDownload.ShowRefresh()
+        Return Loader
+    End Function
+
+    ''' <summary>
+    ''' 按 Prism 的组件规则合并 patches 目录下的补丁：以 net.minecraft 补丁为基底，
+    ''' 其余组件的 libraries 按 group:artifact 覆盖、mainClass 覆盖，+tweakers 与 +jvmArgs 累加，
+    ''' 最后把新式 natives 分类器改写成 PCL 认识的 natives + downloads.classifiers 写法。
+    ''' </summary>
+    Private Function MergeMmcPatches(PackJson As JObject, Archive As ZipArchive, ArchiveBaseFolder As String, InstanceName As String, JvmArgs As List(Of String)) As JObject
+        Dim Components = TryCast(PackJson("components"), JArray)
+        If Components Is Nothing Then Return Nothing
+        Dim BaseEntry = Archive.GetEntry(ArchiveBaseFolder & MmcPatchFolder & "net.minecraft.json")
+        If BaseEntry Is Nothing Then Return Nothing
+        Dim Result As JObject = BaseEntry.Open().ReadString(Encoding.UTF8).DeserializeJson()
+        Dim Libs As New Dictionary(Of String, JObject)(StringComparer.OrdinalIgnoreCase)
+        Dim LibOrder As New List(Of String)
+        Dim Natives As New Dictionary(Of String, Dictionary(Of String, JObject))(StringComparer.OrdinalIgnoreCase)
+        Dim Tweakers As New List(Of String)
+        '基底自带的支持库
+        Dim BaseLibs = TryCast(Result("libraries"), JArray)
+        If BaseLibs IsNot Nothing Then
+            For Each LibToken In BaseLibs
+                Dim LibObject = TryCast(LibToken, JObject)
+                If LibObject Is Nothing Then Continue For
+                Dim Name As String = If(LibObject("name"), "").ToString
+                Dim Splits = Name.Split(":"c)
+                If Splits.Length < 2 Then Continue For
+                Dim Key As String = Splits(0) & ":" & Splits(1)
+                If Not Libs.ContainsKey(Key) Then LibOrder.Add(Key)
+                Libs(Key) = CType(LibObject.DeepClone(), JObject)
+            Next
+        End If
+        For Each Component As JObject In Components
+            If Not Component.ContainsKey("uid") Then Continue For
+            Dim Uid As String = Component("uid").ToString
+            If Uid = "net.minecraft" Then Continue For '已作为基底
+            Dim PatchEntry = Archive.GetEntry(ArchiveBaseFolder & MmcPatchFolder & Uid & ".json")
+            If PatchEntry Is Nothing Then Continue For
+            Dim Patch As JObject = PatchEntry.Open().ReadString(Encoding.UTF8).DeserializeJson()
+            '主类
+            Dim MainClass As String = If(Patch("mainClass"), "").ToString
+            If MainClass <> "" Then Result("mainClass") = MainClass
+            '支持库
+            Dim PatchLibs = TryCast(Patch("libraries"), JArray)
+            If PatchLibs IsNot Nothing Then
+                For Each LibToken In PatchLibs
+                    Dim LibObject = TryCast(LibToken, JObject)
+                    If LibObject Is Nothing Then Continue For
+                    Dim Name As String = If(LibObject("name"), "").ToString
+                    Dim Splits = Name.Split(":"c)
+                    If Splits.Length < 2 Then Continue For
+                    Dim Key As String = Splits(0) & ":" & Splits(1)
+                    If Splits.Length >= 4 AndAlso Splits(3).StartsWithF("natives-") Then
+                        Dim Dl = TryCast(LibObject("downloads"), JObject)
+                        Dim Artifact = If(Dl Is Nothing, Nothing, TryCast(Dl("artifact"), JObject))
+                        If Artifact IsNot Nothing Then
+                            If Not Natives.ContainsKey(Key) Then Natives(Key) = New Dictionary(Of String, JObject)(StringComparer.OrdinalIgnoreCase)
+                            Natives(Key)(Splits(3)) = CType(Artifact.DeepClone(), JObject)
+                        End If
+                        Continue For
+                    End If
+                    If Not Libs.ContainsKey(Key) Then LibOrder.Add(Key)
+                    Libs(Key) = CType(LibObject.DeepClone(), JObject)
+                Next
+            End If
+            '附加项
+            Dim ExtraTweakers = TryCast(Patch("+tweakers"), JArray)
+            If ExtraTweakers IsNot Nothing Then
+                For Each Item In ExtraTweakers
+                    Dim Value As String = Item.ToString
+                    If Value <> "" AndAlso Not Tweakers.Contains(Value) Then Tweakers.Add(Value)
+                Next
+            End If
+            Dim ExtraJvmArgs = TryCast(Patch("+jvmArgs"), JArray)
+            If ExtraJvmArgs IsNot Nothing Then
+                For Each Item In ExtraJvmArgs
+                    Dim Value As String = Item.ToString
+                    If Value <> "" AndAlso Not JvmArgs.Contains(Value) Then JvmArgs.Add(Value)
+                Next
+            End If
+        Next
+        '组装支持库（补上 Windows 的 natives）
+        Dim FinalLibs As New JArray
+        For Each Key In LibOrder
+            Dim LibObject = CType(Libs(Key).DeepClone(), JObject)
+            If Natives.ContainsKey(Key) AndAlso Natives(Key).ContainsKey("natives-windows") Then
+                Dim Dl = TryCast(LibObject("downloads"), JObject)
+                If Dl Is Nothing Then
+                    Dl = New JObject()
+                    LibObject("downloads") = Dl
+                End If
+                Dim Classifiers As JObject = TryCast(Dl("classifiers"), JObject)
+                If Classifiers Is Nothing Then
+                    Classifiers = New JObject()
+                    Dl("classifiers") = Classifiers
+                End If
+                Classifiers("natives-windows") = Natives(Key)("natives-windows")
+                Dim NativesObject As New JObject
+                NativesObject("windows") = "natives-windows"
+                LibObject("natives") = NativesObject
+            End If
+            FinalLibs.Add(LibObject)
+        Next
+        Result("libraries") = FinalLibs
+        '清理补丁专用字段，补上 PCL 需要的字段
+        'Prism 的 +tweakers/+jvmArgs/+traits 已经转成 PCL 认识的写法，原字段没有意义，一并清掉
+        For Each MetaKey In {"uid", "name", "version", "requires", "formatVersion", "volatile", "compatibleJavaMajors", "+tweakers", "+jvmArgs", "+traits"}
+            Result.Remove(MetaKey)
+        Next
+        Result("id") = InstanceName
+        If Result("type") Is Nothing Then Result("type") = "release"
+        If Tweakers.Count > 0 Then
+            Dim Arguments As String = If(Result("minecraftArguments"), "").ToString
+            For Each Item In Tweakers
+                Arguments &= " --tweakClass " & Item
+            Next
+            Result("minecraftArguments") = Arguments.Trim
+            Logger.Info($"合并 MMC 补丁：主类 {Result("mainClass")}，Tweaker {String.Join(", ", Tweakers)}")
+        End If
+        Return Result
+    End Function
+
+#End Region
     'MCBBS
     Private Function InstallPackMCBBS(FileAddress As String, Archive As ZipArchive, ArchiveBaseFolder As String,
                                       Optional InstanceName As String = Nothing) As LoaderCombo(Of String)

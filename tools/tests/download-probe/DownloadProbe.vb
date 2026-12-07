@@ -93,10 +93,35 @@ Public Class DownloadProbePlugin
         Guard("task-callback", AddressOf CaseTaskCallback)
         Guard("modpack-target", AddressOf CaseTargetInstance)
         Guard("modpack-quilt", AddressOf CaseModpackQuilt)
+        Dim MmcPack = Environment.GetEnvironmentVariable("PCL_PROBE_MMC_PACK")
+        If Not String.IsNullOrEmpty(MmcPack) Then Guard("modpack-mmc", Sub() CaseModpackMMC(MmcPack))
         Catch ex As Exception
             Record("probe-harness", False, "探针本身异常：" & ex.ToString())
         Finally
             WriteReport(Started)
+        End Try
+    End Sub
+
+    '真实 Prism 组件补丁包（只有设置了 PCL_PROBE_MMC_PACK 才会跑，用于人工验证方案 A）
+    Private Sub CaseModpackMMC(Pack As String)
+        Dim LocalCopy As String = IO.Path.Combine(HostRef.DataFolder, "mmc-probe.zip")
+        Try
+            If Not IO.File.Exists(LocalCopy) Then IO.File.Copy(Pack, LocalCopy, True)
+            Dim Handle = HostRef.InstallModpack(LocalCopy, New PluginModpackOptions With {.InstanceName = "probe-mmc"})
+            Try
+                Handle.Wait()
+            Catch ex As Exception
+                Record("modpack-mmc", False, "等待抛出=" & ex.Message)
+                Return
+            End Try
+            Dim Result = TryCast(Handle.Result, PluginModpackResult)
+            If Result Is Nothing Then
+                Record("modpack-mmc", False, "完成但没有结果")
+            Else
+                Record("modpack-mmc", Result.Success, "完成 结果=" & If(Result.Success, "成功", Result.Message))
+            End If
+        Catch ex As Exception
+            Record("modpack-mmc", False, "异常=" & ex.GetType().Name & "：" & ex.Message)
         End Try
     End Sub
 

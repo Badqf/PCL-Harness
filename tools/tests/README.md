@@ -33,6 +33,21 @@ pwsh -NoProfile -File tools\tests\download-server.ps1 -SelfTest
 
 退出码：0 = 全部通过；1 = 有失败项，失败明细打印在最后。
 
+## 可选：真实 Prism 组件补丁包
+
+把 `PCL_PROBE_MMC_PACK` 指向一个 Prism / MultiMC 的组件补丁整合包（带 `patches/` 的那种），
+探针会多注册一个 `modpack-mmc` 场景，真的把它装进实例——会按合成出的版本 json 下载客户端、
+支持库与资源，通常几百 MB，跑一次要一两分钟：
+
+```powershell
+$env:PCL_PROBE_MMC_PACK = 'F:\path\to\outlands.zip'
+pwsh -NoProfile -File tools\tests\downloads.e2e.ps1
+```
+
+不设这个环境变量就不会跑该场景，常规轮次仍是 32 条。
+
+注意：启动器是单实例的，跑之前要先关掉正在用的 PCL，否则隔离实例起不来、连 Log1.txt 都不会写。
+
 ## 判定的 33 条场景
 
 | 场景 | 断言 |

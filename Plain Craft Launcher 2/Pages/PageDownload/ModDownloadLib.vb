@@ -67,6 +67,45 @@ Public Module ModDownloadLib
         Return Loaders
 
     End Function
+
+    ''' <summary>
+    ''' 从已经写好的本地版本 json 安装（Prism / MultiMC 的组件补丁包用）。
+    ''' 与 McDownloadClientLoader 的区别：json 已经由整合包安装流程写好，这里只负责分析并下载客户端、支持库与资源文件。
+    ''' </summary>
+    Friend Function McInstallFromLocalJson(InstanceName As String, VersionFolder As String) As List(Of LoaderBase)
+        Dim NewInstance As McInstance = Nothing
+        Dim Loaders As New List(Of LoaderBase)
+        '读取 Json 文件并创建实例
+        Loaders.Add(New LoaderTask(Of String, String)("读取版本 json 文件",
+            Sub(Task As LoaderTask(Of String, String))
+                If Not FileUtils.Exists(VersionFolder & InstanceName & ".json") Then Throw New Exception("版本 json 文件不存在")
+                NewInstance = New McInstance(VersionFolder)
+                NewInstance.Load()
+                If Not NewInstance.IsLoaded Then Throw New Exception("无法读取版本 json 文件")
+            End Sub) With {.ProgressWeight = 0, .Show = False})
+        '下载支持库文件
+        Dim LoadersLib As New List(Of LoaderBase)
+        LoadersLib.Add(New LoaderTask(Of String, List(Of NetFile))("分析支持库文件（副加载器）",
+            Sub(Task As LoaderTask(Of String, List(Of NetFile)))
+                Task.Output = McLibNetFilesFromInstance(NewInstance)
+            End Sub) With {.ProgressWeight = 1, .Show = False})
+        LoadersLib.Add(New LoaderDownload(McDownloadClientLibName, New List(Of NetFile)) With {.ProgressWeight = 13, .Show = False})
+        Loaders.Add(New LoaderCombo(Of String)(McDownloadClientLibName, LoadersLib) With {.Block = False, .ProgressWeight = 14})
+        '下载资源文件
+        Dim LoadersAssets As New List(Of LoaderBase)
+        LoadersAssets.Add(New LoaderTask(Of String, List(Of NetFile))("分析资源文件索引地址（副加载器）",
+            Sub(Task As LoaderTask(Of String, List(Of NetFile)))
+                Dim AssetIndex = DlClientAssetIndexGet(NewInstance)
+                If AssetIndex Is Nothing Then Throw New Exception("版本 json 里没有资源文件索引地址")
+                Task.Output = New List(Of NetFile) From {AssetIndex}
+            End Sub) With {.ProgressWeight = 1, .Show = False})
+        LoadersAssets.Add(New LoaderDownload("下载资源文件索引（副加载器）", New List(Of NetFile)) With {.ProgressWeight = 3, .Show = False})
+        LoadersAssets.Add(New LoaderTask(Of String, List(Of NetFile))("分析所需资源文件（副加载器）",
+            Sub(Task) Task.Output = McAssetsFixList(NewInstance, True, Task)) With {.ProgressWeight = 0.01, .Show = False})
+        LoadersAssets.Add(New LoaderDownload("下载资源文件（副加载器）", New List(Of NetFile)) With {.ProgressWeight = 14, .Show = False})
+        Loaders.Add(New LoaderCombo(Of String)("下载资源文件", LoadersAssets) With {.Block = False, .ProgressWeight = 18})
+        Return Loaders
+    End Function
     Private Const McDownloadClientLibName As String = "下载原版支持库文件"
     Private Const McDownloadClientJsonName As String = "下载原版 json 文件"
 
