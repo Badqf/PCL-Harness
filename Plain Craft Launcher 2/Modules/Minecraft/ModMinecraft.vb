@@ -983,6 +983,7 @@ ExitDataLoad:
             Dim FolderListCheck As Integer = (Versions.McInstanceCacheVersion & "#" & FolderList.Join("#"c)).GetStableHashCode() Mod (Integer.MaxValue - 1) '根据文件夹名列表生成辨识码
             If Not McInstanceListForceRefresh AndAlso Val(ReadIni(PathMc & "PCL.ini", "InstanceCache")) = FolderListCheck Then
                 '可以使用缓存
+                Logger.Info($"使用版本加载缓存（{FolderList.Count} 个版本文件夹）")
                 Dim Result = InitMcInstanceListWithCache(PathMc)
                 If Result Is Nothing Then
                     GoTo Reload
@@ -1068,7 +1069,15 @@ OnLoaded:
                         Instance.State = ReadIni(Instance.PathVersion & "PCL\Setup.ini", "State", Instance.State)
                         Instance.IsStar = ReadIni(Instance.PathVersion & "PCL\Setup.ini", "IsStar", False)
                         Instance.DisplayType = ReadIni(Folder & "PCL\Setup.ini", "DisplayType", McInstanceCardType.Auto)
-                        Dim Manifest As McInstallManifest = If(Instance.State = McInstance.McInstanceState.Error, Nothing, Configs.McInstallManifest.Get(Instance.Config))
+                        Dim Manifest As McInstallManifest = Nothing
+                        If Instance.State <> McInstance.McInstanceState.Error Then
+                            '安装清单可能来自更早的版本、带有当前枚举里不存在的加载器键，读取失败时不要让整个版本列表回退到全量重载
+                            Try
+                                Manifest = Configs.McInstallManifest.Get(Instance.Config)
+                            Catch ex As Exception
+                                Logger.Warn(ex, $"读取版本安装清单失败，已忽略并继续使用缓存（{VersionName}）")
+                            End Try
+                        End If
                         '检查 manifest 是否有过期文件，并进行更新
                         If Manifest IsNot Nothing AndAlso Manifest.SchemaVersion <= Versions.McInstallManifestVersion AndAlso Manifest.ManagedFiles.Any(Function(File) File.Component IsNot Nothing) Then
                             Dim LatestManifest = Manifest.RefreshModComponents(Instance.PathIndie)
@@ -1129,8 +1138,18 @@ OnLoaded:
                         End If
 
                     Catch ex As Exception
+                        '单个版本读缓存失败时只修复它自己，不要让整张版本列表退回全量重扫（那会从几百毫秒变成十几秒）
                         Logger.Warn(ex, $"读取版本加载缓存失败（{VersionName}）")
-                        Return Nothing
+                        Try
+                            Dim Broken = InstanceList.LastOrDefault(Function(inst) inst.Name = VersionName)
+                            If Broken IsNot Nothing Then
+                                Broken.State = McInstance.McInstanceState.Original
+                                Broken.Check()
+                                If Broken.Logo = "" Then Broken.Logo = PathImage & "Blocks/CommandBlock.png"
+                            End If
+                        Catch ex2 As Exception
+                            Logger.Warn(ex2, $"修复版本加载缓存失败（{VersionName}）")
+                        End Try
                     End Try
                 Next
 
