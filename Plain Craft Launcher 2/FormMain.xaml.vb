@@ -27,6 +27,14 @@ Public Class FormMain
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
+            If LastVersion < 494 Then 'PCL Harness 3.12.0
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 支持导入 Prism / MultiMC 的「组件补丁」整合包——包里只带组件补丁和配置时，启动器把它们合成成一份版本 json 再安装，客户端、支持库和资源会自动按合成结果补齐。"))
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 库文件下载失败会自动换源重试（原地址 → bmclapi → 官方库站 → Maven 中央），连接超时也按实测网速动态计算，第三方镜像抖动时不再干等半分钟。"))
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 某个旧版本实例的安装清单里带着当前不认识的加载器键时，版本列表会退回全量重扫，20 个实例从不到 1 秒变成 8～18 秒；现在只忽略那一份清单继续用缓存。"))
+            End If
             If LastVersion < 493 Then 'PCL Harness 3.11.0
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 插件 API 升到 v11——任务结束可以只订阅自己这次任务的结果、装整合包前能拿到可选文件清单、能指定装进已有实例、能直接给一个 http(s) 地址安装，老插件不受影响。"))
