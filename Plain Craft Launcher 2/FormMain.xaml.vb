@@ -27,6 +27,10 @@ Public Class FormMain
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
+            If LastVersion < 495 Then 'PCL Harness 3.12.1
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 整合包里的支持库同时带主 jar 和原生库分类器时（例如被组件补丁改过的声音库、LWJGL），以前只下载原生库、主 jar 被丢掉，进游戏会报缺少类；现在两者都会下载，主 jar 重新进入类路径。"))
+            End If
             If LastVersion < 494 Then 'PCL Harness 3.12.0
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 支持导入 Prism / MultiMC 的「组件补丁」整合包——包里只带组件补丁和配置时，启动器把它们合成成一份版本 json 再安装，客户端、支持库和资源会自动按合成结果补齐。"))
