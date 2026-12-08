@@ -1739,6 +1739,10 @@ OnLoaded:
                 If Library("downloads") IsNot Nothing AndAlso Library("downloads")("artifact") IsNot Nothing Then
                     AddMcLibArtifactEntry(BasicArray, Library, RootUrl, CustomMcFolder)
                 End If
+            Else '有 Natives 但没有 Windows 分类器：Windows 下不需要原生库，主 jar 仍然要进类路径
+                If Library("downloads") IsNot Nothing AndAlso Library("downloads")("artifact") IsNot Nothing Then
+                    AddMcLibArtifactEntry(BasicArray, Library, RootUrl, CustomMcFolder)
+                End If
             End If
 
         Next
