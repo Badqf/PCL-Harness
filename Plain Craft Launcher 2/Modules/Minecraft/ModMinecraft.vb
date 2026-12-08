@@ -1700,25 +1700,8 @@ OnLoaded:
 
             '根据是否本地化处理（Natives）
             If Library("natives") Is Nothing Then '没有 Natives
-                Dim LocalPath As String
-                LocalPath = McLibGet(Library("name"), CustomMcFolder:=CustomMcFolder)
-                Try
-                    If Library("downloads") IsNot Nothing AndAlso Library("downloads")("artifact") IsNot Nothing Then
-                        BasicArray.Add(New McLibEntry With {
-                            .OriginalName = Library("name"),
-                            .Url = If(Library("downloads")("artifact")("url"), RootUrl),
-                            .LocalPath = If(Library("downloads")("artifact")("path") Is Nothing, McLibGet(Library("name"),
-                                CustomMcFolder:=CustomMcFolder), CustomMcFolder & "libraries\" & Library("downloads")("artifact")("path").ToString.Replace("/", "\")),
-                            .Size = Val(Library("downloads")("artifact")("size").ToString),
-                            .IsNatives = False,
-                            .SHA1 = Library("downloads")("artifact")("sha1")?.ToString})
-                    Else
-                        BasicArray.Add(New McLibEntry With {.OriginalName = Library("name"), .Url = RootUrl, .LocalPath = LocalPath, .Size = 0, .IsNatives = False, .SHA1 = Nothing})
-                    End If
-                Catch ex As Exception
-                    Logger.Warn(ex, $"处理实际支持库列表失败（无 Natives，{If(Library("name"), "Nothing")}）")
-                    BasicArray.Add(New McLibEntry With {.OriginalName = Library("name"), .Url = RootUrl, .LocalPath = LocalPath, .Size = 0, .IsNatives = False, .SHA1 = Nothing})
-                End Try
+                AddMcLibArtifactEntry(BasicArray, Library, RootUrl, CustomMcFolder)
+
             ElseIf Library("natives")("windows") IsNot Nothing Then '有 Windows Natives
                 Dim NativeName As String = Library("natives")("windows")
                 Try
@@ -1752,6 +1735,10 @@ OnLoaded:
                                  Replace("${arch}", If(Environment.Is64BitOperatingSystem, "64", "32"))
                         })
                 End Try
+                '主 jar 与 natives 分类器并存时（旧式 json、Prism 组件补丁合并后），主 jar 也要作为普通库加入，否则类路径里没有它
+                If Library("downloads") IsNot Nothing AndAlso Library("downloads")("artifact") IsNot Nothing Then
+                    AddMcLibArtifactEntry(BasicArray, Library, RootUrl, CustomMcFolder)
+                End If
             End If
 
         Next
@@ -1786,6 +1773,32 @@ OnLoaded:
         Next
         Return ResultArray.Values.ToList
     End Function
+
+    ''' <summary>
+    ''' 把库的主 jar（downloads.artifact）作为普通支持库条目加入列表。
+    ''' 旧式 json 与 Prism 组件补丁合并后的库可能同时带 artifact 与 natives 分类器，
+    ''' 主 jar 才是类路径需要的那个，不能因为挂了 natives 就把它丢掉。
+    ''' </summary>
+    Private Sub AddMcLibArtifactEntry(Result As List(Of McLibEntry), Library As JObject, RootUrl As String, CustomMcFolder As String)
+        Dim LocalPath As String = McLibGet(Library("name"), CustomMcFolder:=CustomMcFolder)
+        Try
+            If Library("downloads") IsNot Nothing AndAlso Library("downloads")("artifact") IsNot Nothing Then
+                Result.Add(New McLibEntry With {
+                    .OriginalName = Library("name"),
+                    .Url = If(Library("downloads")("artifact")("url"), RootUrl),
+                    .LocalPath = If(Library("downloads")("artifact")("path") Is Nothing, LocalPath,
+                        CustomMcFolder & "libraries\" & Library("downloads")("artifact")("path").ToString.Replace("/", "\")),
+                    .Size = Val(Library("downloads")("artifact")("size").ToString),
+                    .IsNatives = False,
+                    .SHA1 = Library("downloads")("artifact")("sha1")?.ToString})
+            Else
+                Result.Add(New McLibEntry With {.OriginalName = Library("name"), .Url = RootUrl, .LocalPath = LocalPath, .Size = 0, .IsNatives = False, .SHA1 = Nothing})
+            End If
+        Catch ex As Exception
+            Logger.Warn(ex, $"处理实际支持库列表失败（主文件，{If(Library("name"), "Nothing")}）")
+            Result.Add(New McLibEntry With {.OriginalName = Library("name"), .Url = RootUrl, .LocalPath = LocalPath, .Size = 0, .IsNatives = False, .SHA1 = Nothing})
+        End Try
+    End Sub
 
     ''' <summary>
     ''' 获取版本所需支持库文件的 NetFile。
