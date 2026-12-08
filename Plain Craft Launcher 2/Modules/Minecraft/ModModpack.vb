@@ -891,8 +891,37 @@ Public Module ModModpack
     End Function
 
     ''' <summary>
+    ''' 合并 MMC 补丁时的支持库去重键，格式为 group:artifact:version。
+    ''' 同名不同版本的库（如 text2speech 1.10.3 与 1.11.3，两者规则互斥）必须都保留，
+    ''' 由启动时的规则过滤与版本去重来决定取哪个。只用 group:artifact 时，后出现的条目会整条覆盖前面的。
+    ''' </summary>
+    Private Function MmcLibMergeKey(Splits As String()) As String
+        If Splits.Length >= 3 Then Return Splits(0) & ":" & Splits(1) & ":" & Splits(2)
+        Return Splits(0) & ":" & Splits(1)
+    End Function
+
+    ''' <summary>
+    ''' 写入合并后的支持库条目。组件的补丁条目有时只写 rules 或 natives 而不带 downloads，
+    ''' 直接覆盖会让基底条目里的下载信息丢失，所以这里把缺失的 downloads.artifact 从旧条目补上。
+    ''' </summary>
+    Private Sub MmcLibPut(Libs As Dictionary(Of String, JObject), Key As String, LibObject As JObject)
+        Dim Cloned = CType(LibObject.DeepClone(), JObject)
+        Dim Existing As JObject = Nothing
+        If Libs.TryGetValue(Key, Existing) Then
+            Dim NewDownloads = TryCast(Cloned("downloads"), JObject)
+            Dim OldDownloads = TryCast(Existing("downloads"), JObject)
+            If NewDownloads Is Nothing Then
+                If OldDownloads IsNot Nothing Then Cloned("downloads") = OldDownloads.DeepClone()
+            ElseIf NewDownloads("artifact") Is Nothing AndAlso OldDownloads IsNot Nothing AndAlso OldDownloads("artifact") IsNot Nothing Then
+                NewDownloads("artifact") = OldDownloads("artifact").DeepClone()
+            End If
+        End If
+        Libs(Key) = Cloned
+    End Sub
+
+    ''' <summary>
     ''' 按 Prism 的组件规则合并 patches 目录下的补丁：以 net.minecraft 补丁为基底，
-    ''' 其余组件的 libraries 按 group:artifact 覆盖、mainClass 覆盖，+tweakers 与 +jvmArgs 累加，
+    ''' 其余组件的 libraries 按 group:artifact:version 覆盖（同名不同版本都保留，交给启动时按规则与版本去重）、mainClass 覆盖，+tweakers 与 +jvmArgs 累加，
     ''' 最后把新式 natives 分类器改写成 PCL 认识的 natives + downloads.classifiers 写法。
     ''' </summary>
     Private Function MergeMmcPatches(PackJson As JObject, Archive As ZipArchive, ArchiveBaseFolder As String, InstanceName As String, JvmArgs As List(Of String)) As JObject
@@ -914,9 +943,9 @@ Public Module ModModpack
                 Dim Name As String = If(LibObject("name"), "").ToString
                 Dim Splits = Name.Split(":"c)
                 If Splits.Length < 2 Then Continue For
-                Dim Key As String = Splits(0) & ":" & Splits(1)
+                Dim Key As String = MmcLibMergeKey(Splits)
                 If Not Libs.ContainsKey(Key) Then LibOrder.Add(Key)
-                Libs(Key) = CType(LibObject.DeepClone(), JObject)
+                MmcLibPut(Libs, Key, LibObject)
             Next
         End If
         For Each Component As JObject In Components
@@ -938,7 +967,7 @@ Public Module ModModpack
                     Dim Name As String = If(LibObject("name"), "").ToString
                     Dim Splits = Name.Split(":"c)
                     If Splits.Length < 2 Then Continue For
-                    Dim Key As String = Splits(0) & ":" & Splits(1)
+                    Dim Key As String = MmcLibMergeKey(Splits)
                     If Splits.Length >= 4 AndAlso Splits(3).StartsWithF("natives-") Then
                         Dim Dl = TryCast(LibObject("downloads"), JObject)
                         Dim Artifact = If(Dl Is Nothing, Nothing, TryCast(Dl("artifact"), JObject))
@@ -949,7 +978,7 @@ Public Module ModModpack
                         Continue For
                     End If
                     If Not Libs.ContainsKey(Key) Then LibOrder.Add(Key)
-                    Libs(Key) = CType(LibObject.DeepClone(), JObject)
+                    MmcLibPut(Libs, Key, LibObject)
                 Next
             End If
             '附加项

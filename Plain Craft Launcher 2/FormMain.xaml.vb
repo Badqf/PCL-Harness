@@ -27,6 +27,12 @@ Public Class FormMain
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
+            If LastVersion < 497 Then 'PCL Harness 3.12.3
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 部分 Prism / MultiMC 整合包里同一个支持库存在多个版本（例如 text2speech 的 1.10.3 与 1.11.3、config 的 1.2.1 与 1.4.10、jline 的 3.5.1 与 4.7.0），合并组件补丁时后出现的条目会整条覆盖前面的，Windows 上留下的那条又被系统规则过滤掉，进游戏会报缺少类；现在多个版本都会保留，由启动时按规则和版本去重决定取哪个。"))
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 整合包的组件补丁只改规则、不带下载信息时，会把基础条目里的下载地址覆盖掉；现在会自动沿用原有的下载信息。"))
+            End If
             If LastVersion < 496 Then 'PCL Harness 3.12.2
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 支持库只带 macOS / Linux 原生库、没有 Windows 分类器时，主 jar 以前会被一起丢掉，这类整合包启动会报缺类；现在主 jar 仍会进入类路径。"))
