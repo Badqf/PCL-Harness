@@ -823,6 +823,8 @@ Public Module ModModpack
             Throw New Exception("合并 MMC 组件补丁失败", ex)
         End Try
         If PatchedJson Is Nothing Then Throw New Exception("该 MMC 整合包没有提供可用的游戏版本信息，无法安装！")
+        '读取包根目录的 mod 清单。必须在 Archive 被释放前读，且校验失败时不要留下半成品目录。
+        Dim ModsManifest As MmcModsManifest = ReadMmcModsManifest(Archive, ArchiveBaseFolder, VersionFolder)
         DirectoryUtils.Create(VersionFolder & "PCL\")
         FileUtils.Write(VersionFolder & InstanceName & ".json", PatchedJson.ToString)
         If JvmArgs.Count > 0 Then
@@ -869,6 +871,13 @@ Public Module ModModpack
                 Logger.Info("迁移 MMC 版本独立设置：版本图标")
             End If
         End Sub) With {.ProgressWeight = 5, .Block = False})
+        '按清单下载 mod。放在解压之后：包内同名文件先落地，再由清单结果覆盖，以清单为准。
+        If ModsManifest IsNot Nothing AndAlso ModsManifest.Mods.Count > 0 Then
+            InstallLoaders.Add(New LoaderTask(Of String, String)("下载整合包 Mod",
+            Sub(Task As LoaderTask(Of String, String))
+                DownloadMmcManifestMods(ModsManifest, Task)
+            End Sub) With {.ProgressWeight = ModsManifest.Mods.Count * 1.5, .Block = False})
+        End If
         '构造总加载器
         Dim Loaders As New List(Of LoaderBase)
         Loaders.Add(New LoaderCombo(Of String)("整合包安装", InstallLoaders) With {.Show = False, .Block = False, .ProgressWeight = InstallLoaders.Sum(Function(l) l.ProgressWeight)})
@@ -889,6 +898,157 @@ Public Module ModModpack
         FrmMain.BtnExtraDownload.ShowRefresh()
         Return Loader
     End Function
+
+#Region "MMC mod 清单（pcl-mods.json）"
+
+    ''' <summary>整合包根目录里的 mod 清单文件名，与 mmc-pack.json、instance.cfg 同级。</summary>
+    Private Const MmcModsManifestName As String = "pcl-mods.json"
+
+    ''' <summary>清单允许的下载域名。回环地址单独放行，便于本地源与测试。</summary>
+    Private ReadOnly MmcModsAllowedHosts As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {
+        "cdn.modrinth.com", "cdn-raw.modrinth.com",
+        "edge.forgecdn.net", "mediafilez.forgecdn.net", "media.forgecdn.net",
+        "localhost", "127.0.0.1"}
+
+    ''' <summary>清单里的一个 mod 条目。</summary>
+    Private Class MmcModsEntry
+        Public Property Path As String
+        Public Property TargetPath As String
+        Public Property Sha1 As String
+        Public Property Size As Long = -1
+        Public Property Urls As New List(Of String)
+    End Class
+
+    ''' <summary>解析后的 mod 清单。</summary>
+    Private Class MmcModsManifest
+        Public ReadOnly Mods As New List(Of MmcModsEntry)
+        Public Skipped As Integer
+        Public Downloaded As Integer
+    End Class
+
+    ''' <summary>
+    ''' 读取整合包根目录的 pcl-mods.json。没有这份清单时返回 Nothing，行为与旧版完全一致。
+    ''' 任何格式、路径或地址不合法都会抛异常，安装随之中止，不留半成品目录。
+    ''' </summary>
+    Private Function ReadMmcModsManifest(Archive As ZipArchive, ArchiveBaseFolder As String, VersionFolder As String) As MmcModsManifest
+        Dim Entry = Archive.GetEntry(ArchiveBaseFolder & MmcModsManifestName)
+        If Entry Is Nothing Then Return Nothing
+        Dim Json As JObject
+        Try
+            Json = Entry.Open().ReadString(Encoding.UTF8).DeserializeJson()
+        Catch ex As Exception
+            Throw New Exception("整合包 mod 清单无效：无法解析 pcl-mods.json（" & ex.Message & "）", ex)
+        End Try
+        If Json Is Nothing Then Throw New Exception("整合包 mod 清单无效：pcl-mods.json 内容为空")
+        Dim FormatToken = Json("format")
+        If FormatToken Is Nothing OrElse FormatToken.Type <> JTokenType.Integer OrElse FormatToken.Value(Of Long)() <> 1 Then
+            Throw New Exception("整合包 mod 清单无效：format 必须为 1")
+        End If
+        Dim ModsToken = Json("mods")
+        If ModsToken IsNot Nothing AndAlso ModsToken.Type <> JTokenType.Array Then
+            Throw New Exception("整合包 mod 清单无效：mods 必须是数组")
+        End If
+        Dim Result As New MmcModsManifest
+        If ModsToken IsNot Nothing Then
+            For Each Token As JToken In CType(ModsToken, JArray)
+                Dim Item = TryCast(Token, JObject)
+                If Item Is Nothing Then Throw New Exception("整合包 mod 清单无效：mods 里存在非对象条目")
+                Result.Mods.Add(ParseMmcModsEntry(Item, VersionFolder))
+            Next
+        End If
+        Return Result
+    End Function
+
+    ''' <summary>校验单个清单条目：路径必须落在实例的 mods/ 下，sha1 必须是 40 位小写十六进制。</summary>
+    Private Function ParseMmcModsEntry(Item As JObject, VersionFolder As String) As MmcModsEntry
+        Dim PathToken = Item("path")
+        Dim RawPath As String = If(PathToken Is Nothing, "", PathToken.ToString().Trim())
+        RawPath = RawPath.Replace("\"c, "/"c)
+        If RawPath = "" Then Throw New Exception("整合包 mod 清单无效：有条目缺少 path")
+        If RawPath.StartsWith("/") OrElse Regex.IsMatch(RawPath, "^[A-Za-z]:") OrElse RawPath.Split("/"c).Any(Function(Part) Part = "..") Then
+            Throw New Exception($"整合包 mod 清单无效：路径 {RawPath} 非法（禁止绝对路径与 ..）")
+        End If
+        If Not RawPath.StartsWith("mods/", StringComparison.OrdinalIgnoreCase) Then
+            Throw New Exception($"整合包 mod 清单无效：路径 {RawPath} 不在 mods/ 文件夹内")
+        End If
+        Dim TargetPath As String = IO.Path.GetFullPath(IO.Path.Combine(VersionFolder, RawPath))
+        If Not PathUtils.IsParentOf(IO.Path.Combine(VersionFolder, "mods"), TargetPath) Then
+            Throw New Exception($"整合包 mod 清单无效：路径 {RawPath} 超出了实例的 mods/ 文件夹")
+        End If
+        Dim Sha1 As String = If(Item("sha1") Is Nothing, "", Item("sha1").ToString().Trim())
+        If Not Regex.IsMatch(Sha1, "^[0-9a-f]{40}$") Then
+            Throw New Exception($"整合包 mod 清单无效：{RawPath} 的 sha1 必须是 40 位小写十六进制")
+        End If
+        Dim Size As Long = -1
+        If Item("size") IsNot Nothing Then
+            If Item("size").Type <> JTokenType.Integer Then Throw New Exception($"整合包 mod 清单无效：{RawPath} 的 size 必须是整数")
+            Size = Item("size").Value(Of Long)()
+            If Size < 0 Then Throw New Exception($"整合包 mod 清单无效：{RawPath} 的 size 不能为负数")
+        End If
+        Dim UrlsToken = Item("urls")
+        If UrlsToken Is Nothing OrElse UrlsToken.Type <> JTokenType.Array OrElse UrlsToken.Count = 0 Then
+            Throw New Exception($"整合包 mod 清单无效：{RawPath} 缺少下载地址")
+        End If
+        Dim ModEntry As New MmcModsEntry With {.Path = RawPath, .TargetPath = TargetPath, .Sha1 = Sha1, .Size = Size}
+        For Each UrlToken As JToken In CType(UrlsToken, JArray)
+            Dim UrlText As String = UrlToken.ToString().Trim()
+            Dim Parsed As Uri = Nothing
+            If Not Uri.TryCreate(UrlText, UriKind.Absolute, Parsed) Then Throw New Exception($"整合包 mod 清单无效：{RawPath} 的地址 {UrlText} 无法解析")
+            Dim IsLoopback As Boolean = Parsed.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) OrElse Parsed.Host = "127.0.0.1"
+            If Parsed.Scheme <> "https" AndAlso Not (Parsed.Scheme = "http" AndAlso IsLoopback) Then
+                Throw New Exception($"整合包 mod 清单无效：{RawPath} 的地址 {UrlText} 必须是 https")
+            End If
+            If Not MmcModsAllowedHosts.Contains(Parsed.Host) Then
+                Throw New Exception($"整合包 mod 清单无效：{RawPath} 的地址 {UrlText} 不在允许的下载域名内")
+            End If
+            ModEntry.Urls.Add(UrlText)
+            Dim Mirror As String = DlSourceModGet(UrlText)
+            If Mirror <> UrlText Then ModEntry.Urls.Add(Mirror)
+        Next
+        ModEntry.Urls = ModEntry.Urls.Distinct().ToList()
+        If Item("curseforge") IsNot Nothing Then
+            Logger.Warn($"整合包 mod 清单：暂不支持 curseforge 字段，已忽略（{RawPath}）")
+        End If
+        Return ModEntry
+    End Function
+
+    ''' <summary>按清单下载 mod：sha1 相符的跳过，内容不符的覆盖，失败则删除坏文件并列出前 5 个失败文件。</summary>
+    Private Sub DownloadMmcManifestMods(Manifest As MmcModsManifest, Task As LoaderTask(Of String, String))
+        Dim Pending As New List(Of MmcModsEntry)
+        For Each ModEntry In Manifest.Mods
+            If FileUtils.Exists(ModEntry.TargetPath) Then
+                If New FileChecker With {.Hash = ModEntry.Sha1}.Check(ModEntry.TargetPath) Is Nothing Then
+                    Manifest.Skipped += 1
+                    Logger.Info($"整合包 mod 清单：{ModEntry.Path} 已存在且 sha1 相符，跳过下载")
+                    Continue For
+                End If
+                Logger.Info($"整合包 mod 清单：{ModEntry.Path} 已存在但内容不符，将覆盖")
+            End If
+            Pending.Add(ModEntry)
+        Next
+        Manifest.Downloaded = Pending.Count
+        Logger.Info($"整合包 mod 清单：{Manifest.Mods.Count} 个条目，需下载 {Manifest.Downloaded} 个，跳过 {Manifest.Skipped} 个（sha1 相符）")
+        Dim Failed As New List(Of String)
+        For Each ModEntry In Pending
+            Task.CreateCancellationToken().ThrowIfCancellationRequested()
+            Try
+                Dim Checker As New FileChecker With {.Hash = ModEntry.Sha1}
+                If ModEntry.Size >= 0 Then Checker.ActualSize = ModEntry.Size
+                NetDownloadByLoader(ModEntry.Urls, ModEntry.TargetPath, Task, Checker, True)
+            Catch ex As OperationCanceledException
+                FileUtils.Delete(ModEntry.TargetPath)
+                Throw
+            Catch ex As Exception
+                FileUtils.Delete(ModEntry.TargetPath)
+                Failed.Add(PathUtils.GetLastPart(ModEntry.TargetPath))
+                Logger.Warn(ex, $"整合包 mod 清单：{ModEntry.Path} 下载失败")
+                If Failed.Count >= 5 Then Exit For
+            End Try
+        Next
+        If Failed.Count > 0 Then Throw New Exception("整合包 mod 清单下载失败，以下文件未能安装：" & String.Join("、", Failed))
+    End Sub
+
+#End Region
 
     ''' <summary>
     ''' 合并 MMC 补丁时的支持库去重键，格式为 group:artifact:version。
