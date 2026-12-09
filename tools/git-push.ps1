@@ -62,13 +62,33 @@ try {
 
     $pushUrl = (& git remote get-url --push $Remote 2>$null | Select-Object -First 1)
     if ($pushUrl -match '^ssh://' -or $pushUrl -match '^git@') {
-        # 推送地址是 SSH（ssh.github.com:443）：走公网 443，不经 S302 中继，
-        # 也就不需要探活 127.0.0.1 或 curloptResolve（那两个只对 https 有意义）。
+        # 推送地址是 SSH（ssh.github.com:443）：走公网 443，不经 S302 中继。
+        # 2026-12-09 起 SSH 443 在部分网络下直接超时（ssh_dispatch_run_fatal: Connection timed out），
+        # 所以失败后追加一次 https 推送（凭据走 credential.helper，经 hosts→127.0.0.1 的 S302 中继）。
         Write-Host ("推送通道：SSH（{0}）" -f $pushUrl)
         $code = Invoke-GitPush @()
         if ($code -eq 0) {
             Write-Host 'OK：已通过 SSH 推送完成。'
             exit 0
+        }
+        $fetchUrl = (& git remote get-url $Remote 2>$null | Select-Object -First 1)
+        if ($fetchUrl -match '^https://') {
+            Write-Warning ("SSH 推送失败（exit {0}），改用 https 推送：{1}" -f $code, $fetchUrl)
+            $prevPrompt = $env:GIT_TERMINAL_PROMPT
+            $env:GIT_TERMINAL_PROMPT = '0'
+            try {
+                $a = @('-c', 'http.version=HTTP/1.1') + @('push') + @($fetchUrl) + $all
+                $out = & git @a 2>&1 | ForEach-Object { $_.ToString() }
+                $httpsCode = $LASTEXITCODE
+            } finally {
+                $env:GIT_TERMINAL_PROMPT = $prevPrompt
+            }
+            $out | ForEach-Object { Write-Host $_ }
+            if ($httpsCode -eq 0) {
+                Write-Host 'OK：SSH 不可用，已通过 https 推送完成。'
+                exit 0
+            }
+            throw ("SSH 与 https 推送均失败（SSH exit {0}，https exit {1}）。" -f $code, $httpsCode)
         }
         throw ("SSH 推送失败（exit {0}）：检查公钥是否在 GitHub 上、或 ssh -T -p 443 git@ssh.github.com。" -f $code)
     }
