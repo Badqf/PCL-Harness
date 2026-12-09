@@ -1,4 +1,4 @@
-﻿Imports System.Collections.ObjectModel
+Imports System.Collections.ObjectModel
 Imports System.Text.RegularExpressions
 
 Public Module ModModpack
@@ -870,14 +870,12 @@ Public Module ModModpack
                 WriteIni(VersionFolder & "PCL\Setup.ini", "Logo", "PCL\Logo.png")
                 Logger.Info("迁移 MMC 版本独立设置：版本图标")
             End If
-        End Sub) With {.ProgressWeight = 5, .Block = False})
-        '按清单下载 mod。放在解压之后：包内同名文件先落地，再由清单结果覆盖，以清单为准。
-        If ModsManifest IsNot Nothing AndAlso ModsManifest.Mods.Count > 0 Then
-            InstallLoaders.Add(New LoaderTask(Of String, String)("下载整合包 Mod",
-            Sub(Task As LoaderTask(Of String, String))
+            '按清单下载 mod。放在解压之后、同一个任务里串行执行：
+            '单独挂一个 LoaderTask 的话，解压结束时前序输入变化会让下载任务整个重启，下载到一半的文件被取消重来。
+            If ModsManifest IsNot Nothing AndAlso ModsManifest.Mods.Count > 0 Then
                 DownloadMmcManifestMods(ModsManifest, Task)
-            End Sub) With {.ProgressWeight = ModsManifest.Mods.Count * 1.5, .Block = False})
-        End If
+            End If
+        End Sub) With {.ProgressWeight = 5 + If(ModsManifest Is Nothing, 0, ModsManifest.Mods.Count * 1.5), .Block = False})
         '构造总加载器
         Dim Loaders As New List(Of LoaderBase)
         Loaders.Add(New LoaderCombo(Of String)("整合包安装", InstallLoaders) With {.Show = False, .Block = False, .ProgressWeight = InstallLoaders.Sum(Function(l) l.ProgressWeight)})
@@ -1017,7 +1015,7 @@ Public Module ModModpack
     End Function
 
     ''' <summary>按清单下载 mod：sha1 相符的跳过，内容不符的覆盖，失败则删除坏文件并列出前 5 个失败文件。</summary>
-    Private Sub DownloadMmcManifestMods(Manifest As MmcModsManifest, Task As LoaderTask(Of String, String))
+    Private Sub DownloadMmcManifestMods(Manifest As MmcModsManifest, Task As LoaderBase)
         Dim Pending As New List(Of MmcModsEntry)
         For Each ModEntry In Manifest.Mods
             If FileUtils.Exists(ModEntry.TargetPath) Then
