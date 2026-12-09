@@ -1,4 +1,4 @@
-Imports System.Collections.ObjectModel
+﻿Imports System.Collections.ObjectModel
 Imports System.Text.RegularExpressions
 
 Public Module ModModpack
@@ -904,11 +904,10 @@ Public Module ModModpack
     ''' <summary>整合包根目录里的 mod 清单文件名，与 mmc-pack.json、instance.cfg 同级。</summary>
     Private Const MmcModsManifestName As String = "pcl-mods.json"
 
-    ''' <summary>清单允许的下载域名。回环地址单独放行，便于本地源与测试。</summary>
+    ''' <summary>清单允许的下载域名。只允许这几个公开 CDN，回环与内网地址一律不放行。</summary>
     Private ReadOnly MmcModsAllowedHosts As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {
         "cdn.modrinth.com", "cdn-raw.modrinth.com",
-        "edge.forgecdn.net", "mediafilez.forgecdn.net", "media.forgecdn.net",
-        "localhost", "127.0.0.1"}
+        "edge.forgecdn.net", "mediafilez.forgecdn.net", "media.forgecdn.net"}
 
     ''' <summary>清单里的一个 mod 条目。</summary>
     Private Class MmcModsEntry
@@ -917,6 +916,8 @@ Public Module ModModpack
         Public Property Sha1 As String
         Public Property Size As Long = -1
         Public Property Urls As New List(Of String)
+        ''' <summary>解析清单时（解压之前）目标文件是否已经存在，用于区分「包内同名」与「旧文件残留」。</summary>
+        Public Property HadFileBeforeExtraction As Boolean
     End Class
 
     ''' <summary>解析后的 mod 清单。</summary>
@@ -990,13 +991,16 @@ Public Module ModModpack
             Throw New Exception($"整合包 mod 清单无效：{RawPath} 缺少下载地址")
         End If
         Dim ModEntry As New MmcModsEntry With {.Path = RawPath, .TargetPath = TargetPath, .Sha1 = Sha1, .Size = Size}
+        ' 此刻还没解压，记下目标是否已经存在，后面才能区分冲突来源
+        ModEntry.HadFileBeforeExtraction = FileUtils.Exists(TargetPath)
         For Each UrlToken As JToken In CType(UrlsToken, JArray)
             Dim UrlText As String = UrlToken.ToString().Trim()
             Dim Parsed As Uri = Nothing
             If Not Uri.TryCreate(UrlText, UriKind.Absolute, Parsed) Then Throw New Exception($"整合包 mod 清单无效：{RawPath} 的地址 {UrlText} 无法解析")
             Dim IsLoopback As Boolean = Parsed.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) OrElse Parsed.Host = "127.0.0.1"
-            If Parsed.Scheme <> "https" AndAlso Not (Parsed.Scheme = "http" AndAlso IsLoopback) Then
-                Throw New Exception($"整合包 mod 清单无效：{RawPath} 的地址 {UrlText} 必须是 https")
+            ' 回环地址只用于开发调试，正式版本一律拒绝
+            If Parsed.Scheme <> "https" OrElse IsLoopback Then
+                Throw New Exception($"整合包 mod 清单无效：{RawPath} 的地址 {UrlText} 必须是 https 且不能指向本机")
             End If
             If Not MmcModsAllowedHosts.Contains(Parsed.Host) Then
                 Throw New Exception($"整合包 mod 清单无效：{RawPath} 的地址 {UrlText} 不在允许的下载域名内")
@@ -1022,24 +1026,34 @@ Public Module ModModpack
                     Logger.Info($"整合包 mod 清单：{ModEntry.Path} 已存在且 sha1 相符，跳过下载")
                     Continue For
                 End If
-                Logger.Info($"整合包 mod 清单：{ModEntry.Path} 已存在但内容不符，将覆盖")
+                If ModEntry.HadFileBeforeExtraction Then
+                    Logger.Warn($"整合包 mod 清单：实例里已有同名文件且内容不符，将覆盖（{ModEntry.Path}）")
+                Else
+                    Logger.Warn($"整合包 mod 清单：包内已存在同名文件，将以清单为准（{ModEntry.Path}）")
+                End If
             End If
             Pending.Add(ModEntry)
         Next
         Manifest.Downloaded = Pending.Count
         Logger.Info($"整合包 mod 清单：{Manifest.Mods.Count} 个条目，需下载 {Manifest.Downloaded} 个，跳过 {Manifest.Skipped} 个（sha1 相符）")
+        '逐个文件自己管理：需要「已存在的跳过、失败收集前 5 个、其余继续」的行为，
+        'LoaderDownload 会在第一个失败处整体失败，所以这里用 LoaderTask + NetDownloadByLoader。
         Dim Failed As New List(Of String)
         For Each ModEntry In Pending
             Task.CreateCancellationToken().ThrowIfCancellationRequested()
+            '先下载到临时文件，校验通过后再替换，避免失败时把已有文件写坏
+            Dim TempPath As String = ModEntry.TargetPath & ".pcl-tmp"
             Try
                 Dim Checker As New FileChecker With {.Hash = ModEntry.Sha1}
                 If ModEntry.Size >= 0 Then Checker.ActualSize = ModEntry.Size
-                NetDownloadByLoader(ModEntry.Urls, ModEntry.TargetPath, Task, Checker, True)
+                NetDownloadByLoader(ModEntry.Urls, TempPath, Task, Checker, True)
+                Task.CreateCancellationToken().ThrowIfCancellationRequested()
+                FileUtils.Move(TempPath, ModEntry.TargetPath)
             Catch ex As OperationCanceledException
-                FileUtils.Delete(ModEntry.TargetPath)
+                FileUtils.Delete(TempPath)
                 Throw
             Catch ex As Exception
-                FileUtils.Delete(ModEntry.TargetPath)
+                FileUtils.Delete(TempPath)
                 Failed.Add(PathUtils.GetLastPart(ModEntry.TargetPath))
                 Logger.Warn(ex, $"整合包 mod 清单：{ModEntry.Path} 下载失败")
                 If Failed.Count >= 5 Then Exit For

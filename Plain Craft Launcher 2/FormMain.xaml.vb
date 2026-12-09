@@ -27,6 +27,12 @@ Public Class FormMain
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
+            If LastVersion < 498 Then 'PCL Harness 3.12.4
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 支持 Prism / MultiMC 整合包自带的 mod 清单，按清单把 mod 从 Modrinth、CurseForge 的公开地址下载回来，不必整包塞进压缩包，分发体积能明显变小。"))
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 清单下载会逐个校验 sha1，已存在且一致的文件直接跳过；下载失败只删除临时文件，不会破坏已有文件。"))
+            End If
             If LastVersion < 497 Then 'PCL Harness 3.12.3
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 部分 Prism / MultiMC 整合包里同一个支持库存在多个版本（例如 text2speech 的 1.10.3 与 1.11.3、config 的 1.2.1 与 1.4.10、jline 的 3.5.1 与 4.7.0），合并组件补丁时后出现的条目会整条覆盖前面的，Windows 上留下的那条又被系统规则过滤掉，进游戏会报缺少类；现在多个版本都会保留，由启动时按规则和版本去重决定取哪个。"))
