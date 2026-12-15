@@ -27,6 +27,12 @@ Public Class FormMain
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
+            If LastVersion < 499 Then 'PCL Harness 3.13.0
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 插件 API 升级到 v12，插件可获取 HTTP 响应的状态码、响应头、最终地址与响应体，并新增 Host.Downloads 任务表查看插件下载与启动器内建下载的实时状态。"))
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 宿主事件改为后台按发布顺序逐个投递，并带上递增的事件编号与 UTC 时间，旧的事件订阅写法保持兼容。"))
+            End If
             If LastVersion < 498 Then 'PCL Harness 3.12.4
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 支持 Prism / MultiMC 整合包自带的 mod 清单，按清单把 mod 从 Modrinth 的公开地址下载回来，不必整包塞进压缩包，分发体积能明显变小。"))

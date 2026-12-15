@@ -474,7 +474,7 @@ Public Module ModPlugin
     ''' v9 整合包识别与静默安装（InspectModpack / InstallModpack，需 instance.read / modpack.install）。
     ''' v10 实例内写文件（WriteInstanceFile）、批量下载到实例（DownloadFiles），权限读写分家并新增 instance.write。
     ''' </summary>
-    Public Const ApiVersionUi As Integer = 11
+    Public Const ApiVersionUi As Integer = 12
 
     ''' <summary>插件注册的全部自定义页面。</summary>
     Public ReadOnly PluginPages As New List(Of PluginPageInfo)
@@ -2427,29 +2427,74 @@ Public Module ModPlugin
         End Select
     End Function
 
-    ''' <summary>一个下载任务开始。</summary>
+    ''' <summary>一个下载任务开始（API v12：补全 taskId/source/name，内建下载同时登记到 Host.Downloads）。</summary>
     Public Sub RaiseDownloadStarted(Target As String)
+        Dim Name As String = If(Target, "")
+        Dim TaskId As String = ""
+        Dim Source As String = ""
+        If Name.StartsWith("插件下载：", StringComparison.Ordinal) Then
+            Dim Record = PluginDownloadManager.FindActivePluginTask(Name)
+            If Record IsNot Nothing Then
+                TaskId = Record.Id
+                Source = "plugin"
+            End If
+        Else
+            Dim Record = PluginDownloadManager.RegisterLauncherTask(Name)
+            TaskId = Record.Id
+            Source = "launcher"
+        End If
         For Each Entry In PluginDownloadHandlers.ToList()
             Try
-                Entry.Handler.OnDownloadStarted(If(Target, ""))
+                Entry.Handler.OnDownloadStarted(Name)
             Catch ex As Exception
                 NotePluginFailure(Entry.Owner, "事件 OnDownloadStarted", ex)
             End Try
         Next
-        EmitPluginEvent(PluginEvents.DownloadStarted, If(Target, ""))
+        EmitPluginEvent(PluginEvents.DownloadStarted, Name, TaskId, Source, Name)
     End Sub
 
-    ''' <summary>一个下载任务结束。</summary>
+    ''' <summary>一个下载任务结束（API v12：补全 taskId/source/name/bytesReceived/totalBytes/error，内建下载同时结束任务记录）。</summary>
     Public Sub RaiseDownloadFinished(Target As String, Success As Boolean)
+        Dim Name As String = If(Target, "")
+        Dim TaskId As String = ""
+        Dim Source As String = ""
+        Dim BytesReceived As Long = 0
+        Dim TotalBytes As Long = -1
+        Dim ErrorText As String = ""
+        If Name.StartsWith("插件下载：", StringComparison.Ordinal) Then
+            Dim Record = PluginDownloadManager.FindActivePluginTask(Name)
+            If Record IsNot Nothing Then
+                TaskId = Record.Id
+                Source = "plugin"
+                BytesReceived = Record.BytesReceived
+                TotalBytes = Record.TotalBytes
+                ErrorText = If(Success, "", Record.[Error])
+                '旧下载路径（宿主 LoaderDownload）的 NetFile 在事件发出时可能还没来得及回写进度：按落地文件长度补全
+                Dim LegacyTotals = PluginDownloadManager.GetLegacyTotals(Name)
+                If LegacyTotals IsNot Nothing Then
+                    If LegacyTotals(0) > BytesReceived Then BytesReceived = LegacyTotals(0)
+                    If LegacyTotals(1) > TotalBytes Then TotalBytes = LegacyTotals(1)
+                End If
+            End If
+        Else
+            Dim Record = PluginDownloadManager.FinishLauncherTask(Name, Success)
+            If Record IsNot Nothing Then
+                TaskId = Record.Id
+                Source = "launcher"
+                BytesReceived = Record.BytesReceived
+                TotalBytes = Record.TotalBytes
+                ErrorText = Record.[Error]
+            End If
+        End If
         For Each Entry In PluginDownloadHandlers.ToList()
             Try
-                Entry.Handler.OnDownloadFinished(If(Target, ""), Success)
-                Entry.Owner.AddEvent("OnDownloadFinished(" & If(Target, "") & ", " & Success & ")")
+                Entry.Handler.OnDownloadFinished(Name, Success)
+                Entry.Owner.AddEvent("OnDownloadFinished(" & Name & ", " & Success & ")")
             Catch ex As Exception
                 NotePluginFailure(Entry.Owner, "事件 OnDownloadFinished", ex)
             End Try
         Next
-        EmitPluginEvent(PluginEvents.DownloadFinished, If(Target, ""), Success)
+        EmitPluginEvent(PluginEvents.DownloadFinished, Name, Success, TaskId, Source, Name, BytesReceived, TotalBytes, ErrorText)
     End Sub
 
     ''' <summary>关闭启动器前询问插件；返回 True 表示有插件要求取消关闭。</summary>
@@ -2796,6 +2841,8 @@ Public Module ModPlugin
         Public Const LinkRoomClosed As String = "联机关闭"
         Public Const DownloadStarted As String = "下载开始"
         Public Const DownloadFinished As String = "下载完成"
+        ''' <summary>API v12：下载进度（节流：同一任务约 500 毫秒最多一次，终态必发一次）。</summary>
+        Public Const DownloadProgress As String = "下载进度"
         Public Const Closing As String = "关闭前"
         Public Const PluginInstalled As String = "插件安装"
         Public Const PluginUninstalled As String = "插件卸载"
@@ -2803,7 +2850,7 @@ Public Module ModPlugin
         ''' <summary>全部事件名。</summary>
         Public Shared Function All() As String()
             Return {LauncherReady, PageChanged, GameLaunching, GameLaunched, GameExited, InstanceChanged, ThemeChanged,
-                    LinkRoomCreated, LinkRoomJoined, LinkRoomClosed, DownloadStarted, DownloadFinished, Closing,
+                    LinkRoomCreated, LinkRoomJoined, LinkRoomClosed, DownloadStarted, DownloadFinished, DownloadProgress, Closing,
                     PluginInstalled, PluginUninstalled}
         End Function
 
@@ -2827,9 +2874,11 @@ Public Module ModPlugin
                 Case LinkRoomJoined.ToLowerInvariant(), LinkRoomClosed.ToLowerInvariant(), Closing.ToLowerInvariant()
                     Return "()"
                 Case DownloadStarted.ToLowerInvariant()
-                    Return "(target As String)"
+                    Return "(target As String, taskId As String, source As String, name As String)"
                 Case DownloadFinished.ToLowerInvariant()
-                    Return "(target As String, success As Boolean)"
+                    Return "(target As String, success As Boolean, taskId As String, source As String, name As String, bytesReceived As Long, totalBytes As Long, error As String)"
+                Case DownloadProgress.ToLowerInvariant()
+                    Return "(taskId As String, name As String, bytesReceived As Long, totalBytes As Long, state As String)"
                 Case PluginInstalled.ToLowerInvariant(), PluginUninstalled.ToLowerInvariant()
                     Return "(pluginId As String, version As String)"
                 Case Else
@@ -2931,6 +2980,101 @@ Public Module ModPlugin
         End Sub
     End Class
 
+''' <summary>API v12：一次事件投递的元数据与参数。</summary>
+Public Class PluginEventEnvelope
+    ''' <summary>全局单调递增的事件编号（从 1 开始；宿主事件与插件事件共用同一计数器；按入队顺序分配）。</summary>
+    Public Property EventId As Long = 0
+    ''' <summary>事件名（与订阅时使用的名字一致）。</summary>
+    Public Property EventName As String = ""
+    ''' <summary>事件发生时间（UTC，Kind = Utc；在入队时生成）。</summary>
+    Public Property TimeUtc As DateTime
+    ''' <summary>事件参数（按位置）。旧式 On 处理器收到的是它的前 N 个参数。</summary>
+    Public Property Args As Object() = New Object() {}
+End Class
+
+''' <summary>API v12：带元数据的宿主事件处理器。通过 Host.Events.OnEnvelope 订阅。</summary>
+Public Delegate Sub PluginEventHandler(Envelope As PluginEventEnvelope)
+
+''' <summary>API v12：宿主事件的后台单线程分发器（全局唯一；线程名 PCL-PluginEvents）。</summary>
+Friend Class PluginEventDispatcher
+    Private Class WorkItem
+        Public Target As PluginEventBus
+        Public Envelope As PluginEventEnvelope
+        Public Handlers As List(Of PluginEventBus.Subscription)
+    End Class
+
+    Private Shared ReadOnly Queue As New System.Collections.Concurrent.ConcurrentQueue(Of WorkItem)
+    Private Shared ReadOnly Signal As New System.Threading.AutoResetEvent(False)
+    Private Shared ReadOnly StartLock As New Object()
+    Private Shared ReadOnly PublishLock As New Object()
+    Private Shared WorkerStarted As Boolean
+    Private Shared NextId As Long = 0
+
+    Friend Shared Function NextEventId() As Long
+        '所有事件（宿主事件与插件 Emit/EmitAsync）的编号都在同一把发布锁内分配
+        SyncLock PublishLock
+            NextId += 1
+            Return NextId
+        End SyncLock
+    End Function
+
+    ''' <summary>为一次插件事件（Host.Events.Emit / EmitAsync）生成信封：EventId 取全局计数，时间取 UTC 当前时刻。</summary>
+    Friend Shared Function NewEnvelope(EventName As String, Args As Object()) As PluginEventEnvelope
+        Return New PluginEventEnvelope With {
+            .EventId = NextEventId(),
+            .EventName = If(EventName, ""),
+            .TimeUtc = DateTime.UtcNow,
+            .Args = If(Args, New Object() {})
+        }
+    End Function
+
+    ''' <summary>宿主事件发布：在锁内分配 EventId、建信封、按总线捕获订阅快照并入队，保证 EventId 顺序 = 入队顺序 = 投递顺序；入队后的退订或新订阅不影响已排队事件。</summary>
+    Friend Shared Function Publish(Buses As List(Of PluginEventBus), EventName As String, Args As Object()) As Long
+        SyncLock PublishLock
+            Dim Envelope = NewEnvelope(EventName, Args)
+            If Buses IsNot Nothing AndAlso Buses.Count > 0 Then
+                Dim Queued As Boolean = False
+                For Each Bus As PluginEventBus In Buses
+                    If Bus Is Nothing Then Continue For
+                    Dim Snapshot As List(Of PluginEventBus.Subscription) = Bus.TakeSnapshot(EventName)
+                    If Snapshot.Count = 0 Then Continue For
+                    Queue.Enqueue(New WorkItem With {.Target = Bus, .Envelope = Envelope, .Handlers = Snapshot})
+                    Queued = True
+                Next
+                If Queued Then
+                    EnsureWorker()
+                    Signal.Set()
+                End If
+            End If
+            Return Envelope.EventId
+        End SyncLock
+    End Function
+
+    Private Shared Sub EnsureWorker()
+        If WorkerStarted Then Return
+        SyncLock StartLock
+            If WorkerStarted Then Return
+            Dim T As New System.Threading.Thread(AddressOf Worker) With {.IsBackground = True, .Name = "PCL-PluginEvents"}
+            T.Start()
+            WorkerStarted = True
+        End SyncLock
+    End Sub
+
+    Private Shared Sub Worker()
+        Do
+            Signal.WaitOne()
+            Dim Item As WorkItem = Nothing
+            Do While Queue.TryDequeue(Item)
+                Try
+                    If Item.Target IsNot Nothing AndAlso Item.Envelope IsNot Nothing Then Item.Target.EmitEnvelope(Item.Envelope, Item.Handlers)
+                Catch ex As Exception
+                    Logger.Error(ex, "插件事件后台分发失败：" & If(Item.Envelope Is Nothing, "", Item.Envelope.EventName), LogBehavior.None)
+                End Try
+            Loop
+        Loop
+    End Sub
+End Class
+
     ''' <summary>
     ''' API v6：事件总线。插件用 Host.Events.On("事件名", Sub(...) ...) 订阅。
     ''' 支持优先级（数值大的先执行）、一次性订阅（执行后自动移除）与异步分发。
@@ -2939,11 +3083,12 @@ Public Module ModPlugin
         '属于哪个插件（用于把处理器异常计入该插件的熔断计数）
         Friend Property OwnerInfo As ModPlugin.PluginInfo
 
-        Private Class Subscription
+        Friend Class Subscription
             Public Handler As [Delegate]
             Public Priority As Integer
             Public OnlyOnce As Boolean
             Public Owner As String
+            Public Envelope As Boolean
         End Class
 
         Private ReadOnly _Handlers As New Dictionary(Of String, List(Of Subscription))(StringComparer.OrdinalIgnoreCase)
@@ -2977,6 +3122,25 @@ Public Module ModPlugin
         ''' <summary>订阅一次性事件。</summary>
         Public Sub Once(EventName As String, Handler As [Delegate], Optional Priority As Integer = 0)
             [On](EventName, Handler, Priority, True)
+        End Sub
+
+        ''' <summary>API v12：订阅带元数据的宿主事件（处理器收到 PluginEventEnvelope，含 EventId / TimeUtc / Args）。</summary>
+        Public Sub OnEnvelope(EventName As String, Handler As PluginEventHandler, Optional Priority As Integer = 0, Optional OnlyOnce As Boolean = False)
+            If String.IsNullOrWhiteSpace(EventName) OrElse Handler Is Nothing Then Return
+            If OwnerInfo IsNot Nothing AndAlso Not OwnerInfo.HasPermission("events") Then
+                OwnerInfo.AddEvent($"没有 events 权限，订阅被拒绝：{EventName}")
+                PluginDevLog.Trace("事件总线", $"拒绝订阅 {EventName}：缺少 events 权限")
+                Return
+            End If
+            SyncLock _Handlers
+                Dim Items As List(Of Subscription) = Nothing
+                If Not _Handlers.TryGetValue(EventName, Items) Then
+                    Items = New List(Of Subscription)
+                    _Handlers(EventName) = Items
+                End If
+                Items.Add(New Subscription With {.Handler = Handler, .Priority = Priority, .OnlyOnce = OnlyOnce, .Owner = "", .Envelope = True})
+            End SyncLock
+            PluginDevLog.Trace("事件总线", $"订阅 {EventName}（信封，优先级 {Priority}{If(OnlyOnce, "，一次性", "")}）")
         End Sub
 
         ''' <summary>取消订阅。</summary>
@@ -3041,13 +3205,11 @@ Public Module ModPlugin
                 Return Packed
             End If
 
-            Dim Result(Args.Length - 1) As Object
-            For i = 0 To Args.Length - 1
-                If i < Params.Length Then
-                    Result(i) = ConvertValue(Args(i), Params(i).ParameterType)
-                Else
-                    Result(i) = Args(i)
-                End If
+            'API v12：处理器声明了几个参数就传前几个（旧事件追加参数后，只声明旧签名的处理器仍可运行）
+            Dim Count As Integer = Math.Min(Args.Length, Params.Length)
+            Dim Result(Count - 1) As Object
+            For i = 0 To Count - 1
+                Result(i) = ConvertValue(Args(i), Params(i).ParameterType)
             Next
             Return Result
         End Function
@@ -3065,33 +3227,48 @@ Public Module ModPlugin
         End Function
         Public Function Emit(EventName As String, ParamArray Args As Object()) As Integer
             If String.IsNullOrWhiteSpace(EventName) Then Return 0
-            Dim Snapshot As New List(Of Subscription)
+            Return EmitEnvelope(PluginEventDispatcher.NewEnvelope(EventName, Args))
+        End Function
+
+        ''' <summary>API v12：捕获某个事件当前的处理器快照（按优先级降序，同优先级保持订阅顺序）。</summary>
+        Friend Function TakeSnapshot(EventName As String) As List(Of Subscription)
+            Dim Result As New List(Of Subscription)
+            If String.IsNullOrWhiteSpace(EventName) Then Return Result
             SyncLock _Handlers
                 Dim Items As List(Of Subscription) = Nothing
-                If Not _Handlers.TryGetValue(EventName, Items) Then
-                    Items = Nothing
-                End If
-                If Items IsNot Nothing Then
+                If _Handlers.TryGetValue(EventName, Items) AndAlso Items IsNot Nothing Then
                     '按优先级降序（OrderByDescending 是稳定排序，同优先级保持订阅顺序）
-                    Snapshot.AddRange(Items.OrderByDescending(Function(S) S.Priority))
+                    Result.AddRange(Items.OrderByDescending(Function(S) S.Priority))
                 End If
             End SyncLock
+            Return Result
+        End Function
+
+        ''' <summary>API v12：按信封投递（宿主后台线程与插件同步 Emit 共用）。Snapshot 为 Nothing 时在调用瞬间捕获处理器。</summary>
+        Friend Function EmitEnvelope(Envelope As PluginEventEnvelope, Optional Snapshot As List(Of Subscription) = Nothing) As Integer
+            If Envelope Is Nothing OrElse String.IsNullOrWhiteSpace(Envelope.EventName) Then Return 0
+            Dim Args As Object() = If(Envelope.Args, New Object() {})
+            If Snapshot Is Nothing Then Snapshot = TakeSnapshot(Envelope.EventName)
             Dim Executed As Integer = 0
             For Each Item In Snapshot
                 Try
-                    Item.Handler.DynamicInvoke(AdaptArguments(Item.Handler, Args))
+                    If Item.Envelope Then
+                        CType(Item.Handler, PluginEventHandler).Invoke(Envelope)
+                    Else
+                        Item.Handler.DynamicInvoke(AdaptArguments(Item.Handler, Args))
+                    End If
                     Executed += 1
                 Catch ex As Exception
-                    PluginDevLog.Error("事件总线", $"处理 {EventName} 时出错：{ex.GetBaseException().Message}")
-                    If OwnerInfo IsNot Nothing Then NotePluginFailure(OwnerInfo, "事件" & EventName, ex)
-                    Logger.Error(ex, "插件事件处理失败：" & EventName, LogBehavior.None)
+                    PluginDevLog.Error("事件总线", $"处理 {Envelope.EventName} 时出错：{ex.GetBaseException().Message}")
+                    If OwnerInfo IsNot Nothing Then NotePluginFailure(OwnerInfo, "事件" & Envelope.EventName, ex)
+                    Logger.Error(ex, "插件事件处理失败：" & Envelope.EventName, LogBehavior.None)
                 End Try
                 If Item.OnlyOnce Then
                     SyncLock _Handlers
                         Dim Items As List(Of Subscription) = Nothing
-                        If _Handlers.TryGetValue(EventName, Items) Then
+                        If _Handlers.TryGetValue(Envelope.EventName, Items) Then
                             Items.Remove(Item)
-                            If Items.Count = 0 Then _Handlers.Remove(EventName)
+                            If Items.Count = 0 Then _Handlers.Remove(Envelope.EventName)
                         End If
                     End SyncLock
                 End If
@@ -3450,19 +3627,23 @@ Public Module ModPlugin
         End Function
     End Class
 
-    ''' <summary>向所有已加载插件广播事件（宿主内部使用）。</summary>
+    ''' <summary>API v12：把宿主事件按顺序入队到后台单线程分发器。返回入队的订阅数（不再代表同步执行数）。</summary>
     Public Function EmitPluginEvent(EventName As String, ParamArray Args As Object()) As Integer
-        Dim Count As Integer = 0
+        Dim Buses As New List(Of PluginEventBus)
         Dim Subscribers As Integer = 0
         For Each Info In Plugins.ToList()
             If Info.Loaded AndAlso Info.Host IsNot Nothing Then
-                Count += Info.Host.Events.Emit(EventName, Args)
-                Subscribers += Info.Host.Events.SubscriberCount(EventName)
+                Dim Count As Integer = Info.Host.Events.SubscriberCount(EventName)
+                If Count > 0 Then
+                    Subscribers += Count
+                    Buses.Add(Info.Host.Events)
+                End If
             End If
         Next
+        Dim EventId As Long = PluginEventDispatcher.Publish(Buses, EventName, Args)
         PluginDevLog.Write(If(Subscribers = 0, PluginDevLog.LevelTrace, PluginDevLog.LevelInfo), "事件",
-                           $"{EventName}{PluginEvents.GetSignature(EventName)} → 执行 {Count} 个处理器（共 {Subscribers} 个订阅）")
-        Return Count
+                           $"{EventName}{PluginEvents.GetSignature(EventName)} → 入队 EventId {EventId}（共 {Subscribers} 个订阅）")
+        Return Subscribers
     End Function
 
     ''' <summary>API v6.2：收集所有插件为这个实例提供的右键菜单项（每个插件调用一次，异常隔离）。</summary>
@@ -4644,6 +4825,25 @@ Public Class PluginHttpOptions
 End Class
 
 ''' <summary>
+''' 单次 HTTP 请求的完整响应（API v12）。插件通过 Host.HttpRequest 取得。
+''' 4xx / 5xx 也以本对象返回（不抛 WebException）；网络层失败才抛异常。
+''' </summary>
+Public Class PluginHttpResponse
+    ''' <summary>响应状态码（不会为 1xx；3xx 已被宿主跟随重定向，除超出上限外不会返回）。</summary>
+    Public Property StatusCode As Integer = 0
+    ''' <summary>状态原因短语（服务器未给出时为空字符串）。</summary>
+    Public Property StatusDescription As String = ""
+    ''' <summary>最终响应的 URL（跟随重定向后的地址；未重定向时就是请求地址，相对重定向已解析为绝对地址）。</summary>
+    Public Property ResponseUrl As String = ""
+    ''' <summary>响应头（名称不区分大小写；同名多值由 .NET 以 ", " 连接；Set-Cookie 会被合并，不保证可逐条还原）。</summary>
+    Public Property Headers As Dictionary(Of String, String) = New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
+    ''' <summary>响应体原始字节；无响应体时为空数组（永不为 Nothing）。4xx/5xx 读取至多 8 MiB，超出部分丢弃且不抛异常。</summary>
+    Public Property Body As Byte() = New Byte() {}
+    ''' <summary>按响应头 Content-Type 的 charset 解码的文本（缺省 UTF-8；无法识别 charset 时回退 UTF-8）。无响应体时为空字符串。</summary>
+    Public Property Text As String = ""
+End Class
+
+''' <summary>
 ''' 批量下载中单个文件的结果（API v10）。
 ''' </summary>
 Public Class PluginDownloadItemResult
@@ -4694,6 +4894,373 @@ End Interface
         ''' <summary>0~1 的完成比例；总大小未知时为 0。</summary>
         Public Property Progress As Double = 0
     End Class
+
+''' <summary>下载任务来源（API v12）。</summary>
+Public Enum PluginDownloadSource
+    ''' <summary>插件通过 Host.DownloadFiles 发起的下载批次。</summary>
+    Plugin = 0
+    ''' <summary>启动器内建下载（名称包含“下载”或“Download”的顶层 LoaderDownload，经宿主下载事件登记）。</summary>
+    Launcher = 1
+End Enum
+
+''' <summary>下载任务状态（API v12）。</summary>
+Public Enum PluginDownloadState
+    ''' <summary>已登记、尚未开始（极短状态，读取时通常只会看到 Running 或终态）。</summary>
+    Pending = 0
+    ''' <summary>下载进行中。</summary>
+    Running = 1
+    ''' <summary>已完成。</summary>
+    Completed = 2
+    ''' <summary>已取消（Error = "已取消"）。</summary>
+    Canceled = 3
+    ''' <summary>失败（Error 为失败原因）。</summary>
+    Failed = 4
+End Enum
+
+''' <summary>下载任务快照（API v12）。是读到时拷贝出的副本：修改它不会影响任务表。</summary>
+Public Class PluginDownloadTaskInfo
+    ''' <summary>任务 ID：插件下载为 "dl-1"、"dl-2"…；内建下载为 "launcher-1"、"launcher-2"…。进程内只增不减。</summary>
+    Public Property Id As String = ""
+    ''' <summary>任务来源。</summary>
+    Public Property Source As PluginDownloadSource
+    ''' <summary>任务标题（插件下载为 Host.DownloadFiles 的批次标题，如“插件下载：1 个文件”；内建下载为 LoaderDownload.Name）。</summary>
+    Public Property Name As String = ""
+    ''' <summary>任务状态。</summary>
+    Public Property State As PluginDownloadState
+    ''' <summary>已接收字节数。Launcher 来源不统计，恒为 0。</summary>
+    Public Property BytesReceived As Long = 0
+    ''' <summary>总字节数（所有文件大小已知时为总和；未知时为 -1）。Launcher 来源恒为 -1。</summary>
+    Public Property TotalBytes As Long = -1
+    ''' <summary>开始时间（UTC，Kind = Utc）。Pending 时为登记时间；Running 时为实际开始时间。</summary>
+    Public Property StartTime As DateTime
+    ''' <summary>结束时间（UTC，Kind = Utc）。未结束时为 DateTime.MinValue。</summary>
+    Public Property FinishTime As DateTime = DateTime.MinValue
+    ''' <summary>错误信息或失败原因；无错误为空字符串；取消时为 "已取消"。</summary>
+    Public Property [Error] As String = ""
+    ''' <summary>发起下载的插件 ID；仅 Source = Plugin 时非空，Launcher 来源为空字符串。</summary>
+    Public Property PluginId As String = ""
+End Class
+
+''' <summary>下载任务表的内部记录（API v12，插件不可见）。</summary>
+Friend Class PluginDownloadTaskRecord
+    Public Id As String = ""
+    Public Source As PluginDownloadSource
+    Public Name As String = ""
+    Public PluginId As String = ""
+    Public State As PluginDownloadState
+    Public BytesReceived As Long
+    Public TotalBytes As Long = -1
+    Public StartTime As DateTime
+    Public FinishTime As DateTime = DateTime.MinValue
+    Public [Error] As String = ""
+    Public Task As PluginTaskHandle
+    Public LastProgressEventUtc As DateTime = DateTime.MinValue
+    ''' <summary>旧下载路径（宿主 LoaderDownload）本批次的文件；结束事件按落地长度补全字节用。</summary>
+    Public LegacyFiles As List(Of NetFile)
+End Class
+
+''' <summary>下载任务表（API v12）。所有实例共享同一张表；只保留最近 500 条（优先保留未结束的任务）。</summary>
+Public Class PluginDownloadManager
+    Private Shared ReadOnly Gate As New Object()
+    Private Shared ReadOnly Tasks As New List(Of PluginDownloadTaskRecord)
+    Private Shared NextPluginSeq As Integer
+    Private Shared NextLauncherSeq As Integer
+
+    ''' <summary>列出保留中的全部任务快照（最多 500 条），按 StartTime 升序；StartTime 相同按 Id 序数升序。</summary>
+    Public Function List() As List(Of PluginDownloadTaskInfo)
+        SyncLock Gate
+            RefreshLauncherStatesLocked()
+            Dim Result As New List(Of PluginDownloadTaskInfo)
+            For Each Record As PluginDownloadTaskRecord In Tasks
+                Result.Add(SnapshotLocked(Record))
+            Next
+            Result.Sort(Function(A As PluginDownloadTaskInfo, B As PluginDownloadTaskInfo)
+                            Dim Cmp As Integer = A.StartTime.CompareTo(B.StartTime)
+                            If Cmp <> 0 Then Return Cmp
+                            Return String.CompareOrdinal(A.Id, B.Id)
+                        End Function)
+            Return Result
+        End SyncLock
+    End Function
+
+    ''' <summary>按 ID 查询任务快照（ID 不区分大小写）；不存在返回 Nothing。</summary>
+    Public Function [Get](Id As String) As PluginDownloadTaskInfo
+        If String.IsNullOrEmpty(Id) Then Return Nothing
+        SyncLock Gate
+            RefreshLauncherStatesLocked()
+            For Each Record As PluginDownloadTaskRecord In Tasks
+                If String.Equals(Record.Id, Id, StringComparison.OrdinalIgnoreCase) Then Return SnapshotLocked(Record)
+            Next
+        End SyncLock
+        Return Nothing
+    End Function
+
+    ''' <summary>请求取消任务。True = 已向任务发出取消请求；False = 不存在、已结束、来源为内建下载或任务句柄尚未就绪。不等待收尾。</summary>
+    Public Function Cancel(Id As String) As Boolean
+        If String.IsNullOrEmpty(Id) Then Return False
+        Dim TargetHandle As PluginTaskHandle = Nothing
+        SyncLock Gate
+            RefreshLauncherStatesLocked()
+            For Each Record As PluginDownloadTaskRecord In Tasks
+                If String.Equals(Record.Id, Id, StringComparison.OrdinalIgnoreCase) Then
+                    If Record.Source <> PluginDownloadSource.Plugin Then Return False
+                    If Record.State <> PluginDownloadState.Pending AndAlso Record.State <> PluginDownloadState.Running Then Return False
+                    If Record.Task Is Nothing Then Return False
+                    TargetHandle = Record.Task
+                    Exit For
+                End If
+            Next
+        End SyncLock
+        If TargetHandle Is Nothing Then Return False
+        Try
+            TargetHandle.Cancel()
+        Catch ex As Exception
+            Logger.Error(ex, "取消插件下载任务失败", LogBehavior.None)
+            Return False
+        End Try
+        Return True
+    End Function
+
+    ''' <summary>登记一个插件下载任务（DownloadFiles 调用）。</summary>
+    Friend Shared Function RegisterPluginTask(Title As String, PluginId As String) As PluginDownloadTaskRecord
+        SyncLock Gate
+            NextPluginSeq += 1
+            Dim Record As New PluginDownloadTaskRecord With {
+                .Id = "dl-" & NextPluginSeq,
+                .Source = PluginDownloadSource.Plugin,
+                .Name = If(Title, ""),
+                .PluginId = If(PluginId, ""),
+                .State = PluginDownloadState.Pending,
+                .BytesReceived = 0,
+                .TotalBytes = -1,
+                .StartTime = DateTime.UtcNow,
+                .LastProgressEventUtc = DateTime.MinValue
+            }
+            Tasks.Add(Record)
+            TrimLocked()
+            Return Record
+        End SyncLock
+    End Function
+
+    ''' <summary>登记一个启动器内建下载任务（来自宿主 RaiseDownloadStarted），返回载荷用的快照。</summary>
+    Friend Shared Function RegisterLauncherTask(Name As String) As PluginDownloadTaskInfo
+        SyncLock Gate
+            NextLauncherSeq += 1
+            Dim Record As New PluginDownloadTaskRecord With {
+                .Id = "launcher-" & NextLauncherSeq,
+                .Source = PluginDownloadSource.Launcher,
+                .Name = If(Name, ""),
+                .State = PluginDownloadState.Running,
+                .BytesReceived = 0,
+                .TotalBytes = -1,
+                .StartTime = DateTime.UtcNow
+            }
+            Tasks.Add(Record)
+            TrimLocked()
+            Return SnapshotLocked(Record)
+        End SyncLock
+    End Function
+
+    ''' <summary>把启动器内建下载标记为完成/失败（来自宿主 RaiseDownloadFinished），返回载荷用的快照；找不到活动记录时返回 Nothing。</summary>
+    Friend Shared Function FinishLauncherTask(Name As String, Success As Boolean) As PluginDownloadTaskInfo
+        SyncLock Gate
+            For i As Integer = Tasks.Count - 1 To 0 Step -1
+                Dim Record As PluginDownloadTaskRecord = Tasks(i)
+                If Record.Source = PluginDownloadSource.Launcher AndAlso String.Equals(Record.Name, If(Name, ""), StringComparison.Ordinal) AndAlso
+                   (Record.State = PluginDownloadState.Pending OrElse Record.State = PluginDownloadState.Running) Then
+                    If Success Then
+                        Record.State = PluginDownloadState.Completed
+                    Else
+                        Record.State = PluginDownloadState.Failed
+                        Record.Error = "启动器内建下载失败"
+                    End If
+                    Record.FinishTime = DateTime.UtcNow
+                    Return SnapshotLocked(Record)
+                End If
+            Next
+        End SyncLock
+        Return Nothing
+    End Function
+
+    ''' <summary>按标题查找最近的活动插件下载任务（旧路径内部 LoaderDownload 的事件载荷用）。</summary>
+    Friend Shared Function FindActivePluginTask(Name As String) As PluginDownloadTaskInfo
+        SyncLock Gate
+            For i As Integer = Tasks.Count - 1 To 0 Step -1
+                Dim Record As PluginDownloadTaskRecord = Tasks(i)
+                If Record.Source = PluginDownloadSource.Plugin AndAlso String.Equals(Record.Name, If(Name, ""), StringComparison.Ordinal) AndAlso
+                   (Record.State = PluginDownloadState.Pending OrElse Record.State = PluginDownloadState.Running) Then
+                    Return SnapshotLocked(Record)
+                End If
+            Next
+        End SyncLock
+        Return Nothing
+    End Function
+
+    ''' <summary>旧下载路径结束事件补全：按本批次 NetFile 的落地长度计算 {实收, 总量（未知为 -1）}；没有活动批次时返回 Nothing。</summary>
+    Friend Shared Function GetLegacyTotals(Name As String) As Long()
+        Dim Files As List(Of NetFile) = Nothing
+        SyncLock Gate
+            For i As Integer = Tasks.Count - 1 To 0 Step -1
+                Dim Record As PluginDownloadTaskRecord = Tasks(i)
+                If Record.Source = PluginDownloadSource.Plugin AndAlso String.Equals(Record.Name, If(Name, ""), StringComparison.Ordinal) AndAlso
+                   (Record.State = PluginDownloadState.Pending OrElse Record.State = PluginDownloadState.Running) Then
+                    Files = Record.LegacyFiles
+                    Exit For
+                End If
+            Next
+        End SyncLock
+        If Files Is Nothing OrElse Files.Count = 0 Then Return Nothing
+        Dim Done As Long = 0
+        Dim Total As Long = 0
+        Dim TotalKnown As Boolean = True
+        For Each Nf In Files
+            If Nf Is Nothing Then Continue For
+            Dim OnDisk As Long = 0
+            Try
+                If Not String.IsNullOrEmpty(Nf.LocalPath) AndAlso IO.File.Exists(Nf.LocalPath) Then OnDisk = New IO.FileInfo(Nf.LocalPath).Length
+            Catch
+            End Try
+            Dim FileSize As Long = Math.Max(0L, Nf.FileSize)
+            Done += Math.Max(OnDisk, Math.Max(0L, Nf.DownloadDone))
+            If FileSize > 0 Then
+                Total += FileSize
+            ElseIf OnDisk > 0 Then
+                Total += OnDisk
+            Else
+                TotalKnown = False
+            End If
+        Next
+        Return New Long() {Done, If(TotalKnown AndAlso Total > 0, Total, -1L)}
+    End Function
+
+    ''' <summary>标记任务开始。</summary>
+    Friend Shared Sub MarkRunning(Record As PluginDownloadTaskRecord)
+        If Record Is Nothing Then Return
+        SyncLock Gate
+            If Record.State = PluginDownloadState.Pending Then
+                Record.State = PluginDownloadState.Running
+                Record.StartTime = DateTime.UtcNow
+            End If
+        End SyncLock
+    End Sub
+
+    ''' <summary>更新进度；距上次进度事件 ≥ 500 毫秒时发一次“下载进度”事件（每个任务首次更新必发）。</summary>
+    Friend Shared Sub UpdateProgress(Record As PluginDownloadTaskRecord, BytesReceived As Long, TotalBytes As Long)
+        If Record Is Nothing Then Return
+        Dim Snapshot As PluginDownloadTaskInfo = Nothing
+        SyncLock Gate
+            If Record.State <> PluginDownloadState.Pending AndAlso Record.State <> PluginDownloadState.Running Then Return
+            Record.BytesReceived = Math.Max(0, BytesReceived)
+            If TotalBytes > 0 Then Record.TotalBytes = TotalBytes
+            Dim NowUtc As DateTime = DateTime.UtcNow
+            If (NowUtc - Record.LastProgressEventUtc).TotalMilliseconds >= 500 Then
+                Record.LastProgressEventUtc = NowUtc
+                Snapshot = SnapshotLocked(Record)
+            End If
+        End SyncLock
+        If Snapshot IsNot Nothing Then EmitDownloadProgressEvent(Snapshot)
+    End Sub
+
+    ''' <summary>收尾前用最终结果补齐字节数（不额外发事件）。</summary>
+    Friend Shared Sub FinalizePluginProgress(Record As PluginDownloadTaskRecord, FinalBytes As Long)
+        If Record Is Nothing Then Return
+        SyncLock Gate
+            If Record.State <> PluginDownloadState.Pending AndAlso Record.State <> PluginDownloadState.Running Then Return
+            If FinalBytes > Record.BytesReceived Then Record.BytesReceived = FinalBytes
+            If Record.TotalBytes <= 0 AndAlso FinalBytes > 0 Then Record.TotalBytes = FinalBytes
+        End SyncLock
+    End Sub
+
+    ''' <summary>顺序下载路径：把整批计划汇总为任务进度（每个计划先写自己的 ProgressBytes）。</summary>
+    Friend Shared Sub SyncPlanRecord(Plans As List(Of PluginHost.PluginDownloadPlan))
+        If Plans Is Nothing OrElse Plans.Count = 0 Then Return
+        Dim Record As PluginDownloadTaskRecord = Nothing
+        For Each Plan As PluginHost.PluginDownloadPlan In Plans
+            If Plan IsNot Nothing AndAlso Plan.OwnerRecord IsNot Nothing Then
+                Record = Plan.OwnerRecord
+                Exit For
+            End If
+        Next
+        If Record Is Nothing Then Return
+        Dim Done As Long = 0
+        Dim Total As Long = 0
+        Dim TotalKnown As Boolean = True
+        For Each Plan As PluginHost.PluginDownloadPlan In Plans
+            If Plan Is Nothing Then Continue For
+            Done += Math.Max(0, Plan.ProgressBytes)
+            Dim Size As Long = If(Plan.DeclaredSize > 0, Plan.DeclaredSize, Plan.TotalKnown)
+            If Size > 0 Then
+                Total += Size
+            Else
+                TotalKnown = False
+            End If
+        Next
+        UpdateProgress(Record, Done, If(TotalKnown AndAlso Total > 0, Total, -1))
+    End Sub
+
+    ''' <summary>结束插件任务并强制发一次终态“下载进度”事件；已结束的记录不会被改写。</summary>
+    Friend Shared Sub MarkFinished(Record As PluginDownloadTaskRecord, State As PluginDownloadState, Optional ErrorMessage As String = "")
+        If Record Is Nothing Then Return
+        Dim Snapshot As PluginDownloadTaskInfo = Nothing
+        SyncLock Gate
+            If Record.State = PluginDownloadState.Completed OrElse Record.State = PluginDownloadState.Canceled OrElse Record.State = PluginDownloadState.Failed Then Return
+            Record.State = State
+            Record.Error = If(ErrorMessage, "")
+            Record.FinishTime = DateTime.UtcNow
+            Record.Task = Nothing
+            If Record.Source = PluginDownloadSource.Plugin Then Snapshot = SnapshotLocked(Record)
+        End SyncLock
+        If Snapshot IsNot Nothing Then EmitDownloadProgressEvent(Snapshot)
+    End Sub
+
+    ''' <summary>内建下载超过 6 小时没有收到完成事件时标记失败（调用方已持有 Gate）。</summary>
+    Private Shared Sub RefreshLauncherStatesLocked()
+        Dim NowUtc As DateTime = DateTime.UtcNow
+        For Each Record As PluginDownloadTaskRecord In Tasks
+            If Record.Source = PluginDownloadSource.Launcher AndAlso (Record.State = PluginDownloadState.Pending OrElse Record.State = PluginDownloadState.Running) Then
+                If (NowUtc - Record.StartTime).TotalHours >= 6 Then
+                    Record.State = PluginDownloadState.Failed
+                    Record.Error = "启动器内建下载超时：6 小时内未收到完成事件（可能已被取消）"
+                    Record.FinishTime = NowUtc
+                End If
+            End If
+        Next
+    End Sub
+
+    Private Shared Function SnapshotLocked(Record As PluginDownloadTaskRecord) As PluginDownloadTaskInfo
+        Dim Info As New PluginDownloadTaskInfo With {
+            .Id = Record.Id,
+            .Source = Record.Source,
+            .Name = Record.Name,
+            .State = Record.State,
+            .BytesReceived = Record.BytesReceived,
+            .TotalBytes = Record.TotalBytes,
+            .StartTime = Record.StartTime,
+            .FinishTime = Record.FinishTime,
+            .PluginId = Record.PluginId
+        }
+        Info.[Error] = If(Record.[Error], "")
+        Return Info
+    End Function
+
+    Private Shared Sub TrimLocked()
+        Dim Index As Integer = 0
+        While Tasks.Count > 500 AndAlso Index < Tasks.Count
+            Dim Record As PluginDownloadTaskRecord = Tasks(Index)
+            If Record.State = PluginDownloadState.Pending OrElse Record.State = PluginDownloadState.Running Then
+                Index += 1
+            Else
+                Tasks.RemoveAt(Index)
+            End If
+        End While
+    End Sub
+
+    ''' <summary>API v12：把下载任务快照作为“下载进度”事件入队（仅插件下载任务）。</summary>
+    Friend Shared Sub EmitDownloadProgressEvent(Snapshot As PluginDownloadTaskInfo)
+        If Snapshot Is Nothing OrElse Snapshot.Source <> PluginDownloadSource.Plugin Then Return
+        EmitPluginEvent(PluginEvents.DownloadProgress, Snapshot.Id, Snapshot.Name, Snapshot.BytesReceived, Snapshot.TotalBytes, Snapshot.State.ToString())
+    End Sub
+End Class
 
     ''' <summary>
     ''' 可选的下载进度接口（API v10）。插件实现本接口后，任何插件发起的 DownloadFiles
@@ -5608,13 +6175,14 @@ Public Class PluginHost
         Public Sub New(Rate As Long)
             _Rate = Rate
         End Sub
-        Public Sub Wait(Bytes As Long)
+        Public Sub Wait(Bytes As Long, Optional IsCanceled As Func(Of Boolean) = Nothing)
             If _Rate <= 0 OrElse Bytes <= 0 Then Return
             SyncLock _Lock
                 If _Start < 0 Then _Start = Environment.TickCount
                 _Bytes += Bytes
             End SyncLock
             Do
+                If IsCanceled IsNot Nothing AndAlso IsCanceled() Then Exit Do
                 Dim TargetMs As Double
                 Dim ElapsedMs As Double
                 SyncLock _Lock
@@ -5737,7 +6305,7 @@ Public Class PluginHost
     End Sub
 
     ''' <summary>3.10.3 新下载路径里一个待下载文件的计划（内部）。</summary>
-    Private Class PluginDownloadPlan
+    Friend Class PluginDownloadPlan
         Public Result As PluginDownloadItemResult
         Public Target As String = ""
         Public Sources As New List(Of String)
@@ -5757,6 +6325,12 @@ Public Class PluginHost
         Public Headers As Dictionary(Of String, String) = Nothing
         ''' <summary>3.10.13：请求头只发给这个主机（主下载地址的主机）；换源到别的主机不带。</summary>
         Public HeaderHost As String = ""
+        ''' <summary>API v12：本计划最近一次上报的字节数（用于整批任务进度汇总）。</summary>
+        Public ProgressBytes As Long
+        ''' <summary>API v12：本计划所属的下载任务记录；Nothing 表示未跟踪。</summary>
+        Public OwnerRecord As PluginDownloadTaskRecord
+        ''' <summary>API v12：同一批次的全部计划（共享引用，用于汇总任务进度）。</summary>
+        Public BatchPlans As List(Of PluginDownloadPlan)
     End Class
 
 
@@ -5888,7 +6462,9 @@ Public Class PluginHost
         Dim Title As String = $"插件下载：{Plans.Count} 个文件"
         If Plans.Count = 0 Then
             Dim Rejected As Integer = Results.Where(Function(r) r.Status = "Denied" OrElse r.Status = "TooLarge").Count()
-            Return Tasks.Run($"插件下载：{Rejected} 个文件未通过校验",
+            Dim ZeroTitle As String = $"插件下载：{Rejected} 个文件未通过校验"
+            Dim Record = PluginDownloadManager.RegisterPluginTask(ZeroTitle, Info.Id)
+            Return RunTrackedDownloadTask(Record, ZeroTitle,
                 Sub(Ctx)
                     Ctx.Report(1, "没有可以下载的文件")
                     EmitDownloadsFinished(Results)
@@ -5914,9 +6490,10 @@ Public Class PluginHost
                 Map(Plan.Target) = Plan.Result
                 If Not String.IsNullOrWhiteSpace(Plan.Sha1) Then ExpectMap(Plan.Target) = Plan.Sha1
             Next
-            Return Tasks.Run(Title,
+            Dim LegacyRecord = PluginDownloadManager.RegisterPluginTask(Title, Info.Id)
+            Return RunTrackedDownloadTask(LegacyRecord, Title,
                 Sub(Ctx)
-                    RunLegacyDownloads(Ctx, Title, Accepted, Results, Map, ExpectMap)
+                    RunLegacyDownloads(Ctx, Title, Accepted, Results, Map, ExpectMap, LegacyRecord)
                 End Sub)
         End If
         For Each Plan In Plans
@@ -5926,13 +6503,43 @@ Public Class PluginHost
         For Each Plan In Plans
             Batch.Register(Plan.Target)
         Next
-        Dim Handle = Tasks.Run(Title,
+        Dim SeqRecord = PluginDownloadManager.RegisterPluginTask(Title, Info.Id)
+        For Each Plan In Plans
+            Plan.OwnerRecord = SeqRecord
+            Plan.BatchPlans = Plans
+        Next
+        Dim Handle = RunTrackedDownloadTask(SeqRecord, Title,
             Sub(Ctx)
                 Dim Limiter As PluginRateLimiter = Nothing
                 If Opts.MaxBytesPerSecond > 0 Then Limiter = New PluginRateLimiter(Opts.MaxBytesPerSecond)
                 RunSequentialDownloads(Ctx, Title, Plans, Results, EffectiveLimit, Opts.[Resume], Batch, Opts, Limiter)
             End Sub)
         Handle.DownloadBatch = Batch
+        Return Handle
+    End Function
+
+    ''' <summary>API v12：把内部任务包装成可观测的下载任务（登记 → Running → 终态）。</summary>
+    Private Function RunTrackedDownloadTask(Record As PluginDownloadTaskRecord, Title As String, Work As Action(Of PluginTaskContext)) As PluginTaskHandle
+        Dim Handle As PluginTaskHandle = Nothing
+        Handle = Tasks.Run(Title,
+            Sub(Ctx)
+                PluginDownloadManager.MarkRunning(Record)
+                Try
+                    Work(Ctx)
+                    If Ctx.Cancelled Then
+                        PluginDownloadManager.MarkFinished(Record, PluginDownloadState.Canceled, "已取消")
+                    Else
+                        PluginDownloadManager.MarkFinished(Record, PluginDownloadState.Completed)
+                    End If
+                Catch ex As OperationCanceledException
+                    PluginDownloadManager.MarkFinished(Record, PluginDownloadState.Canceled, "已取消")
+                    Throw
+                Catch ex As Exception
+                    PluginDownloadManager.MarkFinished(Record, PluginDownloadState.Failed, ex.GetBaseException().Message)
+                    Throw
+                End Try
+            End Sub)
+        Record.Task = Handle
         Return Handle
     End Function
 
@@ -6021,11 +6628,12 @@ Public Class PluginHost
     End Function
 
     ''' <summary>3.10.2 的批量下载路径：整批交给宿主下载器（并发、断点、镜像、重试都在里面）。</summary>
-    Private Sub RunLegacyDownloads(Ctx As PluginTaskContext, Title As String, Accepted As List(Of NetFile), Results As List(Of PluginDownloadItemResult), Map As Dictionary(Of String, PluginDownloadItemResult), ExpectMap As Dictionary(Of String, String))
+    Private Sub RunLegacyDownloads(Ctx As PluginTaskContext, Title As String, Accepted As List(Of NetFile), Results As List(Of PluginDownloadItemResult), Map As Dictionary(Of String, PluginDownloadItemResult), ExpectMap As Dictionary(Of String, String), Record As PluginDownloadTaskRecord)
         Dim LoaderError As String = Nothing
         Dim Loader As New LoaderDownload(Title, Accepted) With {.Block = False}
         Dim HighWater As New Dictionary(Of String, Long)(StringComparer.OrdinalIgnoreCase)
         Dim Exhausted As Boolean = False
+        Record.LegacyFiles = Accepted
         Try
             Ctx.Report(0.01, "开始下载")
             Loader.Start()
@@ -6076,6 +6684,17 @@ Public Class PluginHost
                     End If
                     LegacyActual += Prev
                 Next
+                Dim LegacyTotal As Long = 0
+                Dim LegacyTotalKnown As Boolean = True
+                For Each Nf In Accepted
+                    If Nf Is Nothing Then Continue For
+                    If Nf.FileSize > 0 Then
+                        LegacyTotal += Nf.FileSize
+                    Else
+                        LegacyTotalKnown = False
+                    End If
+                Next
+                PluginDownloadManager.UpdateProgress(Record, LegacyActual, If(LegacyTotalKnown AndAlso LegacyTotal > 0, LegacyTotal, -1))
                 If LegacyActual > HostDownloadLimitBytes Then
                     Dim Msg As String = $"实际接收字节已超过宿主硬上限 {HostDownloadLimitBytes} 字节（16 GiB），本次调用已终止"
                     Exhausted = True
@@ -6156,6 +6775,11 @@ Public Class PluginHost
         Next
         Ctx.Report(1, $"下载完成：成功 {OkCount} 个，失败 {BadCount} 个")
         BroadcastDownloadResults(Results)
+        Dim FinalBytes As Long = 0
+        For Each R In Results
+            If R IsNot Nothing AndAlso R.Bytes > 0 Then FinalBytes += R.Bytes
+        Next
+        PluginDownloadManager.FinalizePluginProgress(Record, FinalBytes)
         EmitDownloadsFinished(Results)
     End Sub
 
@@ -6242,6 +6866,11 @@ Public Class PluginHost
         Ctx.Report(1, $"下载完成：成功 {OkCount} 个，失败 {Results.Count - OkCount} 个")
         BroadcastDownloadResults(Results, Plans)
         EmitDownloadsFinished(Results)
+        Dim FinalBytes As Long = 0
+        For Each R In Results
+            If R IsNot Nothing AndAlso R.Bytes > 0 Then FinalBytes += R.Bytes
+        Next
+        If Plans.Count > 0 AndAlso Plans(0).OwnerRecord IsNot Nothing Then PluginDownloadManager.FinalizePluginProgress(Plans(0).OwnerRecord, FinalBytes)
     End Sub
     ''' <summary>3.10.3：下载一个文件；尝试预算 3 次，可重试错误先换源，确定性失败（404/410/4xx/HashMismatch）永不重试同一源。
     ''' 3.10.7：Resume 时临时文件固定为 &lt;目标&gt;.pcldownload，已有字节计入预算；Batch 取消只终止本条。</summary>
@@ -6481,14 +7110,16 @@ Public Class PluginHost
                         KeepTemp = UseResume
                         Return Outcome
                     End If
-                    Dim Read = Input.Read(Buffer, 0, Buffer.Length)
+                    Dim ReadSize As Integer = Buffer.Length
+                    If Limiter IsNot Nothing Then ReadSize = Math.Min(ReadSize, 8192)
+                    Dim Read = Input.Read(Buffer, 0, ReadSize)
                     If Read <= 0 Then Exit While
                     '按实际接收字节计量（含之后被丢弃的字节）：恰好到上限允许，多 1 字节即 TooLarge
                     ThisSource += Read
                     Dim RunningTotal As Long = 0
                     If Not Budget.Add(Read, Limit, RunningTotal) Then Throw New IO.IOException(TooLargeMarker & $"实际接收字节超过本次下载上限（{Limit} 字节），已中止")
                     If ThisSource > Plan.PeakReceived Then Plan.PeakReceived = ThisSource
-                    If Limiter IsNot Nothing Then Limiter.Wait(Read)
+                    If Limiter IsNot Nothing Then Limiter.Wait(Read, Function() Ctx.Cancelled OrElse (Batch IsNot Nothing AndAlso Batch.IsCanceled(Target)))
                     Output.Write(Buffer, 0, Read)
                     Dim Denom As Long = If(Plan.DeclaredSize > 0, Plan.DeclaredSize, Plan.TotalKnown)
                     Dim Ratio As Double = 0
@@ -6617,6 +7248,8 @@ Public Class PluginHost
             End If
         End If
         Plan.LastProgressSignature = Signature
+        Plan.ProgressBytes = Bytes
+        If Plan.BatchPlans IsNot Nothing Then PluginDownloadManager.SyncPlanRecord(Plan.BatchPlans)
         EmitDownloadProgress(New PluginDownloadFileProgress With {
             .Url = Plan.Result.Url, .RelativePath = Plan.Result.RelativePath, .State = State,
             .BytesReceived = Bytes, .TotalBytes = Total, .Progress = Ratio})
@@ -7049,7 +7682,13 @@ Public Class PluginHost
     ''' 3.10.13：可带自定义请求头与请求方法；请求头只在 HeaderHost 上发送，跨主机跳转时自动去掉。
     ''' </summary>
     Private Function OpenHttp(Url As String, Optional OnRequest As Action(Of Net.HttpWebRequest) = Nothing, Optional TimeoutMs As Integer = 15000, Optional ReadTimeoutMs As Integer = 15000, Optional RequestOptions As PluginHttpOptions = Nothing, Optional HeaderHost As String = Nothing, Optional Notes As List(Of String) = Nothing) As Net.HttpWebResponse
+        Dim FinalUrl As String = Nothing
+        Return OpenHttpWithFinalUrl(Url, FinalUrl, OnRequest, TimeoutMs, ReadTimeoutMs, RequestOptions, HeaderHost, Notes)
+    End Function
+
+    Private Function OpenHttpWithFinalUrl(Url As String, ByRef FinalUrl As String, Optional OnRequest As Action(Of Net.HttpWebRequest) = Nothing, Optional TimeoutMs As Integer = 15000, Optional ReadTimeoutMs As Integer = 15000, Optional RequestOptions As PluginHttpOptions = Nothing, Optional HeaderHost As String = Nothing, Optional Notes As List(Of String) = Nothing) As Net.HttpWebResponse
         Dim Current = Url
+        FinalUrl = Current
         Dim Method As String = "GET"
         Dim Body As Byte() = Nothing
         Dim BodyType As String = Nothing
@@ -7103,6 +7742,7 @@ Public Class PluginHost
                 Response.Dispose()
                 If String.IsNullOrWhiteSpace(Location) Then Throw New IO.IOException("重定向响应缺少 Location：" & Current)
                 Current = New Uri(New Uri(Current), Location).AbsoluteUri
+                FinalUrl = Current
                 '303 一律改用 GET；301/302 收到 POST 也按浏览器习惯降级为 GET，请求体不重发
                 If Code = 303 OrElse ((Code = 301 OrElse Code = 302) AndAlso Method = "POST") Then
                     Method = "GET" : Body = Nothing : BodyType = Nothing
@@ -7158,6 +7798,114 @@ Public Class PluginHost
             For Each Note In Notes
                 Info.AddEvent(Note)
             Next
+        End Try
+    End Function
+
+    ''' <summary>API v12：发送 HTTP 请求并返回完整响应（状态码、响应头、最终 URL、响应体）。</summary>
+    ''' <remarks>需要 net 权限；沿用主机白名单（permissions.net.hosts）与重定向规则；响应体上限 8 MiB。</remarks>
+    Public Function HttpRequest(Url As String) As PluginHttpResponse
+        Return HttpRequest(Url, Nothing)
+    End Function
+
+    ''' <summary>API v12：发送 HTTP 请求并返回完整响应；Options 沿用 PluginHttpOptions（Method / Headers / Body / ContentType）。</summary>
+    Public Function HttpRequest(Url As String, Options As PluginHttpOptions) As PluginHttpResponse
+        If Not Info.HasPermission("net") Then Throw New UnauthorizedAccessException("插件 " & Info.DisplayName & " 没有 net 权限")
+        If String.IsNullOrWhiteSpace(Url) Then Throw New ArgumentException("无效的网址：" & Url, NameOf(Url))
+        Dim Opt = If(Options, New PluginHttpOptions())
+        Dim RequestOptions As New PluginHttpOptions With {
+            .Method = NormalizeHttpMethod(Opt.Method),
+            .Headers = NormalizePluginHeaders(Opt.Headers, "HttpRequest"),
+            .Body = Opt.Body,
+            .ContentType = Opt.ContentType
+        }
+        Dim Notes As New List(Of String)
+        Dim FinalUrl As String = Url
+        Try
+            Try
+                Using Response = OpenHttpWithFinalUrl(Url, FinalUrl, Nothing, 15000, 15000, RequestOptions, Nothing, Notes)
+                    Dim Result As New PluginHttpResponse With {
+                        .StatusCode = CInt(Response.StatusCode),
+                        .StatusDescription = If(Response.StatusDescription, ""),
+                        .ResponseUrl = FinalUrl
+                    }
+                    CopyPluginHttpHeaders(Response.Headers, Result.Headers)
+                    Result.Body = ReadPluginHttpBody(Response.GetResponseStream(), True)
+                    Result.Text = DecodePluginHttpBody(Result.Body, Result.Headers)
+                    Return Result
+                End Using
+            Catch ex As Net.WebException
+                Dim Response = TryCast(ex.Response, Net.HttpWebResponse)
+                If Response Is Nothing Then Throw
+                Using Response
+                    Dim Status As Integer = CInt(Response.StatusCode)
+                    If Status < 400 Then Throw
+                    Dim Result As New PluginHttpResponse With {
+                        .StatusCode = Status,
+                        .StatusDescription = If(Response.StatusDescription, ""),
+                        .ResponseUrl = FinalUrl
+                    }
+                    CopyPluginHttpHeaders(Response.Headers, Result.Headers)
+                    Result.Body = ReadPluginHttpBody(Response.GetResponseStream(), False)
+                    Result.Text = DecodePluginHttpBody(Result.Body, Result.Headers)
+                    Return Result
+                End Using
+            End Try
+        Finally
+            For Each Note As String In Notes
+                Info.AddEvent(Note)
+            Next
+        End Try
+    End Function
+
+    ''' <summary>把 WebHeaderCollection 复制为不区分大小写的字典（同名多值已由 .NET 合并）。</summary>
+    Private Shared Sub CopyPluginHttpHeaders(Source As Net.WebHeaderCollection, Target As Dictionary(Of String, String))
+        If Source Is Nothing OrElse Target Is Nothing Then Return
+        For Each Key As String In Source.AllKeys
+            If Key Is Nothing Then Continue For
+            Target(Key) = If(Source(Key), "")
+        Next
+    End Sub
+
+    ''' <summary>读取响应体字节。ThrowOnExceed=True 时超过 8 MiB 抛 IOException（2xx/3xx）；False 时截断到 8 MiB（4xx/5xx）。</summary>
+    Private Shared Function ReadPluginHttpBody(Stream As IO.Stream, ThrowOnExceed As Boolean) As Byte()
+        Const Limit As Long = 8L * 1024 * 1024
+        If Stream Is Nothing Then Return New Byte() {}
+        Dim Buffer(8191) As Byte
+        Using Reader As New IO.MemoryStream()
+            Dim Read As Integer = Stream.Read(Buffer, 0, Buffer.Length)
+            While Read > 0
+                If Reader.Length + Read > Limit Then
+                    If ThrowOnExceed Then Throw New IO.IOException("响应超过 8 MB 上限，已中止")
+                    Read = CInt(Limit - Reader.Length)
+                    If Read > 0 Then Reader.Write(Buffer, 0, Read)
+                    Exit While
+                End If
+                Reader.Write(Buffer, 0, Read)
+                Read = Stream.Read(Buffer, 0, Buffer.Length)
+            End While
+            Return Reader.ToArray()
+        End Using
+    End Function
+
+    ''' <summary>按 Content-Type 的 charset 解码响应体；缺省或非法时回退 UTF-8。</summary>
+    Private Shared Function DecodePluginHttpBody(Body As Byte(), Headers As Dictionary(Of String, String)) As String
+        If Body Is Nothing OrElse Body.Length = 0 Then Return ""
+        Dim ContentType As String = Nothing
+        Dim Charset As String = Nothing
+        If Headers IsNot Nothing Then Headers.TryGetValue("Content-Type", ContentType)
+        If Not String.IsNullOrEmpty(ContentType) Then
+            For Each Part As String In ContentType.Split(";"c)
+                Dim Trimmed As String = Part.Trim()
+                If Trimmed.StartsWith("charset=", StringComparison.OrdinalIgnoreCase) Then
+                    Charset = Trimmed.Substring(8).Trim().Trim(""""c)
+                End If
+            Next
+        End If
+        Try
+            Dim Codec As System.Text.Encoding = If(String.IsNullOrEmpty(Charset), System.Text.Encoding.UTF8, System.Text.Encoding.GetEncoding(Charset))
+            Return Codec.GetString(Body)
+        Catch
+            Return System.Text.Encoding.UTF8.GetString(Body)
         End Try
     End Function
 
@@ -7298,6 +8046,9 @@ Public Class PluginHost
 
     ''' <summary>API v5：事件总线，例如 Host.Events.On("页面切换", Sub(Name) Host.LogInfo("进入 " & Name) End Sub)。</summary>
     Public ReadOnly Events As New PluginEventBus()
+
+    ''' <summary>API v12：下载任务表（插件下载批次 + 启动器内建下载）。</summary>
+    Public ReadOnly Downloads As New PluginDownloadManager()
 
     ''' <summary>API v5：读取强类型设置（自动做类型转换，失败时用默认值）。</summary>
     Public Function GetSetting(Of T)(Key As String, DefaultValue As T) As T

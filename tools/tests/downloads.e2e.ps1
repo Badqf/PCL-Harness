@@ -8,7 +8,7 @@
       2. 把 tools\tests\download-probe 编成 DownloadProbe.dll，连同 plugin.json 一起装进
          一个全新的隔离启动器目录（<工作目录>\PCLHarness\Plugins\download-probe），
          并用 plugins.json 预置为「已启用」；
-      3. 启动真实的 PCL Harness.exe，等插件把 22 个场景跑完写进
+      3. 启动真实的 PCL Harness.exe，等插件把 36 个场景跑完写进
          <工作目录>\PCLHarness\Plugins\download-probe\data\report.json，逐条判定。
 
     隔离目录必须放在真实磁盘上：启动器在 Application.xaml.vb 里检查
@@ -62,6 +62,51 @@ function Step([string]$Text) { Write-Host ''; Write-Host ('==> ' + $Text) -Foreg
 function Good([string]$Text) { Write-Host ('    OK   ' + $Text) -ForegroundColor Green }
 function Bad([string]$Text) { Write-Host ('    FAIL ' + $Text) -ForegroundColor Red; $script:Failures.Add($Text) }
 function Info([string]$Text) { Write-Host ('         ' + $Text) -ForegroundColor DarkGray }
+
+# 解析测试服务器请求日志（既有格式：/path|range|status|bytes|m=METHOD，尾部可能带 abort / EX ...）。
+# 只用于交叉验证 /v12 端点真的被请求过，不依赖探针实现。
+function Get-ServerRequestLog {
+    $list = New-Object System.Collections.Generic.List[object]
+    if (-not (Test-Path -LiteralPath $serverLog)) { return $list.ToArray() }
+    foreach ($line in [IO.File]::ReadAllLines($serverLog)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $parts = $line.Split('|')
+        if ($parts.Length -lt 5) { continue }
+        $status = -1
+        $null = [int]::TryParse($parts[2], [ref]$status)
+        $bytes = [long]-1
+        $null = [long]::TryParse($parts[3], [ref]$bytes)
+        $method = ''
+        if ($parts[4] -match 'm=([A-Za-z]+)') { $method = $Matches[1].ToUpperInvariant() }
+        $tail = if ($parts.Length -gt 5) { ($parts[5..($parts.Length - 1)] -join '|') } else { '' }
+        $list.Add([pscustomobject]@{ Path = [string]$parts[0]; Status = [int]$status; Bytes = [long]$bytes; Method = $method; Tail = $tail })
+    }
+    return $list.ToArray()
+}
+
+# 内容生成公式与 README「为什么这么绕」第 7 条一致：
+# byte[i] = (i * 31 + Seed(token)) & 0xFF，Seed = FNV-1a 32 位哈希的最低字节。
+function Get-PatternSeed([string]$Token) {
+    [uint32]$hash = 2166136261
+    foreach ($b in [Text.Encoding]::UTF8.GetBytes($Token)) {
+        $hash = [uint32]($hash -bxor [uint32]$b)
+        $hash = [uint32](([uint64]$hash * 16777619) % 4294967296)
+    }
+    return [int]($hash -band 0xFF)
+}
+
+# 校验落盘文件的长度与逐字节内容（不做基线文件比对）。
+function Test-PatternFile([string]$Path, [int]$Size, [string]$Token) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $fi = Get-Item -LiteralPath $Path
+    if ($fi.Length -ne $Size) { return $false }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $seed = Get-PatternSeed $Token
+    for ($i = 0; $i -lt $bytes.Length; $i++) {
+        if ($bytes[$i] -ne (($i * 31 + $seed) -band 0xFF)) { return $false }
+    }
+    return $true
+}
 
 function Wait-Http([string]$Url, [int]$Seconds) {
     $deadline = (Get-Date).AddSeconds($Seconds)
@@ -284,9 +329,114 @@ try {
             'headers-download-denied', 'header-host-scope', 'http-post-body', 'http-head',
             'http-method-reject',
             'base-datafolder-ok', 'base-datafolder-escape', 'base-absolute-ok', 'base-absolute-denied',
-            'modpack-inspect', 'remote-modpack', 'task-callback', 'modpack-target', 'modpack-quilt')
+            'modpack-inspect', 'remote-modpack', 'task-callback', 'modpack-target', 'modpack-quilt',
+            'http-response', 'download-observe', 'event-order')
+        # API v12：每个期望场景必须恰好出现一次，且 pass（或 ok）严格为 True——
+        # 不再只检查「名字存在」（场景存在但失败时上面已记 Bad，这里再做显式判定并抓重复/缺字段）。
         foreach ($name in $expected) {
-            if (-not ($cases | Where-Object { $_.name -eq $name })) { Bad "缺少场景：$name" }
+            $found = @($cases | Where-Object { $_.name -eq $name })
+            if ($found.Count -eq 0) { Bad "缺少场景：$name"; continue }
+            if ($found.Count -gt 1) { Bad "场景重复登记 $($found.Count) 次：$name" }
+            $c = $found[0]
+            $passProp = $c.PSObject.Properties['pass']
+            $okProp = $c.PSObject.Properties['ok']
+            $verdictProp = if ($null -ne $passProp) { $passProp } else { $okProp }
+            if ($null -eq $verdictProp) {
+                Bad "场景缺少通过判定字段（pass/ok）：$name"
+            } elseif (-not (($verdictProp.Value -is [bool]) -and ($verdictProp.Value -eq $true))) {
+                Bad "场景判定不为 True（$($verdictProp.Name)=$($verdictProp.Value)）：$name"
+            }
+            if ($null -ne $okProp -and -not (($okProp.Value -is [bool]) -and ($okProp.Value -eq $true))) {
+                Bad "场景 ok 不为 True：$name"
+            }
+        }
+
+        # 契约 §4.3–4.5 独立核对：report.json 的 pass 只是探针自述；
+        # 这里再用测试服务器请求日志与落盘文件交叉验证关键路径确实被真实执行（不读探针/服务器实现）。
+        Step '交叉验证 API v12 新场景'
+        $log = @(Get-ServerRequestLog)
+        if ($log.Count -eq 0) {
+            Bad "测试服务器请求日志为空或不可读，无法交叉核对 /v12 端点：$serverLog"
+        } else {
+            Info "服务器请求日志共 $($log.Count) 条"
+
+            # ---- http-response（契约 §4.3）----
+            $text64Get = @($log | Where-Object { $_.Path -match '^/v12/text/[^/]+/64$' -and $_.Method -eq 'GET' -and $_.Status -eq 200 })
+            if ($text64Get.Count -ge 1) { Good 'http-response：GET /v12/text/*/64 → 200（正常文本响应）' }
+            else { Bad 'http-response：日志中没有成功的 GET /v12/text/*/64（正常 200 路径未真实请求）' }
+
+            $text64Head = @($log | Where-Object { $_.Path -match '^/v12/text/[^/]+/64$' -and $_.Method -eq 'HEAD' -and $_.Status -eq 200 })
+            if ($text64Head.Count -ge 1) { Good 'http-response：HEAD /v12/text/*/64 → 200（HEAD 无响应体边界）' }
+            else { Bad 'http-response：日志中没有成功的 HEAD /v12/text/*/64（HEAD 边界未执行）' }
+
+            $text32Get = @($log | Where-Object { $_.Path -match '^/v12/text/[^/]+/32$' -and $_.Method -eq 'GET' -and $_.Status -eq 200 })
+            if ($text32Get.Count -ge 1) { Good 'http-response：GET /v12/text/*/32 → 200（HttpGetString 兼容回归）' }
+            else { Bad 'http-response：日志中没有成功的 GET /v12/text/*/32（HttpGetString 兼容回归未执行）' }
+
+            $echoPost = @($log | Where-Object { $_.Path -match '^/v12/echo/[^/]+$' -and $_.Method -eq 'POST' -and $_.Status -eq 200 })
+            if ($echoPost.Count -ge 1) { Good 'http-response：POST /v12/echo/* → 200（自定义方法/请求头/请求体）' }
+            else { Bad 'http-response：日志中没有成功的 POST /v12/echo/*（自定义方法/请求体未执行）' }
+
+            $status404 = @($log | Where-Object { $_.Path -eq '/v12/status/404' -and $_.Status -eq 404 })
+            if ($status404.Count -ge 1) { Good 'http-response：/v12/status/404 → 404（4xx 不抛异常路径）' }
+            else { Bad 'http-response：日志中没有 /v12/status/404 的 404 响应（404 边界未执行）' }
+
+            $redirSame = @($log | Where-Object { $_.Path -match '^/v12/redir-same/[^/]+$' -and $_.Status -eq 302 })
+            $redirOther = @($log | Where-Object { $_.Path -match '^/v12/redir-other/[^/]+$' -and $_.Status -eq 302 })
+            $echoGet = @($log | Where-Object { $_.Path -match '^/v12/echo/[^/]+$' -and $_.Method -eq 'GET' -and $_.Status -eq 200 })
+            if ($redirSame.Count -ge 1) { Good 'http-response：/v12/redir-same/* → 302（同主机重定向）' }
+            else { Bad 'http-response：日志中没有 /v12/redir-same/* 的 302（同主机重定向未执行）' }
+            if ($redirOther.Count -ge 1) { Good 'http-response：/v12/redir-other/* → 302（跨主机重定向）' }
+            else { Bad 'http-response：日志中没有 /v12/redir-other/* 的 302（跨主机重定向未执行）' }
+            if ($echoGet.Count -ge 2) { Good 'http-response：两次重定向后均跟随到 /v12/echo/*（GET 200）' }
+            else { Bad "http-response：重定向后的 GET /v12/echo/* 200 只有 $($echoGet.Count) 次，期望至少 2 次（同主机 + 跨主机）" }
+
+            $loop = @($log | Where-Object { $_.Path -match '^/v12/loop/[^/]+$' })
+            $loop302 = @($loop | Where-Object { $_.Status -eq 302 })
+            # 契约只规定 5 跳上限与错误文案；不同实现可能是「5 次请求」或「初始请求 + 5 次跟随 = 6 次」，
+            # 这里只验证确实循环了 5~6 次且全部是 302（避免过拟合实现细节造成误报）。
+            if ($loop.Count -ge 5 -and $loop.Count -le 6 -and $loop302.Count -eq $loop.Count) { Good "http-response：/v12/loop/* 请求 $($loop.Count) 次均为 302（到达 5 跳上限）" }
+            else { Bad "http-response：/v12/loop/* 请求 $($loop.Count) 次（其中 302 为 $($loop302.Count) 次），期望 5~6 次且全为 302" }
+
+            $bigbody = @($log | Where-Object { $_.Path -eq '/v12/bigbody/8388609' })
+            if ($bigbody.Count -ge 1) { Good 'http-response：/v12/bigbody/8388609 已请求（8 MiB + 1 超限路径）' }
+            else { Bad 'http-response：日志中没有 /v12/bigbody/8388609（8 MiB + 1 超限未真实请求）' }
+
+            # ---- download-observe（契约 §4.4）----
+            $bytes256 = @($log | Where-Object { $_.Path -match '^/v12/bytes/[^/]+/256$' -and $_.Method -eq 'GET' -and $_.Status -eq 200 })
+            $bytes128 = @($log | Where-Object { $_.Path -match '^/v12/bytes/[^/]+/128$' -and $_.Method -eq 'GET' -and $_.Status -eq 200 })
+            if ($bytes256.Count -ge 1) { Good 'download-observe：GET /v12/bytes/*/256 → 200（顺序下载任务源）' }
+            else { Bad 'download-observe：日志中没有成功的 GET /v12/bytes/*/256（顺序下载路径未真实请求）' }
+            if ($bytes128.Count -ge 1) { Good 'download-observe：GET /v12/bytes/*/128 → 200（旧路径下载源）' }
+            else { Bad 'download-observe：日志中没有成功的 GET /v12/bytes/*/128（旧路径下载未真实请求）' }
+
+            $obsDir = Join-Path $pluginDst 'data\download-observe'
+            $dataOk = $false
+            $dataDetail = ''
+            if (Test-Path -LiteralPath $obsDir) {
+                foreach ($f in @(Get-ChildItem -LiteralPath $obsDir -File -Filter '*.bin' -ErrorAction SilentlyContinue)) {
+                    if ($f.Name.EndsWith('-legacy.bin', [StringComparison]::OrdinalIgnoreCase)) { continue }
+                    $tok = [IO.Path]::GetFileNameWithoutExtension($f.Name)
+                    if (Test-PatternFile $f.FullName 256 $tok) { $dataOk = $true; $dataDetail = $f.Name; break }
+                }
+            }
+            if ($dataOk) { Good "download-observe：DataFolder 落盘 $dataDetail（256 字节且内容符合 Pattern，Completed）" }
+            else { Bad "download-observe：$obsDir 下没有 256 字节且内容匹配 Pattern 的 .bin（Base=DataFolder 顺序下载未落盘或字节不符）" }
+
+            $legacyDir = Join-Path $instanceDir 'download-observe'
+            $legacyOk = $false
+            $legacyDetail = ''
+            if (Test-Path -LiteralPath $legacyDir) {
+                foreach ($f in @(Get-ChildItem -LiteralPath $legacyDir -File -Filter '*-legacy.bin' -ErrorAction SilentlyContinue)) {
+                    $tok = $f.Name.Substring(0, $f.Name.Length - '-legacy.bin'.Length)
+                    if (Test-PatternFile $f.FullName 128 $tok) { $legacyOk = $true; $legacyDetail = $f.Name; break }
+                }
+            }
+            if ($legacyOk) { Good "download-observe：Instance 落盘 $legacyDetail（128 字节且内容符合 Pattern，旧路径完成）" }
+            else { Bad "download-observe：$legacyDir 下没有 128 字节且内容匹配 Pattern 的 *-legacy.bin（Base=Instance 旧路径下载未落盘或字节不符）" }
+
+            # event-order（契约 §4.5）不发 HTTP 请求，事件线程名/EventId 严格递增/UTC/FIFO 由探针在场景内逐条 Check，
+            # e2e 侧由上面的场景 pass/ok 判定与 report.json 记录把关。
         }
         try {
             $stats = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/_stats" -UseBasicParsing -TimeoutSec 5

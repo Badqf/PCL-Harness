@@ -40,15 +40,15 @@
 
 | 优先级 | 能力 | 说明 / 影响 |
 | --- | --- | --- |
-| A1 | **HTTP 响应层**（未实现） | 新增 `PluginHost.HttpRequest`，返回状态码、响应头与跟随重定向后的最终 URL；用于条件请求、`Retry-After`/限速头、区分 304 与正文缺失。与 B1 同版发布（目标 3.13.0 / API v12） |
-| B1 | **下载可观测性**（未实现） | 宿主侧任务表：`Host.Downloads.List` / `Get(id)` / `Cancel(id)`，返回来源（插件或启动器内建）、目标、已收字节、状态；`下载开始` / `下载完成` 载荷补全任务 id、总字节、耗时、失败原因，旧签名保留一个版本 |
-| S1 | 统计：下载进度事件（未实现） | 在 B1 基础上加节流的 `下载进度`（每任务 ≤2 次/秒），统计插件可算实时速率、累计流量 |
+| A1 | **HTTP 响应层**（3.13.0 已实现，API v12） | `Host.HttpRequest(Url)` / `HttpRequest(Url, Options)` 返回 `PluginHttpResponse`（`StatusCode` / `StatusDescription` / `ResponseUrl` / `Headers` / `Body` / `Text`）：需要 `net` 权限并沿用 `net.hosts` 白名单，最多 5 跳重定向、跨主机丢弃自定义请求头、响应体上限 8 MiB，4xx/5xx 照常返回对象不抛异常；`HttpGetString` / `HttpDownload` / `HttpDownloadResult` 语义不变 |
+| B1 | **下载可观测性**（3.13.0 已实现，API v12） | `Host.Downloads.List()` / `[Get](id)` / `Cancel(id)` 返回 `PluginDownloadTaskInfo` 快照（来源 `PluginDownloadSource`、状态 `PluginDownloadState`、名称、已收/总字节、起止时间、错误与发起插件），最多保留 500 条；`下载开始` / `下载完成` 载荷补全 `taskId` / `source` / `name` / 字节 / 错误（旧参数与旧签名处理器保留），新增节流的 `下载进度` 事件。内建下载只跟踪顶层任务、不统计字节、不可取消 |
+| S1 | 统计：下载速率与流量汇总（未实现） | 节流的 `下载进度` 事件（每任务 ≥500 毫秒一次，终态必发）已作为 B1 的一部分在 3.13.0 交付；统计插件据此计算实时速率与累计流量属于插件侧功能，不在启动器内实现 |
 | S2 | 统计：实例快照（未实现） | `Host.Instances.List` 只读返回全部实例：MC 版本、加载器与版本、mod/资源包/光影数量、目录占用、最后游玩时间；单实例详情补 Java 版本 |
 | S3 | 统计：游玩会话闭环（未实现） | `游戏退出` 事件补 `DurationMs`、`Crashed`、`CrashReportPath`；`游戏启动后` 带实际启动时间戳，两者配对即一次会话 |
 | S4 | 统计：页面事件结构化（未实现） | `页面切换` 保留 `(page, subType)` 的同时提供 `pageName` / `title` 只读属性，便于统计各页面访问量 |
-| S5 | 统计：时间与顺序保证（未实现） | 事件带 `EventId`、单调 `Sequence` 与 UTC 时间戳；统一后台队列投递，单个插件处理超时不影响启动器与其它插件 |
+| S5 | 统计：时间与顺序保证（3.13.0 已实现，API v12） | 新增 `PluginEventEnvelope`（全局递增 `EventId`、`EventName`、UTC `TimeUtc`、`Args`）与 `Host.Events.OnEnvelope(EventName, Handler, Priority, OnlyOnce)`；宿主事件统一经后台单线程 `PCL-PluginEvents` 按 FIFO 投递，单个插件处理慢或出错不影响启动器与其它插件；旧式 `On` 处理器与插件自有 `Emit` 的语义保持兼容 |
 
-排序理由：A1、B1 是宿主已有能力的对外投影（`OpenHttp` 已处理请求回调、`PluginTaskHandle` 已有取消与进度），风险低、对第三方插件收益直接；S1–S3 是统计类插件当前最缺的三块数据（下载流量、实例清单、游玩时长），可随 B1 之后的下一版落地；S4、S5 属细节完善，最后做。此前 P2 的四项已在 3.10.7–3.10.15 落地，P3 的四项在 3.11.0 落地。
+排序理由：A1、B1 是宿主已有能力的对外投影（`OpenHttp` 已处理请求回调、`PluginTaskHandle` 已有取消与进度），风险低、对第三方插件收益直接；S1–S3 是统计类插件当前最缺的三块数据（下载流量、实例清单、游玩时长），可随 B1 之后的下一版落地；S4、S5 属细节完善，最后做。此前 P2 的四项已在 3.10.7–3.10.15 落地，P3 的四项在 3.11.0 落地。其中 A1、B1、S5 已在 3.13.0（API v12）实现；S1 中依赖 B1 的节流 `下载进度` 事件也已作为 B1 的一部分随 3.13.0 交付，剩余 S2–S4 待后续版本。
 
 已从计划移出（已完成，保留记录）：
 
@@ -64,3 +64,6 @@
 - P3 安装到已有实例 / 整合包升级 —— 3.11.0 实现：`PluginModpackOptions.TargetInstance` 指向一个已存在的实例，安装结果写进那个目录而不是新建；`PluginModpackResult.Conflicts` 列出被覆盖的实例内相对路径（只算装之前就存在、装之后长度或时间变了的文件），同名文件保留新内容并逐条报告，安装失败不会删除原实例。
 - P3 Quilt 整合包安装 —— 3.11.0 实现：`ModLoaders` 增加 `Quilt`（位 8），安装引擎从 `https://meta.quiltmc.org/v3/versions/loader/<MC>/<版本>/profile/json` 取官方加载器 profile（与 Fabric 同构，支持库按 profile 统一补全），Modrinth 依赖 `quilt-loader`、CurseForge 加载器 id `quilt-…`、MCBBS addons 的 `quilt` 三条路径都能落成 Quilt 实例；不再提示「PCL 不支持安装 Quilt 整合包」。Quilt Meta 没有 bmclapi 镜像，只走官方源。
 - P4 `PluginModpackInfo.Format` / `Loader` 注释与实际值统一 —— `Format` 取 `curseforge` / `modrinth` / `hmcl` / `mmc` / `mcbbs` / `launcher` / `archive`，`Loader` 取 `forge` / `fabric` / `quilt` 或空（NeoForge 归入 `forge`），均是小写标识；`v3.9.9`（API v9 引入 `PluginModpackInfo`）起 `Format` 就是这套小写值，现在注释与实现一致，无剩余待办。
+- A1 HTTP 响应层 —— 3.13.0 实现（API v12）：`Host.HttpRequest(Url)` / `HttpRequest(Url, Options)` 返回 `PluginHttpResponse`（`StatusCode` / `StatusDescription` / `ResponseUrl` / `Headers` / `Body` / `Text`），POST 支持 `PluginHttpOptions` 的请求头与请求体；权限复用 `net`，沿用 `net.hosts` 白名单并每跳重定向重新校验，最多 5 跳，跨主机丢弃自定义请求头，响应体上限 8 MiB（4xx/5xx 截断不抛异常）；`HttpGetString` / `HttpDownload` / `HttpDownloadResult` 与 `PluginHttpOptions` 语义不变。
+- B1 下载可观测性 —— 3.13.0 实现（API v12）：`Host.Downloads`（`List()` / `[Get](id)` / `Cancel(id)`）提供所有插件共享的下载任务表，任务以 `PluginDownloadTaskInfo` 快照返回（插件下载 `dl-N` / 启动器内建 `launcher-N`，最多 500 条，先按开始时间排序）；`下载开始` 扩为 4 参数、`下载完成` 扩为 8 参数（旧参数顺序不变，只声明旧签名的处理器继续可用）；新增 `下载进度` 事件（同一任务 ≥500 毫秒一次，终态必发，仅插件下载任务）。内建下载只跟踪顶层任务、不统计字节、不可取消；S1 中依赖 B1 的节流下载进度事件即由本项交付。
+- S5 事件时间与顺序 —— 3.13.0 实现（API v12）：新增 `PluginEventEnvelope`（全局递增 `EventId`、`EventName`、UTC `TimeUtc`、`Args`）与 `Host.Events.OnEnvelope`（支持优先级与一次性订阅）；宿主事件统一由后台单线程 `PCL-PluginEvents` 按 FIFO 投递，不再占用触发线程 / UI 线程；旧式 `On` 处理器按声明参数个数收到前缀参数继续工作，插件自有 `Emit` 仍同步执行、`EmitAsync` 仍不保序。

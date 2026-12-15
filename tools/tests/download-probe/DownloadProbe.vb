@@ -93,6 +93,9 @@ Public Class DownloadProbePlugin
         Guard("task-callback", AddressOf CaseTaskCallback)
         Guard("modpack-target", AddressOf CaseTargetInstance)
         Guard("modpack-quilt", AddressOf CaseModpackQuilt)
+        Guard("http-response", AddressOf CaseHttpResponse)
+        Guard("download-observe", AddressOf CaseDownloadObserve)
+        Guard("event-order", AddressOf CaseEventOrder)
         Dim MmcPack = Environment.GetEnvironmentVariable("PCL_PROBE_MMC_PACK")
         If Not String.IsNullOrEmpty(MmcPack) Then Guard("modpack-mmc", Sub() CaseModpackMMC(MmcPack))
         Catch ex As Exception
@@ -648,6 +651,1009 @@ Public Class DownloadProbePlugin
             Message = "异常类型不对：" & ex.GetType().Name
         End Try
         Check("modpack-target", Message.Contains("实例不存在"), "message=" & If(Message = "", "(没有抛异常)", Message))
+    End Sub
+
+    ' ---------- API v12 共享辅助 ----------
+
+    Private Shared Function HeaderText(Headers As Dictionary(Of String, String), Key As String) As String
+        If Headers Is Nothing Then Return Nothing
+        For Each Pair As KeyValuePair(Of String, String) In Headers
+            If String.Equals(Pair.Key, Key, StringComparison.OrdinalIgnoreCase) Then Return Pair.Value
+        Next
+        Return Nothing
+    End Function
+
+    Private Shared Function WaitUntil(Condition As Func(Of Boolean), TimeoutMs As Integer) As Boolean
+        Dim Deadline As DateTime = DateTime.UtcNow.AddMilliseconds(TimeoutMs)
+        While True
+            Try
+                If Condition() Then Return True
+            Catch
+            End Try
+            If DateTime.UtcNow >= Deadline Then Return False
+            System.Threading.Thread.Sleep(25)
+        End While
+    End Function
+
+    Private Shared Function SameSequence(Left As List(Of String), Right As List(Of String)) As Boolean
+        If Left Is Nothing OrElse Right Is Nothing Then Return False
+        If Left.Count <> Right.Count Then Return False
+        For I As Integer = 0 To Left.Count - 1
+            If Not String.Equals(Left(I), Right(I), StringComparison.Ordinal) Then Return False
+        Next
+        Return True
+    End Function
+
+    ' ---------- API v12：http-response ----------
+
+    ''' <summary>API v12：Host.HttpRequest（http-response）。</summary>
+    Private Sub CaseHttpResponse()
+        Dim Fails As New List(Of String)()
+        Dim Token As String = "resp-" & Guid.NewGuid().ToString("N").Substring(0, 8)
+        Dim TextUrl As String = BaseUrl & "/v12/text/" & Token & "/64"
+
+        ' 1）200：状态码、原因、最终地址、响应头、正文与 Text
+        Try
+            Dim R = HostRef.HttpRequest(TextUrl)
+            If R.StatusCode <> 200 Then Fails.Add("1 StatusCode=" & R.StatusCode.ToString())
+            If String.IsNullOrEmpty(R.StatusDescription) Then Fails.Add("1 StatusDescription 为空")
+            If Not String.Equals(R.ResponseUrl, TextUrl, StringComparison.OrdinalIgnoreCase) Then Fails.Add("1 ResponseUrl=" & R.ResponseUrl)
+            Dim CT As String = HeaderText(R.Headers, "Content-Type")
+            If CT Is Nothing OrElse CT.IndexOf("text/plain", StringComparison.OrdinalIgnoreCase) < 0 Then Fails.Add("1 Content-Type=" & If(CT, "<无>"))
+            Dim CL As String = HeaderText(R.Headers, "Content-Length")
+            If CL <> "64" Then Fails.Add("1 Content-Length=" & If(CL, "<无>"))
+            Dim BodyLen As Integer = If(R.Body Is Nothing, -1, R.Body.Length)
+            If BodyLen <> 64 Then Fails.Add("1 Body.Length=" & BodyLen.ToString())
+            Dim Expect As String = Encoding.UTF8.GetString(Pattern(64, Token))
+            Dim GotText As String = If(R.Text, "")
+            If Not String.Equals(GotText, Expect, StringComparison.Ordinal) Then Fails.Add("1 Text 不符 len=" & GotText.Length.ToString())
+        Catch ex As Exception
+            Fails.Add("1 异常 " & ex.GetType().Name & "：" & ex.Message)
+        End Try
+
+        ' 2）POST 自定义方法与请求体
+        Try
+            Dim Opt As New PluginHttpOptions With {
+                .Method = "POST",
+                .Body = "probe=1",
+                .Headers = Header("X-Probe", "yes")
+            }
+            Dim R = HostRef.HttpRequest(BaseUrl & "/v12/echo/" & Token, Opt)
+            If R.StatusCode <> 200 Then Fails.Add("2 StatusCode=" & R.StatusCode.ToString())
+            Dim Seen As String = If(R.Text, "")
+            Dim Need As String() = {"token=" & Token, "method=POST", "xprobe=yes", "body=probe=1"}
+            For Each Part As String In Need
+                If Seen.IndexOf(Part, StringComparison.Ordinal) < 0 Then Fails.Add("2 Text 缺少 " & Part & "（" & Seen & "）")
+            Next
+        Catch ex As Exception
+            Fails.Add("2 异常 " & ex.GetType().Name & "：" & ex.Message)
+        End Try
+
+        ' 3）404 返回响应对象而非异常
+        Try
+            Dim R = HostRef.HttpRequest(BaseUrl & "/v12/status/404")
+            If R.StatusCode <> 404 Then Fails.Add("3 StatusCode=" & R.StatusCode.ToString())
+            If R.Body Is Nothing Then Fails.Add("3 Body 为 Nothing")
+            If String.IsNullOrEmpty(R.ResponseUrl) Then Fails.Add("3 ResponseUrl 为空")
+            If R.Text Is Nothing OrElse R.Text.IndexOf("status-404", StringComparison.Ordinal) < 0 Then Fails.Add("3 Text=" & If(R.Text, "<Nothing>"))
+        Catch ex As Exception
+            Fails.Add("3 抛出了异常 " & ex.GetType().Name & "：" & ex.Message)
+        End Try
+
+        ' 4）同主机重定向：自定义头保留
+        Try
+            Dim R = HostRef.HttpRequest(BaseUrl & "/v12/redir-same/" & Token, New PluginHttpOptions With {.Headers = Header("X-Probe", "yes")})
+            If R.StatusCode <> 200 Then Fails.Add("4 StatusCode=" & R.StatusCode.ToString())
+            Dim ExpectUrl As String = BaseUrl & "/v12/echo/" & Token
+            If Not String.Equals(R.ResponseUrl, ExpectUrl, StringComparison.OrdinalIgnoreCase) Then Fails.Add("4 ResponseUrl=" & R.ResponseUrl)
+            If R.Text Is Nothing OrElse R.Text.IndexOf("xprobe=yes;", StringComparison.Ordinal) < 0 Then Fails.Add("4 Text=" & If(R.Text, "<Nothing>"))
+        Catch ex As Exception
+            Fails.Add("4 异常 " & ex.GetType().Name & "：" & ex.Message)
+        End Try
+
+        ' 5）跨主机重定向：自定义头必须去掉
+        Try
+            Dim R = HostRef.HttpRequest(BaseUrl & "/v12/redir-other/" & Token, New PluginHttpOptions With {.Headers = Header("X-Probe", "yes")})
+            If R.StatusCode <> 200 Then Fails.Add("5 StatusCode=" & R.StatusCode.ToString())
+            Dim ExpectUrl As String = "http://localhost:18760/v12/echo/" & Token
+            If Not String.Equals(R.ResponseUrl, ExpectUrl, StringComparison.OrdinalIgnoreCase) Then Fails.Add("5 ResponseUrl=" & R.ResponseUrl)
+            Dim Seen As String = If(R.Text, "")
+            If Seen.IndexOf("xprobe=;", StringComparison.Ordinal) < 0 Then Fails.Add("5 未去掉 X-Probe：" & Seen)
+            If Seen.IndexOf("xprobe=yes", StringComparison.Ordinal) >= 0 Then Fails.Add("5 仍带了 X-Probe：" & Seen)
+        Catch ex As Exception
+            Fails.Add("5 异常 " & ex.GetType().Name & "：" & ex.Message)
+        End Try
+
+        ' 6）重定向次数超限
+        Try
+            HostRef.HttpRequest(BaseUrl & "/v12/loop/" & Token)
+            Fails.Add("6 未抛出异常")
+        Catch ex As IO.IOException
+            If ex.Message.IndexOf("重定向次数过多", StringComparison.Ordinal) < 0 Then Fails.Add("6 消息=" & ex.Message)
+        Catch ex As Exception
+            Fails.Add("6 异常类型=" & ex.GetType().Name & "：" & ex.Message)
+        End Try
+
+        ' 7）响应体超限
+        Try
+            HostRef.HttpRequest(BaseUrl & "/v12/bigbody/8388609")
+            Fails.Add("7 未抛出异常")
+        Catch ex As IO.IOException
+            If ex.Message.IndexOf("响应超过 8 MB 上限", StringComparison.Ordinal) < 0 Then Fails.Add("7 消息=" & ex.Message)
+        Catch ex As Exception
+            Fails.Add("7 异常类型=" & ex.GetType().Name & "：" & ex.Message)
+        End Try
+
+        ' 8）HEAD：body 为空
+        Try
+            Dim R = HostRef.HttpRequest(TextUrl, New PluginHttpOptions With {.Method = "HEAD"})
+            If R.StatusCode <> 200 Then Fails.Add("8 StatusCode=" & R.StatusCode.ToString())
+            Dim HeadLen As Integer = If(R.Body Is Nothing, -1, R.Body.Length)
+            If HeadLen <> 0 Then Fails.Add("8 Body.Length=" & HeadLen.ToString())
+            If Not String.IsNullOrEmpty(R.Text) Then Fails.Add("8 Text 非空：" & R.Text)
+        Catch ex As Exception
+            Fails.Add("8 异常 " & ex.GetType().Name & "：" & ex.Message)
+        End Try
+
+        ' 9）HttpGetString 兼容
+        Try
+            Dim S As String = HostRef.HttpGetString(BaseUrl & "/v12/text/" & Token & "/32")
+            Dim Expect As String = Encoding.UTF8.GetString(Pattern(32, Token))
+            If Not String.Equals(If(S, ""), Expect, StringComparison.Ordinal) Then Fails.Add("9 HttpGetString 不符 len=" & If(S, "").Length.ToString())
+        Catch ex As Exception
+            Fails.Add("9 异常 " & ex.GetType().Name & "：" & ex.Message)
+        End Try
+
+        ' 10）白名单外主机仍被拒绝
+        Try
+            HostRef.HttpRequest("http://127.0.0.2:18760/v12/text/" & Token & "/4")
+            Fails.Add("10 未抛出异常")
+        Catch ex As UnauthorizedAccessException
+            ' 符合预期
+        Catch ex As Exception
+            Fails.Add("10 异常类型=" & ex.GetType().Name & "：" & ex.Message)
+        End Try
+
+        If Fails.Count = 0 Then
+            Check("http-response", True, "10 项全部通过（200/POST/404/重定向/上限/HEAD/HttpGetString/白名单）")
+        Else
+            Check("http-response", False, "失败 " & Fails.Count.ToString() & " 项：" & String.Join("；", Fails.ToArray()))
+        End If
+    End Sub
+
+    ' ---------- API v12：download-observe ----------
+
+    ''' <summary>API v12：Host.Downloads 任务观察与取消（download-observe）。</summary>
+    Private Sub CaseDownloadObserve()
+        Dim Fails As New List(Of String)()
+        Dim Token As String = "obs-" & Guid.NewGuid().ToString("N").Substring(0, 8)
+        Const ExpectedTitle As String = "插件下载：1 个文件"
+
+        ' 进度事件从最开头就订阅，才能捕获取消任务的 Canceled 事件
+        Dim ProgressLock As New Object()
+        Dim ProgressEvents As New List(Of String())()
+        Dim HProgress As Action(Of String, String, Long, Long, String) = Sub(TaskId As String, TaskName As String, Bytes As Long, Total As Long, StateText As String)
+            SyncLock ProgressLock
+                ProgressEvents.Add(New String() {If(TaskId, ""), If(TaskName, ""), Bytes.ToString(), Total.ToString(), If(StateText, "")})
+            End SyncLock
+        End Sub
+        Try
+            HostRef.Events.[On]("下载进度", HProgress)
+        Catch ex As Exception
+            Fails.Add("订阅下载进度失败 " & ex.GetType().Name & "：" & ex.Message)
+        End Try
+
+        ' A）任务表基础
+        Try
+            If HostRef.Downloads Is Nothing Then
+                Fails.Add("A Downloads 为 Nothing")
+            Else
+                If HostRef.Downloads.List() Is Nothing Then Fails.Add("A List() 为 Nothing")
+                If HostRef.Downloads.[Get]("not-exist-id-xyz") IsNot Nothing Then Fails.Add("A 不存在的 Id 应返回 Nothing")
+                If HostRef.Downloads.Cancel("not-exist-id-xyz") Then Fails.Add("A 取消不存在的任务应返回 False")
+                If HostRef.Downloads.Cancel("") Then Fails.Add("A 取消空 Id 应返回 False")
+            End If
+        Catch ex As Exception
+            Fails.Add("A 异常 " & ex.GetType().Name & "：" & ex.Message)
+        End Try
+
+        ' B）顺序下载写入插件数据目录：任务记录、终态、快照隔离
+        Dim TaskIdB As String = ""
+        Dim BeforeIdsB As New HashSet(Of String)()
+        Try
+            Dim ListB0 = HostRef.Downloads.List()
+            If ListB0 IsNot Nothing Then
+                For Each EntryB0 In ListB0
+                    BeforeIdsB.Add(EntryB0.Id)
+                Next
+            End If
+            Dim Bytes256 As Byte() = Pattern(256, Token)
+            Dim RelB As String = "download-observe/" & Token & ".bin"
+            Dim ItemB As PluginDownloadRequest = Req(BaseUrl & "/v12/bytes/" & Token & "/256", RelB, Sha1Hex(Bytes256), 256)
+            ItemB.Base = PluginDownloadBase.DataFolder
+            Dim OptB As New PluginDownloadOptions With {.Headers = Header("X-Obs", "1")}
+            Dim ResB As List(Of PluginDownloadItemResult) = Batch(One(ItemB), OptB)
+            Dim GotB As PluginDownloadItemResult = Find(ResB, RelB)
+            If GotB Is Nothing Then
+                Fails.Add("B 未返回结果（" & If(ResB Is Nothing, "Nothing", ResB.Count.ToString() & " 条") & "）")
+            ElseIf GotB.Status <> "Ok" Then
+                Fails.Add("B 结果=" & Desc(GotB))
+            End If
+            Dim RecB As PluginDownloadTaskInfo = Nothing
+            Dim FoundB As Boolean = WaitUntil(Function()
+                Dim Items = HostRef.Downloads.List()
+                If Items Is Nothing Then Return False
+                For Each Entry In Items
+                    If Not BeforeIdsB.Contains(Entry.Id) AndAlso Entry.Source = PluginDownloadSource.Plugin AndAlso Entry.PluginId = "download-probe" AndAlso String.Equals(Entry.Name, ExpectedTitle, StringComparison.Ordinal) AndAlso Entry.State = PluginDownloadState.Completed Then
+                        RecB = Entry
+                        Return True
+                    End If
+                Next
+                Return False
+            End Function, 5000)
+            If Not FoundB OrElse RecB Is Nothing Then
+                Fails.Add("B 任务表里没有 Completed 的插件记录")
+            Else
+                TaskIdB = RecB.Id
+                If Not RecB.Id.StartsWith("dl-", StringComparison.Ordinal) Then Fails.Add("B Id 不以 dl- 开头：" & RecB.Id)
+                If RecB.Source <> PluginDownloadSource.Plugin Then Fails.Add("B Source=" & RecB.Source.ToString())
+                If RecB.PluginId <> "download-probe" Then Fails.Add("B PluginId=" & RecB.PluginId)
+                If Not String.Equals(RecB.Name, ExpectedTitle, StringComparison.Ordinal) Then Fails.Add("B Name=" & RecB.Name)
+                If RecB.State <> PluginDownloadState.Completed Then Fails.Add("B State=" & RecB.State.ToString())
+                If RecB.BytesReceived <> 256 Then Fails.Add("B BytesReceived=" & RecB.BytesReceived.ToString())
+                If RecB.TotalBytes < 256 Then Fails.Add("B TotalBytes=" & RecB.TotalBytes.ToString())
+                If RecB.StartTime.Kind <> DateTimeKind.Utc Then Fails.Add("B StartTime.Kind=" & RecB.StartTime.Kind.ToString())
+                If RecB.FinishTime.Kind <> DateTimeKind.Utc Then Fails.Add("B FinishTime.Kind=" & RecB.FinishTime.Kind.ToString())
+                If RecB.FinishTime = DateTime.MinValue Then Fails.Add("B FinishTime 未设置")
+                If RecB.FinishTime < RecB.StartTime Then Fails.Add("B FinishTime < StartTime")
+                If Not String.IsNullOrEmpty(RecB.Error) Then Fails.Add("B Error=" & RecB.Error)
+                ' 快照隔离
+                Dim SnapshotB As PluginDownloadTaskInfo = HostRef.Downloads.[Get](RecB.Id)
+                If SnapshotB Is Nothing Then
+                    Fails.Add("B Get(Id) 为 Nothing")
+                Else
+                    SnapshotB.State = PluginDownloadState.Failed
+                    Dim FreshB As PluginDownloadTaskInfo = HostRef.Downloads.[Get](RecB.Id)
+                    If FreshB IsNot Nothing AndAlso FreshB.State <> PluginDownloadState.Completed Then Fails.Add("B 快照未隔离：" & FreshB.State.ToString())
+                End If
+                ' 任务表里不应出现同名 Launcher 记录
+                Dim ListB = HostRef.Downloads.List()
+                If ListB IsNot Nothing Then
+                    For Each EntryB In ListB
+                        If EntryB.Source = PluginDownloadSource.Launcher AndAlso String.Equals(EntryB.Name, ExpectedTitle, StringComparison.Ordinal) Then Fails.Add("B 出现了同名 Launcher 记录：" & EntryB.Id)
+                    Next
+                End If
+                If HostRef.Downloads.Cancel(RecB.Id) Then Fails.Add("B 对已完成任务 Cancel 应返回 False")
+            End If
+        Catch ex As Exception
+            Fails.Add("B 异常 " & ex.GetType().Name & "：" & ex.Message)
+        End Try
+
+        ' C）大文件限速下载中途取消
+        Dim CanceledId As String = ""
+        Try
+            Dim TokenC As String = Token & "-c1"
+            Dim ItemC As PluginDownloadRequest = Req(BaseUrl & "/v12/bytes/" & TokenC & "/65536", "download-observe/" & TokenC & ".bin", "", 65536)
+            Dim BeforeIdsC As New HashSet(Of String)()
+            Dim ListC0 = HostRef.Downloads.List()
+            If ListC0 IsNot Nothing Then
+                For Each EntryC0 In ListC0
+                    BeforeIdsC.Add(EntryC0.Id)
+                Next
+            End If
+            Dim HandleC = HostRef.DownloadFiles(One(ItemC), New PluginDownloadOptions With {.MaxBytesPerSecond = 4096})
+            Dim RunningC As PluginDownloadTaskInfo = Nothing
+            Dim SawRunning As Boolean = WaitUntil(Function()
+                Dim Items = HostRef.Downloads.List()
+                If Items Is Nothing Then Return False
+                For Each Entry In Items
+                    If Not BeforeIdsC.Contains(Entry.Id) AndAlso Entry.Source = PluginDownloadSource.Plugin AndAlso Entry.PluginId = "download-probe" AndAlso Entry.State = PluginDownloadState.Running Then
+                        RunningC = Entry
+                        Return True
+                    End If
+                Next
+                Return False
+            End Function, 5000)
+            If Not SawRunning OrElse RunningC Is Nothing Then
+                Fails.Add("C 未观察到 Running 的插件任务")
+            Else
+                Dim SawBytesC As Boolean = WaitUntil(Function()
+                    Dim SnapCWait = HostRef.Downloads.[Get](RunningC.Id)
+                    Return SnapCWait IsNot Nothing AndAlso SnapCWait.State = PluginDownloadState.Running AndAlso SnapCWait.BytesReceived > 0
+                End Function, 12000)
+                If Not SawBytesC Then
+                    Dim SnapCState = HostRef.Downloads.[Get](RunningC.Id)
+                    If SnapCState Is Nothing OrElse SnapCState.State <> PluginDownloadState.Running Then
+                        Fails.Add("C 未观察到仍在运行的限速任务")
+                    End If
+                End If
+                CanceledId = RunningC.Id
+                Dim Canceled As Boolean = HostRef.Downloads.Cancel(RunningC.Id)
+                If Not Canceled Then
+                    System.Threading.Thread.Sleep(100)
+                    Canceled = HostRef.Downloads.Cancel(RunningC.Id)
+                End If
+                If Not Canceled Then Fails.Add("C Cancel 返回 False")
+                Dim DoneC As Boolean = WaitUntil(Function()
+                    Dim Snap = HostRef.Downloads.[Get](RunningC.Id)
+                    Return Snap IsNot Nothing AndAlso Snap.State = PluginDownloadState.Canceled
+                End Function, 8000)
+                If Not DoneC Then
+                    Dim SnapC = HostRef.Downloads.[Get](RunningC.Id)
+                    Fails.Add("C 未进入 Canceled：" & If(SnapC Is Nothing, "Nothing", SnapC.State.ToString()))
+                Else
+                    Dim SnapC = HostRef.Downloads.[Get](RunningC.Id)
+                    If SnapC.Error <> "已取消" Then Fails.Add("C Error=" & SnapC.Error)
+                    If SnapC.FinishTime = DateTime.MinValue Then Fails.Add("C FinishTime 未设置")
+                    If HostRef.Downloads.Cancel(RunningC.Id) Then Fails.Add("C 二次 Cancel 应返回 False")
+                End If
+            End If
+            Try
+                HandleC.Wait()
+            Catch ex As Exception
+                Fails.Add("C Handle.Wait 抛出：" & ex.GetType().Name & "：" & ex.Message)
+            End Try
+        Catch ex As Exception
+            Fails.Add("C 异常 " & ex.GetType().Name & "：" & ex.Message)
+        End Try
+
+        ' D）+ E）：旧签名与扩展签名处理器
+        Dim OldStartedTarget As String = ""
+        Dim OldFinishedSuccess As Boolean = False
+        Dim OldFinishedCalled As Boolean = False
+        Dim ExtStarted As New List(Of String())()
+        Dim ExtFinished As New List(Of Object())()
+        Dim ExtLock As New Object()
+        Dim HOld1 As Action(Of String) = Sub(Target As String)
+            SyncLock ExtLock
+                OldStartedTarget = If(Target, "")
+            End SyncLock
+        End Sub
+        Dim HOld2 As Action(Of String, Boolean) = Sub(Target As String, Success As Boolean)
+            SyncLock ExtLock
+                OldFinishedSuccess = Success
+                OldFinishedCalled = True
+            End SyncLock
+        End Sub
+        Dim HExt1 As Action(Of String, String, String, String) = Sub(Target As String, TaskId As String, Source As String, TaskName As String)
+            SyncLock ExtLock
+                ExtStarted.Add(New String() {If(Target, ""), If(TaskId, ""), If(Source, ""), If(TaskName, "")})
+            End SyncLock
+        End Sub
+        Dim HExt2 As Action(Of String, Boolean, String, String, String, Long, Long, String) = Sub(Target As String, Success As Boolean, TaskId As String, Source As String, TaskName As String, Bytes As Long, Total As Long, ErrText As String)
+            SyncLock ExtLock
+                ExtFinished.Add(New Object() {If(Target, ""), Success, If(TaskId, ""), If(Source, ""), If(TaskName, ""), Bytes, Total, If(ErrText, "")})
+            End SyncLock
+        End Sub
+        Try
+            HostRef.Events.[On]("下载开始", HOld1)
+            HostRef.Events.[On]("下载完成", HOld2)
+            HostRef.Events.[On]("下载开始", HExt1)
+            HostRef.Events.[On]("下载完成", HExt2)
+
+            ' D）旧路径（RunLegacyDownloads）事件载荷
+            Try
+                Dim Bytes128 As Byte() = Pattern(128, Token)
+                Dim RelD As String = "download-observe/" & Token & "-legacy.bin"
+                Dim ResD As List(Of PluginDownloadItemResult) = Batch(One(Req(BaseUrl & "/v12/bytes/" & Token & "/128", RelD, Sha1Hex(Bytes128), 128)), Nothing)
+                Dim GotD As PluginDownloadItemResult = Find(ResD, RelD)
+                If GotD Is Nothing OrElse GotD.Status <> "Ok" Then Fails.Add("D 结果=" & Desc(GotD))
+                Dim SeenD As Boolean = WaitUntil(Function()
+                    SyncLock ExtLock
+                        Return OldFinishedCalled AndAlso ExtFinished.Count > 0
+                    End SyncLock
+                End Function, 5000)
+                If Not SeenD Then Fails.Add("D 事件未收齐")
+                Dim StartedExtD As String() = Nothing
+                Dim FinishedExtD As Object() = Nothing
+                SyncLock ExtLock
+                    If OldStartedTarget <> ExpectedTitle Then Fails.Add("D 旧开始 Target=" & OldStartedTarget)
+                    If Not OldFinishedCalled OrElse Not OldFinishedSuccess Then Fails.Add("D 旧完成 Success=" & OldFinishedSuccess.ToString() & " called=" & OldFinishedCalled.ToString())
+                    For Each Rec In ExtStarted
+                        If Rec(2) = "plugin" AndAlso Rec(3) = ExpectedTitle Then StartedExtD = Rec
+                    Next
+                    For Each Rec In ExtFinished
+                        If CStr(Rec(3)) = "plugin" AndAlso CStr(Rec(4)) = ExpectedTitle Then FinishedExtD = Rec
+                    Next
+                End SyncLock
+                If StartedExtD Is Nothing Then
+                    Fails.Add("D 未收到扩展下载开始（plugin/" & ExpectedTitle & "）")
+                Else
+                    If Not StartedExtD(1).StartsWith("dl-", StringComparison.Ordinal) Then Fails.Add("D 扩展开始 TaskId=" & StartedExtD(1))
+                    Dim RecStartedD = HostRef.Downloads.[Get](StartedExtD(1))
+                    If RecStartedD Is Nothing Then Fails.Add("D 扩展开始 TaskId 查不到任务：" & StartedExtD(1))
+                    If StartedExtD(0) <> ExpectedTitle Then Fails.Add("D 扩展开始 Target=" & StartedExtD(0))
+                    If StartedExtD(2) <> "plugin" Then Fails.Add("D 扩展开始 Source=" & StartedExtD(2))
+                    If StartedExtD(3) <> ExpectedTitle Then Fails.Add("D 扩展开始 Name=" & StartedExtD(3))
+                End If
+                If FinishedExtD Is Nothing Then
+                    Fails.Add("D 未收到扩展下载完成（plugin/" & ExpectedTitle & "）")
+                Else
+                    If StartedExtD IsNot Nothing AndAlso CStr(FinishedExtD(2)) <> StartedExtD(1) Then Fails.Add("D 完成 TaskId 不一致：" & CStr(FinishedExtD(2)) & " vs " & StartedExtD(1))
+                    If CStr(FinishedExtD(0)) <> ExpectedTitle Then Fails.Add("D 完成 Target=" & CStr(FinishedExtD(0)))
+                    If CBool(FinishedExtD(1)) <> True Then Fails.Add("D 完成 Success=" & CBool(FinishedExtD(1)).ToString())
+                    If CStr(FinishedExtD(3)) <> "plugin" Then Fails.Add("D 完成 Source=" & CStr(FinishedExtD(3)))
+                    If CStr(FinishedExtD(4)) <> ExpectedTitle Then Fails.Add("D 完成 Name=" & CStr(FinishedExtD(4)))
+                    If CLng(FinishedExtD(5)) < 128 Then Fails.Add("D 完成 Bytes=" & CLng(FinishedExtD(5)).ToString())
+                    If CLng(FinishedExtD(6)) < 128 Then Fails.Add("D 完成 Total=" & CLng(FinishedExtD(6)).ToString())
+                    If CStr(FinishedExtD(7)) <> "" Then Fails.Add("D 完成 Error=" & CStr(FinishedExtD(7)))
+                End If
+                If StartedExtD IsNot Nothing Then
+                    Dim FinalD = HostRef.Downloads.[Get](StartedExtD(1))
+                    If FinalD Is Nothing OrElse FinalD.State <> PluginDownloadState.Completed Then Fails.Add("D 最终任务状态=" & If(FinalD Is Nothing, "Nothing", FinalD.State.ToString()))
+                End If
+            Catch ex As Exception
+                Fails.Add("D 异常 " & ex.GetType().Name & "：" & ex.Message)
+            End Try
+
+            ' E）内建来源（launcher-N）
+            Try
+                Dim BuiltName As String = "下载测试：内建-" & Token
+                ModPlugin.RaiseDownloadStarted(BuiltName)
+                Dim RecE As PluginDownloadTaskInfo = Nothing
+                Dim FoundE As Boolean = WaitUntil(Function()
+                    Dim Items = HostRef.Downloads.List()
+                    If Items Is Nothing Then Return False
+                    For Each Entry In Items
+                        If Entry.Source = PluginDownloadSource.Launcher AndAlso String.Equals(Entry.Name, BuiltName, StringComparison.Ordinal) Then
+                            RecE = Entry
+                            Return True
+                        End If
+                    Next
+                    Return False
+                End Function, 3000)
+                If Not FoundE OrElse RecE Is Nothing Then
+                    Fails.Add("E 未找到内建下载记录：" & BuiltName)
+                Else
+                    If Not RecE.Id.StartsWith("launcher-", StringComparison.Ordinal) Then Fails.Add("E Id=" & RecE.Id)
+                    If RecE.State <> PluginDownloadState.Running Then Fails.Add("E State=" & RecE.State.ToString())
+                    If RecE.TotalBytes <> -1 Then Fails.Add("E TotalBytes=" & RecE.TotalBytes.ToString())
+                    If RecE.BytesReceived <> 0 Then Fails.Add("E BytesReceived=" & RecE.BytesReceived.ToString())
+                    If RecE.PluginId <> "" Then Fails.Add("E PluginId=" & RecE.PluginId)
+                    If RecE.StartTime.Kind <> DateTimeKind.Utc Then Fails.Add("E StartTime.Kind=" & RecE.StartTime.Kind.ToString())
+                    If HostRef.Downloads.Cancel(RecE.Id) Then Fails.Add("E 内建任务 Cancel 应返回 False")
+                    ModPlugin.RaiseDownloadFinished(BuiltName, True)
+                    Dim AfterE = HostRef.Downloads.[Get](RecE.Id)
+                    If AfterE Is Nothing OrElse AfterE.State <> PluginDownloadState.Completed Then Fails.Add("E 完成后状态=" & If(AfterE Is Nothing, "Nothing", AfterE.State.ToString()))
+                    If AfterE IsNot Nothing AndAlso AfterE.FinishTime = DateTime.MinValue Then Fails.Add("E 完成 FinishTime 未设置")
+                    If AfterE IsNot Nothing AndAlso AfterE.Error <> "" Then Fails.Add("E 完成 Error=" & AfterE.Error)
+                    Dim FailName As String = "下载测试：失败-" & Token
+                    ModPlugin.RaiseDownloadStarted(FailName)
+                    Dim FailRec As PluginDownloadTaskInfo = Nothing
+                    WaitUntil(Function()
+                        Dim Items = HostRef.Downloads.List()
+                        If Items Is Nothing Then Return False
+                        For Each Entry In Items
+                            If Entry.Source = PluginDownloadSource.Launcher AndAlso String.Equals(Entry.Name, FailName, StringComparison.Ordinal) Then
+                                FailRec = Entry
+                                Return True
+                            End If
+                        Next
+                        Return False
+                    End Function, 3000)
+                    ModPlugin.RaiseDownloadFinished(FailName, False)
+                    If FailRec Is Nothing Then
+                        Fails.Add("E 未找到失败分支记录")
+                    Else
+                        Dim AfterFail = HostRef.Downloads.[Get](FailRec.Id)
+                        If AfterFail Is Nothing OrElse AfterFail.State <> PluginDownloadState.Failed Then Fails.Add("E 失败状态=" & If(AfterFail Is Nothing, "Nothing", AfterFail.State.ToString()))
+                        If AfterFail IsNot Nothing AndAlso AfterFail.Error = "" Then Fails.Add("E 失败 Error 为空")
+                        Dim ExtLauncher As Object() = Nothing
+                        Dim SeenLauncherExt As Boolean = WaitUntil(Function()
+                            SyncLock ExtLock
+                                For Each Rec In ExtFinished
+                                    If CStr(Rec(3)) = "launcher" AndAlso CStr(Rec(4)) = FailName Then Return True
+                                Next
+                                Return False
+                            End SyncLock
+                        End Function, 3000)
+                        If Not SeenLauncherExt Then
+                            Fails.Add("E 未收到 launcher 来源的扩展下载完成")
+                        Else
+                            SyncLock ExtLock
+                                For Each Rec In ExtFinished
+                                    If CStr(Rec(3)) = "launcher" AndAlso CStr(Rec(4)) = FailName Then ExtLauncher = Rec
+                                Next
+                            End SyncLock
+                            If ExtLauncher Is Nothing Then
+                                Fails.Add("E 扩展完成记录丢失")
+                            Else
+                                If CStr(ExtLauncher(2)) <> FailRec.Id Then Fails.Add("E 扩展 TaskId=" & CStr(ExtLauncher(2)))
+                                If CLng(ExtLauncher(5)) <> 0 Then Fails.Add("E 扩展 Bytes=" & CLng(ExtLauncher(5)).ToString())
+                                If CLng(ExtLauncher(6)) <> -1 Then Fails.Add("E 扩展 Total=" & CLng(ExtLauncher(6)).ToString())
+                                If CBool(ExtLauncher(1)) <> False Then Fails.Add("E 扩展失败 Success=True")
+                            End If
+                        End If
+                    End If
+                End If
+            Catch ex As Exception
+                Fails.Add("E 异常 " & ex.GetType().Name & "：" & ex.Message)
+            End Try
+        Finally
+            HostRef.Events.Off("下载开始", HOld1)
+            HostRef.Events.Off("下载完成", HOld2)
+            HostRef.Events.Off("下载开始", HExt1)
+            HostRef.Events.Off("下载完成", HExt2)
+        End Try
+
+        ' F）下载进度事件
+        Try
+            Dim BeforeIdsF As New HashSet(Of String)()
+            Dim ListF0 = HostRef.Downloads.List()
+            If ListF0 IsNot Nothing Then
+                For Each EntryF0 In ListF0
+                    BeforeIdsF.Add(EntryF0.Id)
+                Next
+            End If
+            Dim TokenF As String = Token & "-p"
+            Dim BytesF As Byte() = Pattern(256, TokenF)
+            Dim FStart As DateTime = DateTime.UtcNow
+            Dim ResF As List(Of PluginDownloadItemResult) = Batch(One(Req(BaseUrl & "/v12/bytes/" & TokenF & "/256", "download-observe/" & TokenF & ".bin", Sha1Hex(BytesF), 256)), New PluginDownloadOptions With {.Headers = Header("X-Obs-Prog", "1")})
+            Dim NewTaskF As PluginDownloadTaskInfo = Nothing
+            Dim FoundF As Boolean = WaitUntil(Function()
+                Dim Items = HostRef.Downloads.List()
+                If Items Is Nothing Then Return False
+                For Each Entry In Items
+                    If Not BeforeIdsF.Contains(Entry.Id) AndAlso Entry.Source = PluginDownloadSource.Plugin Then
+                        NewTaskF = Entry
+                        Return True
+                    End If
+                Next
+                Return False
+            End Function, 3000)
+            Dim ElapsedF As Integer = CInt((DateTime.UtcNow - FStart).TotalMilliseconds)
+            If Not FoundF OrElse NewTaskF Is Nothing Then
+                Fails.Add("F 未找到新任务记录")
+            Else
+                Dim GotCompletedF As Boolean = WaitUntil(Function()
+                    SyncLock ProgressLock
+                        For Each Rec In ProgressEvents
+                            If Rec(0) = NewTaskF.Id AndAlso Rec(4) = "Completed" Then Return True
+                        Next
+                    End SyncLock
+                    Return False
+                End Function, 3000)
+                If Not GotCompletedF Then
+                    Fails.Add("F 未收到 Completed 进度事件（任务 " & NewTaskF.Id & "）")
+                Else
+                    Dim HasOkF As Boolean = False
+                    Dim RunningCountF As Integer = 0
+                    SyncLock ProgressLock
+                        For Each Rec In ProgressEvents
+                            If Rec(0) = NewTaskF.Id Then
+                                If Rec(4) = "Running" Then RunningCountF += 1
+                                If Rec(4) = "Completed" AndAlso Rec(2) = "256" AndAlso CLng(Rec(3)) >= 256 AndAlso Rec(1) = ExpectedTitle Then HasOkF = True
+                            End If
+                        Next
+                    End SyncLock
+                    If Not HasOkF Then Fails.Add("F Completed 进度事件字段不符")
+                    If RunningCountF > ElapsedF \ 500 + 3 Then Fails.Add("F Running 进度事件过多：count=" & RunningCountF.ToString() & " elapsedMs=" & ElapsedF.ToString())
+                End If
+            End If
+            If CanceledId <> "" Then
+                Dim HasCancelF As Boolean = False
+                WaitUntil(Function()
+                    SyncLock ProgressLock
+                        For Each Rec In ProgressEvents
+                            If Rec(0) = CanceledId AndAlso Rec(4) = "Canceled" Then Return True
+                        Next
+                    End SyncLock
+                    Return False
+                End Function, 2000)
+                SyncLock ProgressLock
+                    For Each Rec In ProgressEvents
+                        If Rec(0) = CanceledId AndAlso Rec(4) = "Canceled" Then HasCancelF = True
+                    Next
+                End SyncLock
+                If Not HasCancelF Then Fails.Add("F 取消任务没有 Canceled 进度事件")
+            End If
+        Catch ex As Exception
+            Fails.Add("F 异常 " & ex.GetType().Name & "：" & ex.Message)
+        Finally
+            HostRef.Events.Off("下载进度", HProgress)
+        End Try
+
+        If Fails.Count = 0 Then
+            Check("download-observe", True, "A-F 全部通过（任务表/顺序下载/取消/旧事件载荷/内建来源/进度事件）")
+        Else
+            Check("download-observe", False, "失败 " & Fails.Count.ToString() & " 项：" & String.Join("；", Fails.ToArray()))
+        End If
+    End Sub
+
+    ' ---------- API v12：event-order ----------
+
+    ''' <summary>API v12：事件顺序、线程、FIFO 与优先级（event-order）。</summary>
+    Private Sub CaseEventOrder()
+        Dim Fails As New List(Of String)()
+        Dim Token As String = "ord-" & Guid.NewGuid().ToString("N").Substring(0, 8)
+
+        ' 1）后台单线程分发
+        Dim EnvGate As New System.Threading.ManualResetEventSlim(False)
+        Dim EnvLock As New Object()
+        Dim EnvThreadName As String = ""
+        Dim EnvThreadBg As Boolean = False
+        Dim EnvThreadId As Integer = -1
+        Dim HEnv1 As PluginEventHandler = Sub(Env As PluginEventEnvelope)
+            SyncLock EnvLock
+                EnvThreadName = System.Threading.Thread.CurrentThread.Name
+                EnvThreadBg = System.Threading.Thread.CurrentThread.IsBackground
+                EnvThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId
+            End SyncLock
+            EnvGate.Set()
+        End Sub
+        Try
+            HostRef.Events.OnEnvelope("下载开始", HEnv1)
+            Dim TriggerThread As Integer = System.Threading.Thread.CurrentThread.ManagedThreadId
+            ModPlugin.RaiseDownloadStarted("下载测试：顺序-" & Token & "-1")
+            ModPlugin.RaiseDownloadFinished("下载测试：顺序-" & Token & "-1", True)
+            Dim Arrived As Boolean = EnvGate.Wait(5000)
+            If Not Arrived Then
+                Fails.Add("1 未收到下载开始事件")
+            Else
+                If EnvThreadName <> "PCL-PluginEvents" Then Fails.Add("1 线程名=" & If(EnvThreadName, "<无>"))
+                If Not EnvThreadBg Then Fails.Add("1 分发线程不是后台线程")
+                If EnvThreadId = TriggerThread Then Fails.Add("1 分发线程与触发线程相同")
+            End If
+        Catch ex As Exception
+            Fails.Add("1 异常 " & ex.GetType().Name & "：" & ex.Message)
+        Finally
+            HostRef.Events.Off("下载开始", HEnv1)
+        End Try
+
+        ' 2）EventId 严格递增、TimeUtc 为 UTC 且接近当前
+        Dim Stamps As New List(Of PluginEventEnvelope)()
+        Dim StampsLock As New Object()
+        Dim HStamp As PluginEventHandler = Sub(Env As PluginEventEnvelope)
+            SyncLock StampsLock
+                Stamps.Add(Env)
+            End SyncLock
+        End Sub
+        Try
+            HostRef.Events.OnEnvelope("下载开始", HStamp)
+            HostRef.Events.OnEnvelope("下载完成", HStamp)
+            For I As Integer = 0 To 4
+                Dim Target2 As String = "下载测试：顺序2-" & I.ToString() & "-" & Token
+                ModPlugin.RaiseDownloadStarted(Target2)
+                ModPlugin.RaiseDownloadFinished(Target2, True)
+            Next
+            Dim GotTen As Boolean = WaitUntil(Function()
+                SyncLock StampsLock
+                    Return Stamps.Count >= 10
+                End SyncLock
+            End Function, 5000)
+            If Not GotTen Then
+                Fails.Add("2 未收齐 10 个事件：收到 " & Stamps.Count.ToString())
+            Else
+                SyncLock StampsLock
+                    Dim PrevId As Long = 0
+                    Dim PrevTime As DateTime = DateTime.MinValue
+                    For Each Env2 As PluginEventEnvelope In Stamps
+                        If Env2.EventId <= PrevId Then Fails.Add("2 EventId 非严格递增：" & Env2.EventId.ToString())
+                        PrevId = Env2.EventId
+                        If Env2.TimeUtc.Kind <> DateTimeKind.Utc Then Fails.Add("2 TimeUtc.Kind=" & Env2.TimeUtc.Kind.ToString())
+                        If Math.Abs((DateTime.UtcNow - Env2.TimeUtc).TotalSeconds) >= 60 Then Fails.Add("2 TimeUtc 偏差过大：" & Env2.TimeUtc.ToString("o"))
+                        If Env2.TimeUtc < PrevTime Then Fails.Add("2 TimeUtc 递减")
+                        PrevTime = Env2.TimeUtc
+                    Next
+                End SyncLock
+            End If
+        Catch ex As Exception
+            Fails.Add("2 异常 " & ex.GetType().Name & "：" & ex.Message)
+        Finally
+            HostRef.Events.Off("下载开始", HStamp)
+            HostRef.Events.Off("下载完成", HStamp)
+        End Try
+
+        ' 3）同线程 FIFO：连续触发 5 组开始/完成
+        Dim SeqLock As New Object()
+        Dim SeqEnv As New List(Of String)()
+        Dim SeqOld As New List(Of String)()
+        Dim HSeqEnv As PluginEventHandler = Sub(Env As PluginEventEnvelope)
+            If Env.Args Is Nothing OrElse Env.Args.Length = 0 Then Return
+            Dim Target As String = TryCast(Env.Args(0), String)
+            If Target Is Nothing OrElse Not Target.StartsWith("下载测试：顺序3-", StringComparison.Ordinal) Then Return
+            Dim Kind As String = If(Env.EventName = "下载开始", "S", "F")
+            SyncLock SeqLock
+                SeqEnv.Add(Kind & "|" & Target)
+            End SyncLock
+        End Sub
+        Dim HSeqOn As Action(Of String) = Sub(Target As String)
+            If Target Is Nothing OrElse Not Target.StartsWith("下载测试：顺序3-", StringComparison.Ordinal) Then Return
+            SyncLock SeqLock
+                SeqOld.Add("S|" & Target)
+            End SyncLock
+        End Sub
+        Dim HSeqFin As Action(Of String, Boolean) = Sub(Target As String, Success As Boolean)
+            If Target Is Nothing OrElse Not Target.StartsWith("下载测试：顺序3-", StringComparison.Ordinal) Then Return
+            SyncLock SeqLock
+                SeqOld.Add("F|" & Target)
+            End SyncLock
+        End Sub
+        Try
+            HostRef.Events.OnEnvelope("下载开始", HSeqEnv)
+            HostRef.Events.OnEnvelope("下载完成", HSeqEnv)
+            HostRef.Events.[On]("下载开始", HSeqOn)
+            HostRef.Events.[On]("下载完成", HSeqFin)
+            Dim Names3 As New List(Of String)()
+            For I As Integer = 0 To 4
+                Dim Target3 As String = "下载测试：顺序3-" & I.ToString() & "-" & Token
+                Names3.Add(Target3)
+                ModPlugin.RaiseDownloadStarted(Target3)
+                ModPlugin.RaiseDownloadFinished(Target3, True)
+            Next
+            Dim Want3 As New List(Of String)()
+            For Each Target3B As String In Names3
+                Want3.Add("S|" & Target3B)
+                Want3.Add("F|" & Target3B)
+            Next
+            Dim Complete3 As Boolean = WaitUntil(Function()
+                SyncLock SeqLock
+                    Return SeqEnv.Count >= 10 AndAlso SeqOld.Count >= 10
+                End SyncLock
+            End Function, 5000)
+            If Not Complete3 Then Fails.Add("3 事件未收齐：env=" & SeqEnv.Count.ToString() & " old=" & SeqOld.Count.ToString())
+            SyncLock SeqLock
+                If Not SameSequence(SeqEnv, Want3) Then Fails.Add("3 OnEnvelope 顺序=" & String.Join(",", SeqEnv.ToArray()))
+                If Not SameSequence(SeqOld, Want3) Then Fails.Add("3 旧处理器顺序=" & String.Join(",", SeqOld.ToArray()))
+            End SyncLock
+            Dim List3 = HostRef.Downloads.List()
+            Dim LauncherIds As New List(Of Long)()
+            For Each Target3C As String In Names3
+                Dim Rec3 As PluginDownloadTaskInfo = Nothing
+                For Each Entry3 In List3
+                    If Entry3.Source = PluginDownloadSource.Launcher AndAlso String.Equals(Entry3.Name, Target3C, StringComparison.Ordinal) Then Rec3 = Entry3
+                Next
+                If Rec3 Is Nothing Then
+                    Fails.Add("3 任务表缺记录 " & Target3C)
+                Else
+                    If Rec3.State <> PluginDownloadState.Completed Then Fails.Add("3 任务状态=" & Rec3.State.ToString())
+                    Dim Num As Long = 0
+                    If Not Long.TryParse(Rec3.Id.Substring("launcher-".Length), Num) Then
+                        Fails.Add("3 Id 解析失败：" & Rec3.Id)
+                    Else
+                        LauncherIds.Add(Num)
+                    End If
+                End If
+            Next
+            For I As Integer = 1 To LauncherIds.Count - 1
+                If LauncherIds(I) <= LauncherIds(I - 1) Then Fails.Add("3 launcher Id 未递增")
+            Next
+        Catch ex As Exception
+            Fails.Add("3 异常 " & ex.GetType().Name & "：" & ex.Message)
+        Finally
+            HostRef.Events.Off("下载开始", HSeqEnv)
+            HostRef.Events.Off("下载完成", HSeqEnv)
+            HostRef.Events.Off("下载开始", HSeqOn)
+            HostRef.Events.Off("下载完成", HSeqFin)
+        End Try
+
+        ' 4）参数圆环：1 参/4 参/2 参/8 参/OnEnvelope 混合
+        Dim MixLock As New Object()
+        Dim MixOldStart As String = ""
+        Dim MixOldStart2 As String = ""
+        Dim MixOldFinOk As Boolean = False
+        Dim MixOldFinCalled As Boolean = False
+        Dim MixExtStartEnv As PluginEventEnvelope = Nothing
+        Dim MixExtFin As Object() = Nothing
+        Dim MixExtFinEnv As PluginEventEnvelope = Nothing
+        Dim MixedTarget As String = "下载测试：混合-" & Token
+        Dim HMixS1 As Action(Of String) = Sub(Target As String)
+            SyncLock MixLock
+                MixOldStart = If(Target, "")
+            End SyncLock
+        End Sub
+        Dim HMixS4 As Action(Of String, String, String, String) = Sub(Target As String, TaskId As String, Source As String, TaskName As String)
+            SyncLock MixLock
+                MixOldStart2 = If(Target, "") & "|" & If(TaskId, "") & "|" & If(Source, "") & "|" & If(TaskName, "")
+            End SyncLock
+        End Sub
+        Dim HMixF2 As Action(Of String, Boolean) = Sub(Target As String, Success As Boolean)
+            SyncLock MixLock
+                MixOldFinOk = Success
+                MixOldFinCalled = True
+            End SyncLock
+        End Sub
+        Dim HMixF8 As Action(Of String, Boolean, String, String, String, Long, Long, String) = Sub(Target As String, Success As Boolean, TaskId As String, Source As String, TaskName As String, Bytes As Long, Total As Long, ErrText As String)
+            SyncLock MixLock
+                MixExtFin = New Object() {If(Target, ""), Success, If(TaskId, ""), If(Source, ""), If(TaskName, ""), Bytes, Total, If(ErrText, "")}
+            End SyncLock
+        End Sub
+        Dim HMixEnv As PluginEventHandler = Sub(Env As PluginEventEnvelope)
+            If Env.Args Is Nothing OrElse Env.Args.Length = 0 Then Return
+            Dim Target As String = TryCast(Env.Args(0), String)
+            If Not String.Equals(Target, MixedTarget, StringComparison.Ordinal) Then Return
+            SyncLock MixLock
+                If Env.EventName = "下载开始" Then
+                    MixExtStartEnv = Env
+                ElseIf Env.EventName = "下载完成" Then
+                    MixExtFinEnv = Env
+                End If
+            End SyncLock
+        End Sub
+        Try
+            HostRef.Events.[On]("下载开始", HMixS1)
+            HostRef.Events.[On]("下载开始", HMixS4)
+            HostRef.Events.[On]("下载完成", HMixF2)
+            HostRef.Events.[On]("下载完成", HMixF8)
+            HostRef.Events.OnEnvelope("下载开始", HMixEnv)
+            HostRef.Events.OnEnvelope("下载完成", HMixEnv)
+            ModPlugin.RaiseDownloadStarted(MixedTarget)
+            ModPlugin.RaiseDownloadFinished(MixedTarget, True)
+            Dim OkMix As Boolean = WaitUntil(Function()
+                SyncLock MixLock
+                    Return MixOldStart <> "" AndAlso MixOldStart2 <> "" AndAlso MixOldFinCalled AndAlso MixExtFin IsNot Nothing AndAlso MixExtStartEnv IsNot Nothing AndAlso MixExtFinEnv IsNot Nothing
+                End SyncLock
+            End Function, 5000)
+            If Not OkMix Then Fails.Add("4 未收齐处理器回调")
+            SyncLock MixLock
+                If MixOldStart <> MixedTarget Then Fails.Add("4 1 参 Target=" & MixOldStart)
+                If Not MixOldFinCalled OrElse Not MixOldFinOk Then Fails.Add("4 2 参完成=" & MixOldFinCalled.ToString() & "/" & MixOldFinOk.ToString())
+                If MixExtStartEnv Is Nothing Then
+                    Fails.Add("4 未收到 OnEnvelope 下载开始")
+                Else
+                    Dim ArgsS = MixExtStartEnv.Args
+                    If ArgsS Is Nothing OrElse ArgsS.Length < 4 Then
+                        Fails.Add("4 开始 Args.Length=" & If(ArgsS Is Nothing, -1, ArgsS.Length).ToString())
+                    Else
+                        If CStr(ArgsS(0)) <> MixedTarget Then Fails.Add("4 开始 Args(0)=" & CStr(ArgsS(0)))
+                        If CStr(ArgsS(2)) <> "launcher" Then Fails.Add("4 开始 Source=" & CStr(ArgsS(2)))
+                        If CStr(ArgsS(3)) <> MixedTarget Then Fails.Add("4 开始 Name=" & CStr(ArgsS(3)))
+                        Dim Parts4() As String = MixOldStart2.Split("|"c)
+                        If Parts4.Length >= 4 Then
+                            If Parts4(1) <> CStr(ArgsS(1)) Then Fails.Add("4 4 参 TaskId=" & Parts4(1) & " 与信封 TaskId=" & CStr(ArgsS(1)))
+                            If Parts4(2) <> "launcher" Then Fails.Add("4 4 参 Source=" & Parts4(2))
+                            If Parts4(3) <> MixedTarget Then Fails.Add("4 4 参 Name=" & Parts4(3))
+                        End If
+                        If MixExtFin IsNot Nothing AndAlso CStr(ArgsS(1)) <> CStr(MixExtFin(2)) Then Fails.Add("4 开始/完成 TaskId 不一致")
+                    End If
+                End If
+                If MixExtFin IsNot Nothing Then
+                    If CStr(MixExtFin(0)) <> MixedTarget Then Fails.Add("4 8 参 Target=" & CStr(MixExtFin(0)))
+                    If CStr(MixExtFin(3)) <> "launcher" Then Fails.Add("4 8 参 Source=" & CStr(MixExtFin(3)))
+                    If CStr(MixExtFin(4)) <> MixedTarget Then Fails.Add("4 8 参 Name=" & CStr(MixExtFin(4)))
+                End If
+                If MixExtFinEnv IsNot Nothing Then
+                    Dim ArgsF = MixExtFinEnv.Args
+                    If ArgsF Is Nothing OrElse ArgsF.Length < 8 Then
+                        Fails.Add("4 完成 Args.Length=" & If(ArgsF Is Nothing, -1, ArgsF.Length).ToString())
+                    Else
+                        If CBool(ArgsF(1)) <> True Then Fails.Add("4 完成 Args(1) 不是 True")
+                        If CStr(ArgsF(3)) <> "launcher" Then Fails.Add("4 完成 Source=" & CStr(ArgsF(3)))
+                        If CStr(ArgsF(4)) <> MixedTarget Then Fails.Add("4 完成 Name=" & CStr(ArgsF(4)))
+                        If MixExtFin IsNot Nothing AndAlso CStr(ArgsF(2)) <> CStr(MixExtFin(2)) Then Fails.Add("4 完成信封 TaskId 与 8 参不一致")
+                    End If
+                End If
+            End SyncLock
+        Catch ex As Exception
+            Fails.Add("4 异常 " & ex.GetType().Name & "：" & ex.Message)
+        Finally
+            HostRef.Events.Off("下载开始", HMixS1)
+            HostRef.Events.Off("下载开始", HMixS4)
+            HostRef.Events.Off("下载完成", HMixF2)
+            HostRef.Events.Off("下载完成", HMixF8)
+            HostRef.Events.Off("下载开始", HMixEnv)
+            HostRef.Events.Off("下载完成", HMixEnv)
+        End Try
+
+        ' 5）优先级、OnlyOnce 与 Off
+        Dim OrderLock As New Object()
+        Dim Order As New List(Of String)()
+        Dim OnceCount As Integer = 0
+        Dim OffCount As Integer = 0
+        Dim HA As PluginEventHandler = Sub(Env As PluginEventEnvelope)
+            SyncLock OrderLock
+                Order.Add("A")
+            End SyncLock
+        End Sub
+        Dim HB As PluginEventHandler = Sub(Env As PluginEventEnvelope)
+            SyncLock OrderLock
+                Order.Add("B")
+            End SyncLock
+        End Sub
+        Dim HOnce As PluginEventHandler = Sub(Env As PluginEventEnvelope)
+            OnceCount += 1
+        End Sub
+        Dim HOff As PluginEventHandler = Sub(Env As PluginEventEnvelope)
+            OffCount += 1
+        End Sub
+        Try
+            HostRef.Events.OnEnvelope("下载开始", HA, Priority:=10)
+            HostRef.Events.OnEnvelope("下载开始", HB, Priority:=0)
+            HostRef.Events.OnEnvelope("下载开始", HOnce, OnlyOnce:=True)
+            HostRef.Events.OnEnvelope("下载开始", HOff)
+            HostRef.Events.Off("下载开始", HOff)
+            ModPlugin.RaiseDownloadStarted("下载测试：顺序5a-" & Token)
+            ModPlugin.RaiseDownloadFinished("下载测试：顺序5a-" & Token, True)
+            WaitUntil(Function()
+                SyncLock OrderLock
+                    Return Order.Count >= 2
+                End SyncLock
+            End Function, 3000)
+            SyncLock OrderLock
+                If Order.Count <> 2 OrElse Order(0) <> "A" OrElse Order(1) <> "B" Then Fails.Add("5 优先级顺序=" & String.Join(",", Order.ToArray()))
+            End SyncLock
+            Dim BeforeOnce As Integer = OnceCount
+            ModPlugin.RaiseDownloadStarted("下载测试：顺序5b-" & Token)
+            ModPlugin.RaiseDownloadFinished("下载测试：顺序5b-" & Token, True)
+            WaitUntil(Function()
+                SyncLock OrderLock
+                    Return Order.Count >= 4
+                End SyncLock
+            End Function, 3000)
+            If OnceCount <> BeforeOnce Then Fails.Add("5 OnlyOnce 收到两次")
+            If OffCount <> 0 Then Fails.Add("5 Off 之后仍收到：" & OffCount.ToString())
+            SyncLock OrderLock
+                If Order.Count >= 4 Then
+                    If Order(2) <> "A" OrElse Order(3) <> "B" Then Fails.Add("5 第二次顺序=" & Order(2) & "," & Order(3))
+                Else
+                    Fails.Add("5 第二次触发 A/B 未收到")
+                End If
+            End SyncLock
+        Catch ex As Exception
+            Fails.Add("5 异常 " & ex.GetType().Name & "：" & ex.Message)
+        Finally
+            HostRef.Events.Off("下载开始", HA)
+            HostRef.Events.Off("下载开始", HB)
+            HostRef.Events.Off("下载开始", HOnce)
+            HostRef.Events.Off("下载开始", HOff)
+        End Try
+
+        ' 6）插件自有事件：Emit 同步返回、On/OnEnvelope 均收到
+        Dim SyncLock6 As New Object()
+        Dim SyncCount As Integer = 0
+        Dim SyncThreadId As Integer = -1
+        Dim SyncEnvelope As PluginEventEnvelope = Nothing
+        Dim HSyncOn As Action(Of Boolean) = Sub(IsDark As Boolean)
+            SyncLock SyncLock6
+                SyncCount += 1
+                SyncThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId
+            End SyncLock
+        End Sub
+        Dim HSyncEnv As PluginEventHandler = Sub(Env As PluginEventEnvelope)
+            SyncLock SyncLock6
+                SyncEnvelope = Env
+            End SyncLock
+        End Sub
+        Try
+            Dim PrevMaxId As Long = 0
+            SyncLock StampsLock
+                For Each Env6 In Stamps
+                    If Env6.EventId > PrevMaxId Then PrevMaxId = Env6.EventId
+                Next
+            End SyncLock
+            Dim Before As Integer = HostRef.Events.SubscriberCount("主题切换")
+            HostRef.Events.[On]("主题切换", HSyncOn)
+            Dim N1 As Integer = HostRef.Events.Emit("主题切换", True)
+            If N1 <> Before + 1 Then Fails.Add("6 Emit 返回=" & N1.ToString() & "，期望 " & (Before + 1).ToString())
+            SyncLock SyncLock6
+                If SyncCount <> 1 Then Fails.Add("6 On 处理器执行次数=" & SyncCount.ToString())
+                If SyncThreadId <> System.Threading.Thread.CurrentThread.ManagedThreadId Then Fails.Add("6 On 处理器不在调用线程")
+            End SyncLock
+            HostRef.Events.OnEnvelope("主题切换", HSyncEnv)
+            Dim N2 As Integer = HostRef.Events.Emit("主题切换", False)
+            If N2 <> Before + 2 Then Fails.Add("6 第二次 Emit 返回=" & N2.ToString() & "，期望 " & (Before + 2).ToString())
+            SyncLock SyncLock6
+                If SyncCount <> 2 Then Fails.Add("6 On 处理器第二次执行次数=" & SyncCount.ToString())
+                If SyncEnvelope Is Nothing Then
+                    Fails.Add("6 OnEnvelope 未在 Emit 返回前收到")
+                Else
+                    If SyncEnvelope.EventId <= PrevMaxId Then Fails.Add("6 自有事件 EventId 未递增：" & SyncEnvelope.EventId.ToString())
+                    If SyncEnvelope.TimeUtc.Kind <> DateTimeKind.Utc Then Fails.Add("6 自有事件 TimeUtc.Kind=" & SyncEnvelope.TimeUtc.Kind.ToString())
+                    If SyncEnvelope.EventName <> "主题切换" Then Fails.Add("6 EventName=" & SyncEnvelope.EventName)
+                End If
+            End SyncLock
+        Catch ex As Exception
+            Fails.Add("6 异常 " & ex.GetType().Name & "：" & ex.Message)
+        Finally
+            HostRef.Events.Off("主题切换", HSyncOn)
+            HostRef.Events.Off("主题切换", HSyncEnv)
+        End Try
+
+        If Fails.Count = 0 Then
+            Check("event-order", True, "6 项全部通过（后台线程/EventId/Utc/FIFO/参数混合/优先级/同步 Emit）")
+        Else
+            Check("event-order", False, "失败 " & Fails.Count.ToString() & " 项：" & String.Join("；", Fails.ToArray()))
+        End If
     End Sub
 
     Private Shared Function JoinOptional(Info As PluginModpackInfo) As String

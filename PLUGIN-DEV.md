@@ -1,6 +1,6 @@
-# PCL Harness 插件开发指南（API v11）
+# PCL Harness 插件开发指南（API v12）
 
-> 适用版本：PCL Harness 3.12.3 及以上（插件 API v11，含 v10.5 续传与逐文件取消、v10.6 签名 v2 与依赖作用域、v10.7 下载超时/限速/并发、v11 任务完成回调 / 可选文件 / 装进已有实例 / 远程整合包 / Quilt；上游 2.14.0.0 合并后的自编版）
+> 适用版本：PCL Harness 3.13.0 及以上（插件 API v12，含 v10.5 续传与逐文件取消、v10.6 签名 v2 与依赖作用域、v10.7 下载超时/限速/并发、v11 任务完成回调 / 可选文件 / 装进已有实例 / 远程整合包 / Quilt、v12 HTTP 响应层 / 下载任务表与进度事件 / 事件时间与顺序；上游 2.14.0.0 合并后的自编版）
 > 插件根目录：`PCLHarness\Plugins\`，每个插件一个子文件夹。
 
 ---
@@ -82,7 +82,7 @@ End Class
 | `ui` | 低 | 添加页面、标题栏入口、设置项与卡片（`IPclPluginUi` / `IPclPluginUi2`） |
 | `events` | 低 | 订阅事件总线与 `IPclPluginEvents` 回调；不声明时宿主不会调用你的事件方法 |
 | `files` | 低 | 按 `files.read` / `files.write` 白名单读写文件；不声明时只能读写 `Host.DataFolder` 与只读当前实例目录。3.10.14 起 `DownloadFiles` 的 `Base = Absolute` 也走这张可写列表 |
-| `net` | 低 | `Host.HttpGetString` / `Host.HttpDownload` / `Host.HttpDownloadResult`；可用 `net.hosts` 收缩到域名白名单；3.10.13 起这三种调用都能带自定义请求头与 GET / HEAD / POST |
+| `net` | 低 | `Host.HttpGetString` / `Host.HttpDownload` / `Host.HttpDownloadResult` / `Host.HttpRequest`；可用 `net.hosts` 收缩到域名白名单；3.10.13 起前三种调用都能带自定义请求头与 GET / HEAD / POST，3.13.0 起 `Host.HttpRequest` 也能并返回完整响应 |
 | `args` | 中 | `Host.AppendJvmArgs` / `Host.AppendGameArgs` |
 | `plugins` | 中 | `Host.Plugins`：查看、安装、启用、禁用、卸载其他插件 |
 | `net.dynamic` | 中 | 运行时申请 `net.hosts` 之外的主机（弹窗询问，可撤销） |
@@ -218,6 +218,8 @@ Host.HttpDownloadResult(url, localPath)     ' 同上，但返回 PluginDownloadR
 Host.HttpGetString(url, opts)               ' 3.10.13：可带自定义请求头，方法可选 HEAD / POST
 Host.HttpDownload(url, localPath, opts)     ' 3.10.13：可带自定义请求头（只有 GET）
 Host.HttpDownloadResult(url, localPath, opts)
+Dim Resp = Host.HttpRequest(url)            ' 3.13.0（v12）：返回完整响应（状态码 / 响应头 / 最终 URL / 正文）
+Dim Resp2 = Host.HttpRequest(url, opts)     ' 同样支持 PluginHttpOptions（Method / Headers / Body / ContentType）
 ```
 
 ### 参数注入
@@ -1178,7 +1180,196 @@ v8 继续兼容这些接口，v7 及更早的插件无需改代码即可加载�
 
 > 示例代码只放在本仓库 `samples\DemoPlugin\`，不进插件 SDK：SDK 只带接口与文档，避免示例被当成模板复制进生产插件。
 
-## API v11（当前版本）
+## API v12（当前版本）
+
+3.13 / v12 把三件宿主早已在做、但插件看不到的事开放出来：HTTP 响应的完整内容、下载任务的统一视图、事件的编号与时间。
+
+**新增权限**：无。单次请求继续用 `net`（仍受 `net.hosts` 白名单约束）；事件订阅继续用 `events`。v11 及更早的插件零改动即可加载；引用 v12 新接口的插件在 `plugin.json` 里声明 `"minApiVersion": 12`。
+
+### 12.1 HTTP 响应层：`Host.HttpRequest`
+
+`HttpGetString` 只能拿到正文，状态码、响应头与重定向后的地址都看不到。v12 新增两个重载，返回 `PluginHttpResponse`：
+
+```vb
+Dim R = Host.HttpRequest("https://example.com/api/status")
+If R.StatusCode = 200 Then
+    Host.LogInfo($"最终地址：{R.ResponseUrl}，长度 {R.Body.Length} 字节")
+ElseIf R.StatusCode = 404 Then
+    Host.Hint("资源不存在")
+End If
+
+' 带方法 / 请求头 / 请求体（沿用 PluginHttpOptions）
+Dim R2 = Host.HttpRequest("https://example.com/api/update", New PluginHttpOptions With {
+    .Method = "POST",
+    .Body = "{""id"":""sodium""}",
+    .ContentType = "application/json; charset=utf-8",
+    .Headers = New Dictionary(Of String, String) From {{"Authorization", "Bearer " & token}}
+})
+Dim RetryAfter As String = ""
+R2.Headers.TryGetValue("Retry-After", RetryAfter)
+```
+
+`PluginHttpResponse` 的成员（每次请求返回一个新对象）：
+
+| 属性 | 类型 | 说明 |
+| --- | --- | --- |
+| `StatusCode` | `Integer` | 响应状态码；不会为 1xx，3xx 已由宿主跟随重定向（最终响应一般为 2xx / 4xx / 5xx） |
+| `StatusDescription` | `String` | 状态原因短语；服务器未给出时为空字符串 |
+| `ResponseUrl` | `String` | 最终响应的 URL（跟随重定向后的地址；未重定向时就是请求地址，相对重定向已解析为绝对地址） |
+| `Headers` | `Dictionary(Of String, String)` | 响应头，名称不区分大小写；同名多值由 .NET 以 `", "` 连接（`Set-Cookie` 会被合并，不保证可逐条还原） |
+| `Body` | `Byte()` | 响应体原始字节；无响应体时为空数组（永不为 `Nothing`） |
+| `Text` | `String` | 按响应头 `Content-Type` 的 `charset` 解码的文本（缺省 UTF-8，无法识别 `charset` 时回退 UTF-8）；无响应体时为空字符串 |
+
+**语义**
+
+| 项 | 规则 |
+| --- | --- |
+| 权限 | 需要 `net`；无权限抛 `UnauthorizedAccessException`（与 `HttpGetString` 相同） |
+| 主机白名单 | 沿用 `permissions.net.hosts` 与 `net.dynamic`：未列主机且非 `net = true` 抛 `UnauthorizedAccessException`；重定向的每一跳都重新校验 |
+| 请求构造 | `Method` 只接受 `GET` / `HEAD` / `POST`（不区分大小写；空或空白按 `GET` 处理）；`Headers` 沿用 6.15 的校验（最多 20 个、名称 ≤64 字符、值 ≤1024 字符、禁用报文框架字段）；`POST` 时 `Body` 按 UTF-8 发送，`ContentType` 默认 `application/x-www-form-urlencoded; charset=utf-8`；`GET` / `HEAD` 忽略 `Body` |
+| 重定向 | 最多 **5 跳**；`Location` 缺失或第 6 跳抛 `IOException`；`303` 一律改 `GET`，`301/302` 收到 `POST` 也降级为 `GET` 且不重发请求体，`307/308` 保留方法与请求体；`ResponseUrl` 为最终响应地址 |
+| 跨主机请求头 | 自定义头只发给请求地址的初始主机；重定向到其它主机时不再发送，并在插件事件记录里留一条「自定义请求头未发送到 …」 |
+| 响应体上限 | **8 MiB（8,388,608 字节）**：2xx/3xx 响应超出抛 `IOException`；4xx/5xx 读取至多 8 MiB，超出部分丢弃且不抛异常 |
+| 4xx/5xx | **不抛异常**，照常返回 `PluginHttpResponse`：`StatusCode`、`StatusDescription`、`Headers`、`Body` / `Text`（可为空）与 `ResponseUrl` 照常填充 |
+| 异常 | 无 `net` 权限 / 主机被拦 → `UnauthorizedAccessException`；空地址 / 非法 Method 或 Headers → `ArgumentException`；DNS / 连接 / 超时 / TLS 等网络失败 → `Net.WebException`；重定向超限、缺 `Location`、2xx 响应超 8 MiB → `IOException` |
+| `HEAD` | 无响应体：`Body` 为空数组、`Text` 为空字符串；`Content-Length` 等响应头照常返回 |
+| 线程 | 同步阻塞直到响应读完，不回调插件、不持有锁；可在任意线程调用（在 UI 线程调用会卡界面，请自行评估） |
+| 返回 | 永不返回 `Nothing`；`Body` 为空数组、`Text` 为空字符串而非 `Nothing`；`Headers` 为不区分大小写的字典（键大小写以服务器发送为准） |
+
+- `HttpGetString` / `HttpDownload` / `HttpDownloadResult` 的权限、白名单、重定向、上限、异常与返回值**完全不变**；`PluginHttpOptions` 字段也不变。
+- 报错文案沿用既有约定：「响应超过 8 MB 上限，已中止」「重定向次数过多（超过 5 次）：…」；跨主机未发送请求头的提示写入事件记录（与 6.15 一致）。
+
+### 12.2 下载可观测性：`Host.Downloads` 与下载事件
+
+`Host.Downloads` 是所有插件共享的下载任务表，最多保留最近 **500** 条（优先保留未结束的任务）。它登记两类来源：
+
+| 来源 | 枚举值 | 任务 ID | 说明 |
+| --- | --- | --- | --- |
+| 插件下载 | `PluginDownloadSource.Plugin = 0` | `dl-1`、`dl-2`… | 插件调用 `Host.DownloadFiles` 发起的下载批次 |
+| 启动器内建下载 | `PluginDownloadSource.Launcher = 1` | `launcher-1`、`launcher-2`… | 名称包含「下载」或 `Download` 的顶层启动器下载（经宿主下载事件登记） |
+
+**三个方法**
+
+```vb
+Dim Tasks = Host.Downloads.List()          ' 全部保留任务快照，按 StartTime 升序
+For Each T In Tasks
+    Host.LogInfo($"{T.Id} {T.Name} {T.State} {T.BytesReceived}/{T.TotalBytes}")
+Next
+
+Dim One = Host.Downloads.[Get]("dl-1")     ' 按 ID 查询（不区分大小写）；不存在返回 Nothing
+If One IsNot Nothing AndAlso One.State = PluginDownloadState.Running Then
+    Dim Sent = Host.Downloads.Cancel(One.Id)   ' 请求取消；不等待收尾
+End If
+```
+
+| 方法 | 签名 | 说明 |
+| --- | --- | --- |
+| `List` | `Public Function List() As List(Of PluginDownloadTaskInfo)` | 全部保留中的任务快照（最多 500 条），按 `StartTime` 升序；`StartTime` 相同按 `Id` 序数升序 |
+| `Get` | `Public Function [Get](Id As String) As PluginDownloadTaskInfo` | 按 ID 查询（调用写法 `Host.Downloads.[Get](id)`），ID 不区分大小写；不存在返回 `Nothing` |
+| `Cancel` | `Public Function Cancel(Id As String) As Boolean` | 向任务发出取消请求：`True` = 已发出取消请求；`False` = 不存在、已结束、来源为内建下载或任务句柄尚未就绪；不等待收尾 |
+
+**任务快照 `PluginDownloadTaskInfo`**（是读到时拷贝出的副本，修改它不会影响任务表）
+
+| 属性 | 类型 | 说明 |
+| --- | --- | --- |
+| `Id` | `String` | 任务 ID：插件下载 `"dl-N"`、内建下载 `"launcher-N"`；进程内只增不减 |
+| `Source` | `PluginDownloadSource` | 任务来源：`Plugin = 0` / `Launcher = 1` |
+| `Name` | `String` | 任务标题：插件下载为 `DownloadFiles` 的批次标题（如「插件下载：1 个文件」），内建下载为加载器名称 |
+| `State` | `PluginDownloadState` | `Pending = 0`（已登记、尚未开始，极短状态）、`Running = 1`、`Completed = 2`、`Canceled = 3`、`Failed = 4` |
+| `BytesReceived` | `Long` | 已接收字节数；`Launcher` 来源不统计，恒为 `0` |
+| `TotalBytes` | `Long` | 总字节数（所有文件大小已知时为总和；未知时为 `-1`）；`Launcher` 来源恒为 `-1` |
+| `StartTime` | `DateTime` | 开始时间（UTC，`Kind = Utc`）；`Pending` 时为登记时间，`Running` 时为实际开始时间 |
+| `FinishTime` | `DateTime` | 结束时间（UTC，`Kind = Utc`）；未结束时为 `DateTime.MinValue` |
+| `[Error]` | `String` | 错误信息或失败原因；无错误为空字符串，取消时为 `"已取消"` |
+| `PluginId` | `String` | 发起下载的插件 ID；仅 `Source = Plugin` 时非空，`Launcher` 来源为空字符串 |
+
+**事件载荷补全与 `下载进度`**
+
+`下载开始` 与 `下载完成` 的旧参数位置和顺序不变，新参数追加在后面。只声明旧签名的处理器（如 `Sub(Target As String)`）照常收到前几个参数并继续执行；声明了更多参数而事件参数不够的处理器仍按原方式失败并记日志。
+
+| 事件 | 完整签名（`PluginEvents.GetSignature` 返回值） |
+| --- | --- |
+| `下载开始` | `(target As String, taskId As String, source As String, name As String)` |
+| `下载完成` | `(target As String, success As Boolean, taskId As String, source As String, name As String, bytesReceived As Long, totalBytes As Long, error As String)` |
+| `下载进度` | `(taskId As String, name As String, bytesReceived As Long, totalBytes As Long, state As String)` |
+
+```vb
+' 旧签名：只声明第一个参数，照常工作
+Host.Events.On("下载开始", Sub(Target As String)
+                               Host.LogInfo("开始：" & Target)
+                           End Sub)
+
+' 新签名：接收全部字段（参数名可自定，类型与顺序须一致）
+Host.Events.On("下载完成", Sub(Target As String, Success As Boolean, TaskId As String, Source As String, Name As String, BytesReceived As Long, TotalBytes As Long, ErrorText As String)
+                              Host.LogInfo($"{TaskId}（{Source}）成功={Success} {BytesReceived}/{TotalBytes} {ErrorText}")
+                          End Sub)
+
+Host.Events.On("下载进度", Sub(TaskId As String, Name As String, BytesReceived As Long, TotalBytes As Long, State As String)
+                              ' State："Running" / "Completed" / "Canceled" / "Failed"
+                              If State = "Completed" Then Host.LogInfo("下载完成：" & Name)
+                          End Sub)
+```
+
+- `source` 取值固定字符串 `"plugin"` / `"launcher"`；`taskId` 为 `"dl-N"` / `"launcher-N"`；`name` 是任务标题；`bytesReceived` / `totalBytes` / `error` 取事件发生瞬间任务记录的快照，`totalBytes` 未知为 `-1`，`Launcher` 来源为 `0` / `-1` / 失败原因或空字符串。
+- `下载进度` 只对 `Source = Plugin` 的下载任务发出（内建下载没有字节统计，不发）。同一任务相邻两次事件间隔 **≥ 500 毫秒**（每个任务首次进度与终态不受节流限制）；任务进入终态时**必定**再发一次 `state = "Completed"` / `"Canceled"` / `"Failed"` 的终态事件（先更新记录再入队事件）。
+- `state` 取值 `"Running"` / `"Completed"` / `"Canceled"` / `"Failed"`（与 `PluginDownloadState` 枚举名一致）。
+- 旧路径的 `下载完成` 由内部加载器在下载结束时触发，可能**早于**终态 `下载进度` 入队；订阅方不要依赖二者的相对先后，各自 `EventId` 单调递增（见 12.3）。
+- 事件常量：`PluginEvents.DownloadStarted`（`"下载开始"`）、`PluginEvents.DownloadFinished`（`"下载完成"`）、`PluginEvents.DownloadProgress`（`"下载进度"`）；`PluginEvents.All()` 现为 16 个事件（`DownloadProgress` 紧跟 `DownloadFinished` 之后）。
+
+**范围裁剪（避免误解）**
+
+- 启动器内建下载只跟踪**顶层**任务，来源是宿主既有的下载开始/结束事件流；只记录任务 ID、名称、状态、开始/结束时间，**不提供字节统计**（`BytesReceived = 0`、`TotalBytes = -1`），**不支持 `Cancel`**（恒返回 `False`）。
+- 取消等原因导致收不到结束事件的内建下载，记录会保持 `Running`，**6 小时**后由 `List` / `Get` / `Cancel` 的刷新逻辑标记为 `Failed`，错误信息为「启动器内建下载超时：6 小时内未收到完成事件（可能已被取消）」；内建下载失败时为「启动器内建下载失败」。
+- 插件旧下载路径内部自建的加载器（标题固定以 `插件下载：` 开头）**不**重复登记为 `Launcher` 任务，只产生 `dl-N` 插件任务。
+- `HttpGetString` / `HttpDownload` / `HttpRequest` 这类单次 HTTP 调用**不**进入 `Host.Downloads`；任务表只登记 `DownloadFiles` 批次与上述内建下载事件。
+- 插件任务与内建下载合计最多保留 500 条（优先保留 `Pending` / `Running`）。
+
+### 12.3 事件时间与顺序
+
+v12 起，宿主发布的事件（`启动器就绪`、`游戏启动后`、`下载开始`、`下载完成`、`下载进度` 等）统一进入专用后台线程 **`PCL-PluginEvents`**（`IsBackground = True`），按入队顺序（FIFO）逐个投递：
+
+- 同一个插件收到的事件严格按发布（入队）顺序执行；前一个事件的所有处理器（`OnEnvelope` 与旧式 `On`）执行完才处理下一个。
+- 处理器不再在触发线程 / UI 线程上执行；需要操作界面时请在处理器里用 `Host.RunInUi(...)` 或切回 UI 线程。
+- 处理器慢会拖慢后续宿主事件（单线程 FIFO 的代价）；**不要**在事件处理器里同步等待另一个宿主事件（会自锁或超时），也不要在处理器里做长时间阻塞。
+- 处理器抛出的异常照旧被隔离并记入日志（计入插件熔断），不影响其它插件与启动器。
+- `Host.Events.Emit`（插件自己触发的事件）**仍然同步**在调用线程执行并返回成功执行的处理器数；`EmitAsync` 仍在线程池上执行、不保序。插件事件与宿主事件共用同一个 `EventId` 计数器（统一在发布锁内取号），但插件事件不进宿主队列，所以它的编号可能落在两个已入队、尚未投递的宿主事件之间——跨「宿主事件 / 插件事件」这两类时，投递先后不按 `EventId` 保证。
+- 宿主侧 `EmitPluginEvent` 现在返回入队的订阅数（不再代表同步执行数）。
+
+**带元数据的订阅：`OnEnvelope`**
+
+```vb
+Host.Events.OnEnvelope("游戏启动后", Sub(Env As PluginEventEnvelope)
+                                        Host.LogInfo($"#{Env.EventId} {Env.EventName} @ {Env.TimeUtc:O}，参数 {Env.Args.Length} 个")
+                                    End Sub)
+
+Host.Events.OnEnvelope("关闭前", Sub(Env As PluginEventEnvelope)
+                                      Host.LogInfo("即将关闭")
+                                  End Sub, Priority:=10, OnlyOnce:=True)
+```
+
+| 成员 | 说明 |
+| --- | --- |
+| `PluginEventEnvelope.EventId` | 全局单调递增的事件编号（`Long`，从 1 开始；宿主事件与插件事件共用同一计数器，统一在发布锁内取号；宿主事件的编号递增顺序与投递顺序一致） |
+| `PluginEventEnvelope.EventName` | 事件名（与订阅时使用的名字一致） |
+| `PluginEventEnvelope.TimeUtc` | 事件发生时间（UTC，`Kind = Utc`；在入队时生成，不早于事件产生时刻，不保证等于处理时刻） |
+| `PluginEventEnvelope.Args` | 事件参数（`Object()`，按位置）；旧式 `On` 处理器收到的是它的前 N 个参数 |
+| `PluginEventHandler` | 处理器委托：`Sub(Envelope As PluginEventEnvelope)`，通过 `Host.Events.OnEnvelope` 订阅 |
+
+- 签名：`Public Sub OnEnvelope(EventName As String, Handler As PluginEventHandler, Optional Priority As Integer = 0, Optional OnlyOnce As Boolean = False)`；需要 `events` 权限（没有权限时订阅被拒绝并记事件）。
+- 优先级数字大的先执行（同优先级保持订阅顺序）；`OnlyOnce` 执行一次后移除；`Off` 可按同一个处理器委托退订。
+- 没有订阅者的总线在发布瞬间不入队；处理器快照在发布入队时捕获，之后退订不影响已排队事件，之后新增的订阅者也不会收到已排队事件（`OnlyOnce` 照旧执行后移除）。
+- **旧式 `On(name, handler)` 的处理器仍然工作**：处理器声明了几个参数就传前几个（非 `ParamArray`），所以旧事件追加参数后，只声明旧签名的处理器照常运行；声明了更多参数而事件参数不够的处理器仍按原方式失败并记日志。`OnEnvelope` 处理器总是收到完整信封。
+- 托管接口 `IPclPluginEvents` / `IPclPluginLifecycle` / `IPclPluginLink` / `IPclPluginClosing` 的回调线程与时机**不变**（仍在原触发线程同步执行），不受后台投递影响。
+- 后台线程由首次有订阅者的事件发布时惰性启动，进程生命周期内不退出。
+- 无订阅者的事件照常分配 `EventId` 并递增，`EmitPluginEvent` 返回 0、不入队。
+
+**兼容性**
+
+- v11 及更早插件零改动可用：不删除、不修改任何既有公开类型、属性、方法、枚举值、事件常量值、事件委托签名；不新增权限名（复用 `net` 与 `events`）。
+- 有意的行为更新：`Host.Events.On` 订阅的宿主事件改为在后台线程 `PCL-PluginEvents` 上按 FIFO 投递（见上）；`下载开始` / `下载完成` 参数扩展（旧处理器按声明参数个数收到前缀参数）；`PluginEvents.GetSignature("下载开始" / "下载完成")` 返回新的完整签名，`PluginEvents.All()` 增加 `下载进度`（共 16 个）。
+- 引用 v12 API 的插件声明 `minApiVersion = 12`；`minApiVersion <= 11` 的旧插件继续加载并按旧行为运行。
+
+## API v11（历史版本）
 
 3.11 / v11 把「整合包安装」补成完整能力：装进已有实例、装远程包、装 Quilt 包，并且任务结束能被发起方准确感知。
 
