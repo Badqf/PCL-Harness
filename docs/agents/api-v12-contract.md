@@ -25,6 +25,7 @@
 3. **minApiVersion 语义不变**：加载 DLL 前 `If Info.MinApiVersion > ApiVersionUi Then…`（:1277-1281）、导入安装 `ERR_MIN_API`（:3872-3874）、声明读取（:2011-2015）、导出清单写 `ApiVersionUi`（:3839）全部沿用；`minApiVersion <= 11` 的旧插件继续加载并按旧行为运行，引用 v12 API 的插件声明 `minApiVersion = 12`。
 4. **不改变既有行为**：
    - `HttpGetString`、`HttpDownload`、`HttpDownloadResult` 的权限、白名单、重定向、大小上限、异常与返回值**语义完全不变**（仅共用的私有 `OpenHttp` 被拆成带最终 URL 的私有核心，旧签名保留为包装）。
+   - 例外（3.13.0 缺陷修复）：`HttpGetString` 原先用 .NET Framework 的 `StreamReader` 读响应，流结束时解码器不刷新，响应末尾不完整的 UTF-8 多字节序列会被整段丢弃（返回文本少字）；现改为与 `HttpRequest.Text` 一致，先按字节读取再整体解码，残缺序列变为 U+FFFD。其余语义不变。
    - `PluginHttpOptions` 字段不变（A1 直接复用 Method/Headers/Body/ContentType）。
    - `Host.Events.On(name, handler)`、`Once`、`Off`、`SubscriberCount`、`Emit`、`EmitAsync` 的签名与返回值语义保持不变；`Emit` 仍是**调用线程同步**执行并返回成功执行的处理器数。
    - `IPclPluginEvents` / `IPclPluginDownloads` / `IPclPluginDownloadProgress` / `IPclPluginModpack` 等接口回调的线程与时机不变。
@@ -209,7 +210,7 @@ End Class
    - 在 `Dim Current = Url`（:7052）的**下一行**加：`FinalUrl = Current`
    - 在 `Current = New Uri(New Uri(Current), Location).AbsoluteUri`（:7105）的**下一行**加：`FinalUrl = Current`
 
-> 旧 `OpenHttp` 的调用点（`HttpGetString` :7143、`HttpDownload` :7245 等）不改动；`HttpGetString`/`HttpDownload` 行为零变化。
+> 旧 `OpenHttp` 的调用点（`HttpGetString` :7143、`HttpDownload` :7245 等）不改动；`HttpGetString`/`HttpDownload` 行为零变化（3.13.0 仅按 1.2 第 4 条例外修复了 `HttpGetString` 末尾不完整 UTF-8 序列被丢弃的问题，见 §2.1.2 与 §3 第 22 行）。
 
 #### 2.1.4 A1 语义（必须逐条实现/验证）
 
@@ -736,6 +737,7 @@ Friend Class PluginEventDispatcher
     Private Class WorkItem
         Public Target As PluginEventBus
         Public Envelope As PluginEventEnvelope
+        Public Handlers As List(Of PluginEventBus.Subscription)
     End Class
 
     Private Shared ReadOnly Queue As New System.Collections.Concurrent.ConcurrentQueue(Of WorkItem)
@@ -746,7 +748,11 @@ Friend Class PluginEventDispatcher
     Private Shared NextId As Long = 0
 
     Friend Shared Function NextEventId() As Long
-        Return System.Threading.Interlocked.Increment(NextId)
+        '所有事件（宿主事件与插件 Emit/EmitAsync）的编号都在同一把发布锁内分配
+        SyncLock PublishLock
+            NextId += 1
+            Return NextId
+        End SyncLock
     End Function
 
     ''' <summary>为一次插件事件（Host.Events.Emit / EmitAsync）生成信封：EventId 取全局计数，时间取 UTC 当前时刻。</summary>
@@ -759,17 +765,23 @@ Friend Class PluginEventDispatcher
         }
     End Function
 
-    ''' <summary>宿主事件发布：在锁内分配 EventId、建信封并按总线顺序入队，保证 EventId 顺序 = 入队顺序 = 投递顺序。</summary>
+    ''' <summary>宿主事件发布：在锁内分配 EventId、建信封、按总线捕获订阅快照并入队，保证 EventId 顺序 = 入队顺序 = 投递顺序；入队后的退订或新订阅不影响已排队事件。</summary>
     Friend Shared Function Publish(Buses As List(Of PluginEventBus), EventName As String, Args As Object()) As Long
         SyncLock PublishLock
             Dim Envelope = NewEnvelope(EventName, Args)
             If Buses IsNot Nothing AndAlso Buses.Count > 0 Then
-                EnsureWorker()
+                Dim Queued As Boolean = False
                 For Each Bus As PluginEventBus In Buses
                     If Bus Is Nothing Then Continue For
-                    Queue.Enqueue(New WorkItem With {.Target = Bus, .Envelope = Envelope})
+                    Dim Snapshot As List(Of PluginEventBus.Subscription) = Bus.TakeSnapshot(EventName)
+                    If Snapshot.Count = 0 Then Continue For
+                    Queue.Enqueue(New WorkItem With {.Target = Bus, .Envelope = Envelope, .Handlers = Snapshot})
+                    Queued = True
                 Next
-                Signal.Set()
+                If Queued Then
+                    EnsureWorker()
+                    Signal.Set()
+                End If
             End If
             Return Envelope.EventId
         End SyncLock
@@ -791,7 +803,7 @@ Friend Class PluginEventDispatcher
             Dim Item As WorkItem = Nothing
             Do While Queue.TryDequeue(Item)
                 Try
-                    If Item.Target IsNot Nothing AndAlso Item.Envelope IsNot Nothing Then Item.Target.EmitEnvelope(Item.Envelope)
+                    If Item.Target IsNot Nothing AndAlso Item.Envelope IsNot Nothing Then Item.Target.EmitEnvelope(Item.Envelope, Item.Handlers)
                 Catch ex As Exception
                     Logger.Error(ex, "插件事件后台分发失败：" & If(Item.Envelope Is Nothing, "", Item.Envelope.EventName), LogBehavior.None)
                 End Try
@@ -833,10 +845,11 @@ End Class
 
 #### 2.3.3 `PluginEventBus` 修改（:2938-3113）
 
-1. `Subscription` 类（:2942-2947）增加一个字段：
+1. `Subscription` 类（:2942-2947）增加两个字段：
 
 ```vb
             Public Envelope As Boolean
+            Public Claimed As Boolean
 ```
 
 2. 新增 `OnEnvelope`（放在 `Once`（:2978-2980）之后）：
@@ -887,7 +900,7 @@ End Class
             Return Result
 ```
 
-4. 把 `Emit`（:3066-3100）整段替换为下面两个方法（`Emit` 签名与返回值语义不变；`EmitEnvelope` 为内部入口）：
+4. 把 `Emit`（:3066-3100）整段替换为下面三个方法（`Emit` 签名与返回值语义不变；`EmitEnvelope` 为内部入口；`TakeSnapshot` 在捕获时即认领并移除一次性订阅）：
 
 ```vb
         Public Function Emit(EventName As String, ParamArray Args As Object()) As Integer
@@ -895,21 +908,11 @@ End Class
             Return EmitEnvelope(PluginEventDispatcher.NewEnvelope(EventName, Args))
         End Function
 
-        ''' <summary>API v12：按信封投递（宿主后台线程与插件同步 Emit 共用）。</summary>
-        Friend Function EmitEnvelope(Envelope As PluginEventEnvelope) As Integer
+        ''' <summary>API v12：按信封投递（宿主后台线程与插件同步 Emit 共用）。Snapshot 为 Nothing 时在调用瞬间捕获处理器。</summary>
+        Friend Function EmitEnvelope(Envelope As PluginEventEnvelope, Optional Snapshot As List(Of Subscription) = Nothing) As Integer
             If Envelope Is Nothing OrElse String.IsNullOrWhiteSpace(Envelope.EventName) Then Return 0
             Dim Args As Object() = If(Envelope.Args, New Object() {})
-            Dim Snapshot As New List(Of Subscription)
-            SyncLock _Handlers
-                Dim Items As List(Of Subscription) = Nothing
-                If Not _Handlers.TryGetValue(Envelope.EventName, Items) Then
-                    Items = Nothing
-                End If
-                If Items IsNot Nothing Then
-                    '按优先级降序（OrderByDescending 是稳定排序，同优先级保持订阅顺序）
-                    Snapshot.AddRange(Items.OrderByDescending(Function(S) S.Priority))
-                End If
-            End SyncLock
+            If Snapshot Is Nothing Then Snapshot = TakeSnapshot(Envelope.EventName)
             Dim Executed As Integer = 0
             For Each Item In Snapshot
                 Try
@@ -924,17 +927,36 @@ End Class
                     If OwnerInfo IsNot Nothing Then NotePluginFailure(OwnerInfo, "事件" & Envelope.EventName, ex)
                     Logger.Error(ex, "插件事件处理失败：" & Envelope.EventName, LogBehavior.None)
                 End Try
-                If Item.OnlyOnce Then
-                    SyncLock _Handlers
-                        Dim Items As List(Of Subscription) = Nothing
-                        If _Handlers.TryGetValue(Envelope.EventName, Items) Then
-                            Items.Remove(Item)
-                            If Items.Count = 0 Then _Handlers.Remove(Envelope.EventName)
-                        End If
-                    End SyncLock
-                End If
             Next
             Return Executed
+        End Function
+
+        ''' <summary>API v12：捕获某个事件当前的处理器快照（按优先级降序，同优先级保持订阅顺序）。一次性订阅在捕获时即被认领并移除，保证只执行一次。</summary>
+        Friend Function TakeSnapshot(EventName As String) As List(Of Subscription)
+            Dim Result As New List(Of Subscription)
+            If String.IsNullOrWhiteSpace(EventName) Then Return Result
+            SyncLock _Handlers
+                Dim Items As List(Of Subscription) = Nothing
+                If _Handlers.TryGetValue(EventName, Items) AndAlso Items IsNot Nothing Then
+                    Dim Claimed As List(Of Subscription) = Nothing
+                    For Each S As Subscription In Items.OrderByDescending(Function(X) X.Priority)
+                        If S.OnlyOnce Then
+                            If S.Claimed Then Continue For
+                            S.Claimed = True
+                            If Claimed Is Nothing Then Claimed = New List(Of Subscription)
+                            Claimed.Add(S)
+                        End If
+                        Result.Add(S)
+                    Next
+                    If Claimed IsNot Nothing Then
+                        For Each S As Subscription In Claimed
+                            Items.Remove(S)
+                        Next
+                        If Items.Count = 0 Then _Handlers.Remove(EventName)
+                    End If
+                End If
+            End SyncLock
+            Return Result
         End Function
 ```
 
@@ -964,6 +986,8 @@ End Class
         Return Subscribers
     End Function
 ```
+
+> 说明：`EmitPluginEvent` 预扫描得到的 `SubscriberCount` 只用于日志与返回值；入队前可能有并发订阅或退订，实际入队的处理器以 `Publish` 内 `TakeSnapshot` 的结果为准（空快照不入队），所以并发下返回值与真正入队的订阅数可能略有出入。
 
 #### 2.3.5 `RaiseDownloadStarted` / `RaiseDownloadFinished` 修改（:2431-2453）
 
@@ -1061,7 +1085,7 @@ End Class
 | 旧式处理器 | `Host.Events.On(name, handler)` 签名不变；宿主事件的新增载荷参数追加在末尾，旧处理器按声明参数个数收到前缀参数（见 2.3.3 的 `AdaptArguments`）；声明参数多于事件参数时仍按原方式失败并记日志 |
 | 插件事件 | `Host.Events.Emit` 同步执行并返回成功执行的处理器数（不变）；`EmitAsync` 仍走线程池（不保序）；两者分配的信封同样带 `EventId`/`TimeUtc`，`OnEnvelope` 处理器同步（`Emit`）或在线程池（`EmitAsync`）收到信封 |
 | 无订阅者 | 宿主事件照常分配 EventId 并递增（便于日志/测试对齐），`EmitPluginEvent` 返回 0，不入队 |
-| 订阅后到达 | `EmitPluginEvent` 在发布瞬间为各总线捕获处理器快照；快照为空的总线不投递该事件（与旧行为：无订阅者不执行一致）；快照随任务入队，之后退订仍按快照执行、之后新增的订阅者也不会收到该事件；`OnlyOnce` 照旧执行后移除 |
+| 订阅后到达 | `EmitPluginEvent` 在发布瞬间为各总线捕获处理器快照；快照为空的总线不投递该事件（与旧行为：无订阅者不执行一致）；快照随任务入队，之后退订仍按快照执行、之后新增的订阅者也不会收到该事件；`OnlyOnce` 在捕获快照时认领并移除（连续发布或并发 Emit 也只执行一次） |
 | 阻塞影响 | 处理器慢会延迟后续宿主事件（单线程 FIFO 的代价）；插件不应在处理器内同步等待另一个宿主事件（会自锁/超时） |
 
 ---
@@ -1076,10 +1100,10 @@ End Class
 | 4 | :2804-2808 | `Public Shared Function All() As String()` | 加 `DownloadProgress` |
 | 5 | :2829-2832 | `Case DownloadStarted.ToLowerInvariant()` / `Case DownloadFinished.ToLowerInvariant()` | 替换签名并加 `DownloadProgress` 分支 |
 | 6 | :2938 之前 | `Public Class PluginEventBus` | 插入 `PluginEventEnvelope`、`PluginEventHandler`、`PluginEventDispatcher`（2.3.1） |
-| 7 | :2942-2947 | `Private Class Subscription` … `End Class` | 加 `Public Envelope As Boolean` |
+| 7 | :2942-2947 | `Friend Class Subscription` … `End Class` | 加 `Public Envelope As Boolean`、`Public Claimed As Boolean` |
 | 8 | :2980 之后 | `Public Sub Once(EventName As String, Handler As [Delegate], Optional Priority As Integer = 0)` 的 `End Sub` | 插入 `OnEnvelope` |
 | 9 | :3023-3053 | `Private Shared Function AdaptArguments(Handler As [Delegate], Args As Object()) As Object()` | 非 ParamArray 分支替换为截断逻辑 |
-| 10 | :3066-3100 | `Public Function Emit(EventName As String, ParamArray Args As Object()) As Integer` | 整段替换为 `Emit` + `EmitEnvelope` |
+| 10 | :3066-3100 | `Public Function Emit(EventName As String, ParamArray Args As Object()) As Integer` | 整段替换为 `Emit` + `EmitEnvelope` + `TakeSnapshot` |
 | 11 | :3454-3466 | `Public Function EmitPluginEvent(EventName As String, ParamArray Args As Object()) As Integer` | 整段替换为 2.3.4 代码 |
 | 12 | :4644 之后 | `PluginHttpOptions` 的 `End Class` | 插入 `PluginHttpResponse` |
 | 13 | :4696 之后 | `PluginDownloadFileProgress` 的 `End Class`（下一行是 `Public Interface IPclPluginDownloadProgress`） | 插入 `PluginDownloadSource`、`PluginDownloadState`、`PluginDownloadTaskInfo`、`PluginDownloadTaskRecord`、`PluginDownloadManager`（2.2.1/2.2.2） |
@@ -1091,7 +1115,7 @@ End Class
 | 19 | :6608-6623 | `Private Sub EmitPlanProgress(...)` | :6619 后插 `Plan.ProgressBytes = Bytes` 与 `SyncPlanRecord` |
 | 20 | :6680 之后 | `EmitDownloadsFinished` 的 `End Sub`（下一行是 `EmitDownloadProgress` 注释） | 插入 `EmitDownloadProgressEvent` |
 | 21 | :7051 | `Private Function OpenHttp(Url As String, Optional OnRequest As Action(Of Net.HttpWebRequest) = Nothing, …` | 拆为 `OpenHttp` 包装 + `OpenHttpWithFinalUrl`（2.1.3） |
-| 22 | :7132 之后 | `HttpGetString(Url As String, Options As PluginHttpOptions) As String` 的 `End Function` | 插入 `HttpRequest` 两个重载 + `CopyPluginHttpHeaders` + `ReadPluginHttpBody` + `DecodePluginHttpBody`（2.1.2） |
+| 22 | :7132 之后 | `HttpGetString(Url As String, Options As PluginHttpOptions) As String` 的 `End Function` | 插入 `HttpRequest` 两个重载 + `CopyPluginHttpHeaders` + `ReadPluginHttpBody` + `DecodePluginHttpText` + `DecodePluginHttpBody`（2.1.2）；同时把 `HttpGetString(Url, Options)` 中的 `StreamReader` 读取改为 `DecodePluginHttpText(ReadPluginHttpBody(Response.GetResponseStream(), True))`（见 1.2 第 4 条例外） |
 | 23 | :7300 之后 | `Public ReadOnly Events As New PluginEventBus()` | 插入 `Public ReadOnly Downloads As New PluginDownloadManager()` |
 
 > 以上均为 `Plain Craft Launcher 2\Modules\ModPlugin.vb` 一个文件；行号随插入会漂移，施工时按锚文本定位。所有新增/修改代码必须保持文件为 **UTF-8 无 BOM、纯 LF**。

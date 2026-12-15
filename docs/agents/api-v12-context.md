@@ -1,5 +1,7 @@
 # API v12 上下文切片（Scout 只读调研）
 
+> 状态说明（2026-12-16）：本文是实现前（3.12.4 基线）的只读调研快照，文中的行号与旧行为描述（如 `Emit` 同步执行、`OnlyOnce` 执行后移除等）已被 API v12 实际实现与 `api-v12-contract.md` 取代；现行契约以 `api-v12-contract.md` 与源码为准。
+
 > 基线：工作树当前状态，未改动任何源文件；行号已用 grep/read 逐条核对。
 > 源文件（仓库相对路径）：
 > - `Plain Craft Launcher 2/Modules/ModPlugin.vb`（7351 行；UTF-8 无 BOM、纯 LF；`Public Module ModPlugin`）
@@ -591,7 +593,7 @@ Public Class PluginEventBus                                                     
         ' 锁内快照并按 Priority 降序（OrderByDescending 稳定）: L3069-3078
         ' For Each Item In Snapshot: Item.Handler.DynamicInvoke(AdaptArguments(Item.Handler, Args)) : Executed += 1 'L3080-3083
         ' Catch: PluginDevLog.Error("事件总线", ...) + NotePluginFailure(OwnerInfo, "事件" & EventName, ex) + Logger.Error 'L3084-3088
-        ' OnlyOnce 在处理器执行后从 _Handlers 移除 'L3089-3097
+        ' OnlyOnce 在处理器执行后从 _Handlers 移除 'L3089-3097（已过时：v12 实现改为在捕获快照时认领并移除，见 api-v12-contract.md 2.3.3 TakeSnapshot）
     End Function
     Public Sub EmitAsync(EventName As String, ParamArray Args As Object())      'L3103-3112（Task.Run 里调 Emit）
 End Class
@@ -667,7 +669,7 @@ End Function
 4. **`OpenHttp` 不是公开 API**：`Private Function OpenHttp` 在 `PluginHost` 内（ModPlugin.vb:7051），v12 若要新公开 HTTP 能力应在 `PluginHost` 增加公开方法并复用 `OpenHttp`，不要改 `Private` 为 `Public` 暴露内部签名（`Net.HttpWebResponse` 不属于插件契约）。
 5. **`ApiVersionUi` 位置**：`Plain Craft Launcher 2/Modules/ModPlugin.vb:477`（当前 11）。v12 要把所有新接口/事件/字段放好后把它改为 12；`GetSignature` 里新事件要加分支（:2811-2838），`PluginEvents.All()`（:2805-2807）也要补。`ApiVersion`（:15，仍为 1）是清单内部版本，不要当兼容闸门。
 6. **`plugin.json` 的 `minApiVersion` 校验**共有三处：加载 DLL 前 `If Info.MinApiVersion > ApiVersionUi Then Info.[Error] = ...; Return`（ModPlugin.vb:1277-1281）；导入安装时 `Return ImportFail("ERR_MIN_API", ...)`（:3872-3874）；清单解析读 `Json("minApiVersion")` 到 `Info.MinApiVersion`（:2011-2015）。另外插件页显示最低 API（`Pages/PagePlugin.xaml.vb:442`）、导出插件清单时写 `{"minApiVersion", ApiVersionUi}`（ModPlugin.vb:3839）。改 `ApiVersionUi` 不会自动影响已装插件，但新导出/校验都跟着变。
-7. **事件顺序/线程**：`Emit` 在调用线程同步执行，处理器异常被捕获并计入插件熔断（`NotePluginFailure`），`OnlyOnce` 处理器在执行后才移除；`EmitAsync` 走线程池且**不保序**。新增事件时若要求“时间与顺序”可观测，需明确在哪个线程、是否排队；不要假设 UI 线程（`RaiseDownloadStarted/Finished` 在下载线程触发，`RaiseGameLaunching/Launched/Exited` 在启动流程线程触发）。
+7. **事件顺序/线程**：`Emit` 在调用线程同步执行，处理器异常被捕获并计入插件熔断（`NotePluginFailure`），`OnlyOnce` 处理器在执行后才移除（已过时：v12 已改为后台单线程按发布顺序投递，`OnlyOnce` 在捕获快照时即认领并移除，见 api-v12-contract.md 2.3.1/2.3.3）；`EmitAsync` 走线程池且**不保序**。新增事件时若要求“时间与顺序”可观测，需明确在哪个线程、是否排队；不要假设 UI 线程（`RaiseDownloadStarted/Finished` 在下载线程触发，`RaiseGameLaunching/Launched/Exited` 在启动流程线程触发）。
 8. **`PluginEventBus.On` 两参数重载**（:2954）为已编译 v5 插件保留，删了会 `MissingMethodException`；给 `On` 加参数时必须保留或新增独立重载。
 9. **`LoaderTaskbar` 会自动移除卡片**（ModLoader.vb:697-704）：任何基于它的“可观测性”都会丢历史；`LoaderTaskbarAdd` 接受 `LoaderCombo(Of T)`，直接 `Add(LoaderTask)` 的既有调用（ModPlugin.vb:3448、ModSecret.vb:481）也是先例。
 10. **旧下载路径 `RunLegacyDownloads` 的坑**：不能调 `Loader.WaitForExit()`（会以 `Input=Nothing` 再次 `Start()` 重新下载，ModPlugin.vb:6094）；`NetFile` 状态映射里 `WaitingToCheck/WaitingToDownload/Connecting → Waiting`，其余非终态一律 `Downloading`（:6048-6053）；`NetFile.FileSize` 的 `-2/-1` 是哨兵值（ModNet.vb:666）。

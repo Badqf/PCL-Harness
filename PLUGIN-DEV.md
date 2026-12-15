@@ -1236,7 +1236,7 @@ R2.Headers.TryGetValue("Retry-After", RetryAfter)
 | 线程 | 同步阻塞直到响应读完，不回调插件、不持有锁；可在任意线程调用（在 UI 线程调用会卡界面，请自行评估） |
 | 返回 | 永不返回 `Nothing`；`Body` 为空数组、`Text` 为空字符串而非 `Nothing`；`Headers` 为不区分大小写的字典（键大小写以服务器发送为准） |
 
-- `HttpGetString` / `HttpDownload` / `HttpDownloadResult` 的权限、白名单、重定向、上限、异常与返回值**完全不变**；`PluginHttpOptions` 字段也不变。
+- `HttpGetString` / `HttpDownload` / `HttpDownloadResult` 的权限、白名单、重定向、上限、异常与返回值**完全不变**；`PluginHttpOptions` 字段也不变。（3.13.0 顺带修复：`HttpGetString` 读取响应末尾不完整的 UTF-8 多字节序列时，旧实现经 .NET Framework `StreamReader` 读取会丢掉尾部残缺字节、返回文本少字；现改为与 `HttpRequest.Text` 相同，先按字节读取再整体解码，残缺序列变为 U+FFFD。）
 - 报错文案沿用既有约定：「响应超过 8 MB 上限，已中止」「重定向次数过多（超过 5 次）：…」；跨主机未发送请求头的提示写入事件记录（与 6.15 一致）。
 
 ### 12.2 下载可观测性：`Host.Downloads` 与下载事件
@@ -1356,8 +1356,8 @@ Host.Events.OnEnvelope("关闭前", Sub(Env As PluginEventEnvelope)
 | `PluginEventHandler` | 处理器委托：`Sub(Envelope As PluginEventEnvelope)`，通过 `Host.Events.OnEnvelope` 订阅 |
 
 - 签名：`Public Sub OnEnvelope(EventName As String, Handler As PluginEventHandler, Optional Priority As Integer = 0, Optional OnlyOnce As Boolean = False)`；需要 `events` 权限（没有权限时订阅被拒绝并记事件）。
-- 优先级数字大的先执行（同优先级保持订阅顺序）；`OnlyOnce` 执行一次后移除；`Off` 可按同一个处理器委托退订。
-- 没有订阅者的总线在发布瞬间不入队；处理器快照在发布入队时捕获，之后退订不影响已排队事件，之后新增的订阅者也不会收到已排队事件（`OnlyOnce` 照旧执行后移除）。
+- 优先级数字大的先执行（同优先级保持订阅顺序）；`OnlyOnce` 在捕获快照时即被认领并移除（同一次事件被连续或并发发布多次也只执行一次）；`Off` 可按同一个处理器委托退订。
+- 没有订阅者的总线在发布瞬间不入队；处理器快照在发布入队时捕获，之后退订不影响已排队事件，之后新增的订阅者也不会收到已排队事件（`OnlyOnce` 在捕获快照时认领并移除，不会因为两次发布都拿到旧快照而执行两次）。
 - **旧式 `On(name, handler)` 的处理器仍然工作**：处理器声明了几个参数就传前几个（非 `ParamArray`），所以旧事件追加参数后，只声明旧签名的处理器照常运行；声明了更多参数而事件参数不够的处理器仍按原方式失败并记日志。`OnEnvelope` 处理器总是收到完整信封。
 - 托管接口 `IPclPluginEvents` / `IPclPluginLifecycle` / `IPclPluginLink` / `IPclPluginClosing` 的回调线程与时机**不变**（仍在原触发线程同步执行），不受后台投递影响。
 - 后台线程由首次有订阅者的事件发布时惰性启动，进程生命周期内不退出。

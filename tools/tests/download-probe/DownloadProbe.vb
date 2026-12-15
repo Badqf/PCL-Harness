@@ -795,10 +795,12 @@ Public Class DownloadProbePlugin
             Fails.Add("8 异常 " & ex.GetType().Name & "：" & ex.Message)
         End Try
 
-        ' 9）HttpGetString 兼容
+        ' 9）HttpGetString 兼容：固定 token（种子 8）时 32 字节 Pattern 末字节为 0xC9（2 字节 UTF-8 前导字节），
+        '    末尾不完整的序列必须按 UTF-8 解码成替换符，而不是被 .NET Framework 的 StreamReader 在流结束时悄悄吞掉
         Try
-            Dim S As String = HostRef.HttpGetString(BaseUrl & "/v12/text/" & Token & "/32")
-            Dim Expect As String = Encoding.UTF8.GetString(Pattern(32, Token))
+            Const EdgeToken As String = "resp-803b4fba"
+            Dim S As String = HostRef.HttpGetString(BaseUrl & "/v12/text/" & EdgeToken & "/32")
+            Dim Expect As String = Encoding.UTF8.GetString(Pattern(32, EdgeToken))
             If Not String.Equals(If(S, ""), Expect, StringComparison.Ordinal) Then Fails.Add("9 HttpGetString 不符 len=" & If(S, "").Length.ToString())
         Catch ex As Exception
             Fails.Add("9 异常 " & ex.GetType().Name & "：" & ex.Message)
@@ -1598,6 +1600,41 @@ Public Class DownloadProbePlugin
             HostRef.Events.Off("下载开始", HOff)
         End Try
 
+        ' 5b）OnlyOnce 在捕获快照时原子认领：连续发布与并发同步 Emit 都只执行一次
+        Dim OnceRapidCount As Integer = 0
+        Dim HRapidOnce As PluginEventHandler = Sub(Env As PluginEventEnvelope)
+            System.Threading.Interlocked.Increment(OnceRapidCount)
+        End Sub
+        Dim HSyncOnce As PluginEventHandler = Sub(Env As PluginEventEnvelope)
+            System.Threading.Interlocked.Increment(OnceRapidCount)
+        End Sub
+        Try
+            HostRef.Events.OnEnvelope("下载开始", HRapidOnce, OnlyOnce:=True)
+            ModPlugin.RaiseDownloadStarted("下载测试：顺序5c-" & Token)
+            ModPlugin.RaiseDownloadStarted("下载测试：顺序5c-" & Token)
+            ModPlugin.RaiseDownloadFinished("下载测试：顺序5c-" & Token, True)
+            ModPlugin.RaiseDownloadFinished("下载测试：顺序5c-" & Token, True)
+            System.Threading.Thread.Sleep(400)
+            If OnceRapidCount <> 1 Then Fails.Add("5b 连续发布 OnlyOnce 执行次数=" & OnceRapidCount.ToString())
+
+            OnceRapidCount = 0
+            HostRef.Events.OnEnvelope("插件测试并发", HSyncOnce, OnlyOnce:=True)
+            Dim EmitWorkers(3) As System.Threading.Thread
+            For i = 0 To 3
+                EmitWorkers(i) = New System.Threading.Thread(Sub() HostRef.Events.Emit("插件测试并发", i))
+                EmitWorkers(i).IsBackground = True
+                EmitWorkers(i).Start()
+            Next
+            For i = 0 To 3
+                EmitWorkers(i).Join(3000)
+            Next
+            If OnceRapidCount <> 1 Then Fails.Add("5b 并发同步 Emit OnlyOnce 执行次数=" & OnceRapidCount.ToString())
+        Catch ex As Exception
+            Fails.Add("5b 异常 " & ex.GetType().Name & "：" & ex.Message)
+        Finally
+            HostRef.Events.Off("下载开始", HRapidOnce)
+            HostRef.Events.Off("插件测试并发", HSyncOnce)
+        End Try
         ' 6）插件自有事件：Emit 同步返回、On/OnEnvelope 均收到
         Dim SyncLock6 As New Object()
         Dim SyncCount As Integer = 0

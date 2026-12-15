@@ -3077,7 +3077,7 @@ End Class
 
     ''' <summary>
     ''' API v6：事件总线。插件用 Host.Events.On("事件名", Sub(...) ...) 订阅。
-    ''' 支持优先级（数值大的先执行）、一次性订阅（执行后自动移除）与异步分发。
+    ''' 支持优先级（数值大的先执行）、一次性订阅（捕获快照时认领并移除，保证只执行一次）与异步分发。
     ''' </summary>
     Public Class PluginEventBus
         '属于哪个插件（用于把处理器异常计入该插件的熔断计数）
@@ -3089,6 +3089,7 @@ End Class
             Public OnlyOnce As Boolean
             Public Owner As String
             Public Envelope As Boolean
+            Public Claimed As Boolean
         End Class
 
         Private ReadOnly _Handlers As New Dictionary(Of String, List(Of Subscription))(StringComparer.OrdinalIgnoreCase)
@@ -3230,15 +3231,31 @@ End Class
             Return EmitEnvelope(PluginEventDispatcher.NewEnvelope(EventName, Args))
         End Function
 
-        ''' <summary>API v12：捕获某个事件当前的处理器快照（按优先级降序，同优先级保持订阅顺序）。</summary>
+        ''' <summary>API v12：捕获某个事件当前的处理器快照（按优先级降序，同优先级保持订阅顺序）。一次性订阅在捕获时即被认领并移除，保证只执行一次。</summary>
         Friend Function TakeSnapshot(EventName As String) As List(Of Subscription)
             Dim Result As New List(Of Subscription)
             If String.IsNullOrWhiteSpace(EventName) Then Return Result
             SyncLock _Handlers
                 Dim Items As List(Of Subscription) = Nothing
                 If _Handlers.TryGetValue(EventName, Items) AndAlso Items IsNot Nothing Then
+                    Dim Claimed As List(Of Subscription) = Nothing
                     '按优先级降序（OrderByDescending 是稳定排序，同优先级保持订阅顺序）
-                    Result.AddRange(Items.OrderByDescending(Function(S) S.Priority))
+                    For Each S As Subscription In Items.OrderByDescending(Function(X) X.Priority)
+                        If S.OnlyOnce Then
+                            '一次性订阅在捕获快照时原子认领并移除：快照尚未被处理时再次发布，也不会重复执行
+                            If S.Claimed Then Continue For
+                            S.Claimed = True
+                            If Claimed Is Nothing Then Claimed = New List(Of Subscription)
+                            Claimed.Add(S)
+                        End If
+                        Result.Add(S)
+                    Next
+                    If Claimed IsNot Nothing Then
+                        For Each S As Subscription In Claimed
+                            Items.Remove(S)
+                        Next
+                        If Items.Count = 0 Then _Handlers.Remove(EventName)
+                    End If
                 End If
             End SyncLock
             Return Result
@@ -3263,15 +3280,7 @@ End Class
                     If OwnerInfo IsNot Nothing Then NotePluginFailure(OwnerInfo, "事件" & Envelope.EventName, ex)
                     Logger.Error(ex, "插件事件处理失败：" & Envelope.EventName, LogBehavior.None)
                 End Try
-                If Item.OnlyOnce Then
-                    SyncLock _Handlers
-                        Dim Items As List(Of Subscription) = Nothing
-                        If _Handlers.TryGetValue(Envelope.EventName, Items) Then
-                            Items.Remove(Item)
-                            If Items.Count = 0 Then _Handlers.Remove(Envelope.EventName)
-                        End If
-                    End SyncLock
-                End If
+
             Next
             Return Executed
         End Function
@@ -7779,20 +7788,9 @@ Public Class PluginHost
         Dim Notes As New List(Of String)
         Try
             Using Response = OpenHttp(Url, Nothing, 15000, 15000, RequestOptions, Nothing, Notes)
-                Using Reader As New IO.StreamReader(Response.GetResponseStream(), Encoding.UTF8)
-                    Dim Buffer(8191) As Char
-                    Dim Builder As New Text.StringBuilder()
-                    Dim Total As Long = 0
-                    While True
-                        Dim Read = Reader.Read(Buffer, 0, Buffer.Length)
-                        If Read <= 0 Then Exit While
-                        Builder.Append(Buffer, 0, Read)
-                        Total += Read
-                        'v7.4（安全审计 V4）：没有上限的 ReadToEnd 会被超大响应拖垮内存
-                        If Total > 8L * 1024 * 1024 Then Throw New IO.IOException("响应超过 8 MB 上限，已中止")
-                    End While
-                    Return Builder.ToString()
-                End Using
+                'API v12：先按字节读取（上限 8 MiB）再解码。.NET Framework 的 StreamReader 在流结束时不会刷新解码器，
+                '末尾不完整的 UTF-8 多字节序列会被整段吞掉（返回的文本少字），因此与 HttpRequest 的 Text 一样走 Encoding.GetString。
+                Return DecodePluginHttpText(ReadPluginHttpBody(Response.GetResponseStream(), True))
             End Using
         Finally
             For Each Note In Notes
@@ -7887,6 +7885,28 @@ Public Class PluginHost
         End Using
     End Function
 
+    ''' <summary>把文本响应体解码为字符串：按 BOM 识别 UTF-8 / UTF-16 / UTF-32（UTF-8 时去掉 BOM），缺省 UTF-8。</summary>
+    Private Shared Function DecodePluginHttpText(Body As Byte()) As String
+        If Body Is Nothing OrElse Body.Length = 0 Then Return ""
+        Dim Codec As System.Text.Encoding = Encoding.UTF8
+        Dim Offset As Integer = 0
+        If Body.Length >= 4 AndAlso Body(0) = &HFF AndAlso Body(1) = &HFE AndAlso Body(2) = 0 AndAlso Body(3) = 0 Then
+            Codec = New System.Text.UTF32Encoding(False, False)
+            Offset = 4
+        ElseIf Body.Length >= 4 AndAlso Body(0) = 0 AndAlso Body(1) = 0 AndAlso Body(2) = &HFE AndAlso Body(3) = &HFF Then
+            Codec = New System.Text.UTF32Encoding(True, False)
+            Offset = 4
+        ElseIf Body.Length >= 3 AndAlso Body(0) = &HEF AndAlso Body(1) = &HBB AndAlso Body(2) = &HBF Then
+            Offset = 3
+        ElseIf Body.Length >= 2 AndAlso Body(0) = &HFF AndAlso Body(1) = &HFE Then
+            Codec = Encoding.Unicode
+            Offset = 2
+        ElseIf Body.Length >= 2 AndAlso Body(0) = &HFE AndAlso Body(1) = &HFF Then
+            Codec = Encoding.BigEndianUnicode
+            Offset = 2
+        End If
+        Return Codec.GetString(Body, Offset, Body.Length - Offset)
+    End Function
     ''' <summary>按 Content-Type 的 charset 解码响应体；缺省或非法时回退 UTF-8。</summary>
     Private Shared Function DecodePluginHttpBody(Body As Byte(), Headers As Dictionary(Of String, String)) As String
         If Body Is Nothing OrElse Body.Length = 0 Then Return ""
