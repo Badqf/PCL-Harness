@@ -6,12 +6,12 @@ Public Module ModBase
 #Region "声明"
 
     '下列版本信息由更新器自动修改
-    Public Const VersionBaseName As String = "3.13.1" '显示用版本名'
+    Public Const VersionBaseName As String = "3.13.2" '显示用版本名'
     Public Const CommitHash As String = "" 'Commit Hash，由 GitHub Workflow 自动替换
 #If RELEASE Then
-    Public Const VersionCode As Integer = 500 '正式版
+    Public Const VersionCode As Integer = 501 '正式版
 #Else
-    Public Const VersionCode As Integer = 500 '快照版
+    Public Const VersionCode As Integer = 501 '快照版
 #End If
 
     '版本信息
@@ -812,16 +812,17 @@ Public Module ModBase
     ''' <summary>
     ''' 重启启动器：先带 --wait 启动新实例，再正常退出当前实例。
     ''' </summary>
-    Public Sub RestartLauncher()
+    Public Function RestartLauncher() As Boolean
         Try
             StartProcess(New ProcessStartInfo(PathExe) With {.UseShellExecute = True, .Arguments = "--wait"})
         Catch ex As Exception
             Logger.Warn(ex, "重启启动器失败")
-            Return
+            Return False
         End Try
         Logger.Info("已请求重启启动器")
         ModMain.FrmMain?.EndProgram(False)
-    End Sub
+        Return True
+    End Function
 
     Public Class RestartException
         Inherits Exception

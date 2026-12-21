@@ -27,6 +27,10 @@ Public Class FormMain
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
+            If LastVersion < 501 Then 'PCL Harness 3.13.2
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 首次启动自动迁移旧 PCL 数据后的结果页新增「放弃迁移并重启」，确认后会清空 PCL Harness 自己的配置、用户数据与注册表并以全新的首次启动状态重启，旧 PCL 的数据保持原样。"))
+            End If
             If LastVersion < 500 Then 'PCL Harness 3.13.1
                 FeatureCount += 2
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(1, "修复: 修正「你知道吗」提示中与实际不符的说明，涉及 F11 用途、预设入口、插件设置、联机页面插件、数据目录、首次迁移、百宝箱清理与自定义下载位置。"))

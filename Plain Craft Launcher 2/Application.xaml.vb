@@ -9,15 +9,22 @@ Public Class Application
             '核心初始化
             MeloongCore.Main.Init("PCLHarness")
             MeloongCore.Wpf.Main.Init()
-            '把旧版注册表设置迁移到独立根（只做一次），避免与原版 PCL 互相覆盖
-            ModFirstRun.MigrateRegistry()
             If Not (e.Args.Contains("--update") OrElse e.Args.Contains("--gpu") OrElse e.Args.Contains("--memory")) Then '若是通过命令行调用，则不检查单例、不轮换日志（#9137）
                 WaitingMutex(e)
+                '上一次在首次启动结果页选择了「放弃迁移并重启」：在初始化日志、读取设置之前清空 PCL Harness 自有数据
+                ModFirstRun.ProcessPendingReset()
+                '把旧版注册表设置迁移到独立根（只做一次），避免与原版 PCL 互相覆盖（已经放弃过迁移时不迁移）
+                ModFirstRun.MigrateRegistry()
                 Logger.Instance = New PclLogger With {.logFolder = Paths.BaseThenName, .MinLevel = If(ModeDebug, LogLevel.Trace, LogLevel.Info)}
+                '汇报放弃迁移的清理结果（若清理失败会提示用户）
+                ModFirstRun.ReportPendingReset()
                 '首次启动：在读取设置之前自动迁移旧 PCL 的数据，迁移来的 Setup.ini 本次启动即生效（#首次启动自动迁移）
                 ModFirstRun.AutoMigrateOnStartup()
                 '一次性导入旧版启动器的正版登录信息（只对开源构建有效，官方 PCL 的密文无法解密）
                 ModFirstRun.TryImportLegacyLogin()
+            Else
+                '把旧版注册表设置迁移到独立根（只做一次），避免与原版 PCL 互相覆盖
+                ModFirstRun.MigrateRegistry()
             End If
             '提升主线程优先级
             Thread.CurrentThread.Priority = ThreadPriority.Highest

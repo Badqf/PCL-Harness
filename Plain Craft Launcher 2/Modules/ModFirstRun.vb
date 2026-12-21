@@ -22,6 +22,14 @@ Public Module ModFirstRun
     Public ReadOnly Property PathNewBase As String = Paths.BaseThenName
     ''' <summary>新数据目录（%AppData%\PCLHarness\）。</summary>
     Public ReadOnly Property PathNewAppData As String = Paths.AppDataThenName
+    ''' <summary>
+    ''' 结果页点了「放弃迁移并重启」后写入的待处理标记：重启后由新进程在读取日志与设置之前清空 PCL Harness 的自有数据。
+    ''' </summary>
+    Public ReadOnly Property PathReset As String = Paths.BaseThenName & "FirstRun.reset"
+    ''' <summary>
+    ''' 已经放弃迁移并清空 PCL Harness 数据后写入的永久标记：之后不再自动迁移旧 PCL 数据，也不再弹出首次启动指引。
+    ''' </summary>
+    Public ReadOnly Property PathCancelled As String = Paths.BaseThenName & "FirstRun.cancelled"
 
     ''' <summary>
     ''' 把旧版（PCLDebug）的注册表设置一次性复制到本程序的独立根（PCLHarness），
@@ -29,6 +37,7 @@ Public Module ModFirstRun
     ''' </summary>
     Public Sub MigrateRegistry()
         Try
+            If IsMigrationCancelled() Then Return
             Using NewKey = Registry.CurrentUser.CreateSubKey("Software\PCLHarness")
                 If NewKey Is Nothing OrElse NewKey.ValueCount > 0 Then Return
                 Using OldKey = Registry.CurrentUser.OpenSubKey("Software\PCLDebug")
@@ -50,6 +59,11 @@ Public Module ModFirstRun
         Return Not File.Exists(PathMarker)
     End Function
 
+    ''' <summary>用户已经选择「放弃迁移并重启」：不再自动迁移、导入登录信息或弹出首次启动指引。</summary>
+    Public Function IsMigrationCancelled() As Boolean
+        Return File.Exists(PathCancelled) OrElse File.Exists(PathReset)
+    End Function
+
     ''' <summary>
     ''' 尝试把旧版启动器里的正版登录信息导入本程序（一次性）。
     ''' 只从 PCLDebug（开源构建）读取：这些构建的设备识别码与本程序一致，加密数据可以直接复用；
@@ -57,6 +71,7 @@ Public Module ModFirstRun
     ''' </summary>
     Public Sub TryImportLegacyLogin()
         Try
+            If IsMigrationCancelled() Then Return
             Using NewKey = Registry.CurrentUser.CreateSubKey("Software\" & RegFolder)
                 If NewKey Is Nothing Then Return
                 If NewKey.GetValue("LoginImportDone") IsNot Nothing Then Return
@@ -110,6 +125,7 @@ Public Module ModFirstRun
     ''' </summary>
     Public Function ShouldShowAgain() As Boolean
         Try
+            If IsMigrationCancelled() Then Return False
             If Not File.Exists(PathSkip) Then Return False
             Dim Touched As Boolean = False
             For Each Line In File.ReadAllLines(PathSkip)
@@ -176,6 +192,154 @@ Public Module ModFirstRun
         Catch ex As Exception
             Logger.Error(ex, "写入首次启动标记失败", LogBehavior.None)
         End Try
+    End Sub
+
+    Private PendingResetAttempted As Boolean
+    Private ReadOnly PendingResetErrors As New List(Of String)
+
+    ''' <summary>
+    ''' 重启后（已取得单实例锁、日志与设置尚未初始化时）处理「放弃迁移并重启」的待清理标记：
+    ''' 只清空属于 PCL Harness 自己的配置目录、用户数据目录与注册表根，绝不改动旧 PCL 的数据。
+    ''' 清理结束后写入取消/完成标记，保证之后不再自动迁移；清理失败的项目由 <see cref="ReportPendingReset"/> 在日志初始化后告知用户。
+    ''' </summary>
+    Public Sub ProcessPendingReset()
+        PendingResetAttempted = False
+        PendingResetErrors.Clear()
+        Try
+            If Not File.Exists(PathReset) Then Return
+        Catch
+            Return
+        End Try
+        PendingResetAttempted = True
+        Try
+            SafeClearOwnFolder(Paths.BaseThenName, Paths.Base, PendingResetErrors)
+        Catch ex As Exception
+            PendingResetErrors.Add("配置目录：" & ex.Message)
+        End Try
+        Try
+            SafeClearOwnFolder(Paths.AppDataThenName, Paths.AppData, PendingResetErrors)
+        Catch ex As Exception
+            PendingResetErrors.Add("用户数据：" & ex.Message)
+        End Try
+        Try
+            Registry.CurrentUser.DeleteSubKeyTree("Software\PCLHarness", False)
+        Catch ex As Exception
+            PendingResetErrors.Add("注册表：" & ex.Message)
+        End Try
+        '无论是否全部清空成功，都写入永久标记：避免重启后又被自动迁移，也避免以后每次启动都清掉用户新产生的数据
+        Try
+            Directory.CreateDirectory(Paths.BaseThenName)
+            File.WriteAllText(PathCancelled, $"PCL Harness 已放弃迁移并由用户重启于 {Now:yyyy-MM-dd HH:mm:ss}{vbCrLf}", New Text.UTF8Encoding(False))
+        Catch ex As Exception
+            PendingResetErrors.Add("写入放弃迁移标记：" & ex.Message)
+        End Try
+        Try
+            Directory.CreateDirectory(Paths.BaseThenName)
+            File.WriteAllText(PathMarker, $"PCL Harness 首次启动于 {Now:yyyy-MM-dd HH:mm:ss}{vbCrLf}", New Text.UTF8Encoding(False))
+        Catch ex As Exception
+            PendingResetErrors.Add("写入首次启动标记：" & ex.Message)
+        End Try
+        Try
+            If File.Exists(PathReset) Then File.Delete(PathReset)
+        Catch ex As Exception
+            PendingResetErrors.Add("删除待清理标记：" & ex.Message)
+        End Try
+    End Sub
+
+    ''' <summary>日志初始化后汇报放弃迁移的清理结果（未发生待清理操作时不做任何事）。</summary>
+    Public Sub ReportPendingReset()
+        If Not PendingResetAttempted Then Return
+        PendingResetAttempted = False
+        If PendingResetErrors.Count = 0 Then
+            Logger.Info("已放弃迁移并重启：PCL Harness 的配置、用户数据与注册表已清空，旧 PCL 的数据保持原样")
+        Else
+            Dim Detail As String = String.Join("；", PendingResetErrors.Take(5))
+            Logger.Warn($"已放弃迁移并重启，但有 {PendingResetErrors.Count} 项 PCL Harness 数据未能清空：{Detail}", LogBehavior.Toast)
+        End If
+        PendingResetErrors.Clear()
+    End Sub
+
+    ''' <summary>
+    ''' 结果页点「确认放弃并重启」：写入待清理标记并重启启动器。
+    ''' 当前进程不删除任何数据，真正的清理由重启后的新进程在读取日志与设置之前完成（见 <see cref="ProcessPendingReset"/>）；
+    ''' 重启失败时撤销标记，避免下次启动误清理。
+    ''' </summary>
+    Public Function AbandonMigrationAndRestart() As Boolean
+        Try
+            Directory.CreateDirectory(Paths.BaseThenName)
+            File.WriteAllText(PathReset, $"requested={Now:yyyy-MM-dd HH:mm:ss}{vbCrLf}", New Text.UTF8Encoding(False))
+        Catch ex As Exception
+            Logger.Error(ex, "写入放弃迁移标记失败", LogBehavior.Toast)
+            Return False
+        End Try
+        Logger.Info("用户选择放弃迁移并重启：已写入待清理标记，正在重启启动器")
+        If ModBase.RestartLauncher() Then Return True
+        DeleteMark(PathReset)
+        Return False
+    End Function
+
+    ''' <summary>
+    ''' 只清空属于 PCL Harness 自己的目录（必须是父目录下的 PCLHarness 且本身不是链接），
+    ''' 删除时不跟随符号链接或目录联接，绝不碰其它位置的数据。单个项目删除失败只记录，不抛出。
+    ''' </summary>
+    Private Sub SafeClearOwnFolder(Folder As String, Parent As String, Errors As List(Of String))
+        Dim Root As String = Path.GetFullPath(Folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+        Dim ExpectedParent As String = Path.GetFullPath(Parent).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+        Dim ActualParent As String = Path.GetDirectoryName(Root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+        If Not String.Equals(ActualParent, ExpectedParent, StringComparison.OrdinalIgnoreCase) OrElse
+           Not String.Equals(Path.GetFileName(Root), "PCLHarness", StringComparison.OrdinalIgnoreCase) Then
+            Errors.Add($"{Root}：不是 PCL Harness 自己的目录，已跳过")
+            Return
+        End If
+        If Not Directory.Exists(Root) Then Return
+        '根目录本身是符号链接/目录联接时，绝不清空它的内容（否则会删到链接指向的另一处数据）
+        If (File.GetAttributes(Root) And FileAttributes.ReparsePoint) <> 0 Then
+            Errors.Add($"{Root}：目录是符号链接或目录联接，未清理")
+            Return
+        End If
+        For Each Entry In Directory.EnumerateFileSystemEntries(Root)
+            Try
+                DeleteOwnEntry(Entry)
+            Catch ex As IOException
+                ' 重启清理时旧进程可能尚未完全退出并短暂占用日志等文件，稍候重试，避免留下残留
+                Dim Cleared As Boolean = False
+                For Retry As Integer = 1 To 10
+                    Thread.Sleep(150)
+                    Try
+                        If File.Exists(Entry) OrElse Directory.Exists(Entry) Then DeleteOwnEntry(Entry)
+                        Cleared = True
+                        Exit Try
+                    Catch
+                    End Try
+                Next
+                If Not Cleared Then Errors.Add($"{Entry}：{ex.Message}")
+            Catch ex As Exception
+                Errors.Add($"{Entry}：{ex.Message}")
+            End Try
+        Next
+    End Sub
+
+    Private Sub DeleteOwnEntry(Entry As String)
+        Dim Attr As FileAttributes = File.GetAttributes(Entry)
+        '符号链接/目录联接只删除链接本身，不进入链接目标
+        If (Attr And FileAttributes.ReparsePoint) <> 0 Then
+            If (Attr And FileAttributes.Directory) <> 0 Then
+                Directory.Delete(Entry, False)
+            Else
+                File.Delete(Entry)
+            End If
+            Return
+        End If
+        If (Attr And FileAttributes.Directory) <> 0 Then
+            For Each Child In Directory.EnumerateFileSystemEntries(Entry)
+                DeleteOwnEntry(Child)
+            Next
+            If (Attr And FileAttributes.ReadOnly) <> 0 Then File.SetAttributes(Entry, Attr And Not FileAttributes.ReadOnly)
+            Directory.Delete(Entry, False)
+        Else
+            If (Attr And FileAttributes.ReadOnly) <> 0 Then File.SetAttributes(Entry, Attr And Not FileAttributes.ReadOnly)
+            File.Delete(Entry)
+        End If
     End Sub
 
     ''' <summary>一项可迁移的数据。</summary>
@@ -302,6 +466,7 @@ Public Module ModFirstRun
     Public Function AutoMigrateOnStartup() As Boolean
         LastAutoMigrated = False
         Try
+            If IsMigrationCancelled() Then Return False
             If Not IsFirstRun() Then Return False
             Dim Items As List(Of MigrateItem) = Detect()
             Dim Picked As List(Of MigrateItem) = Items.Where(Function(I) I.Exists).ToList()
@@ -339,6 +504,7 @@ Public Module ModFirstRun
     ''' 老版本遗留的「跳过」标记仍走一次手动确认（此时新配置可能已经有值，不能自动覆盖）。
     ''' </summary>
     Public Sub ShowWizardIfNeeded()
+        If IsMigrationCancelled() Then Return
         If Not LastAutoMigrated Then
             '老版本遗留的二次机会：保留手动确认，避免覆盖用户已经在用的新设置
             If Not IsFirstRun() AndAlso ShouldShowAgain() Then
@@ -400,6 +566,12 @@ Public Class FirstRunWindow
     Private ReadOnly TargetItems As New List(Of ModFirstRun.MigrateItem)
     Private ReadOnly LabResult As TextBlock
     Private ReadOnly BtnRun As MyButton
+    Private ReadOnly Scroller As MyScrollViewer
+    Private ReadOnly Footer As Grid
+    Private ReadOnly ConfirmScroller As MyScrollViewer
+    Private ReadOnly BtnConfirmAbandon As MyButton
+    Private ReadOnly LabConfirmError As TextBlock
+    Private Confirming As Boolean
     Private MigrationDone As Boolean
     Private _Skipped As Boolean = False
     ''' <summary>本次是「已自动迁移完」的结果页：不提供勾选与跳过。</summary>
@@ -439,7 +611,7 @@ Public Class FirstRunWindow
         Root.Effect = Shadow
 
         Dim Main As New StackPanel
-        Dim Scroller As New MyScrollViewer With {
+        Scroller = New MyScrollViewer With {
             .VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             .HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             .Content = Main,
@@ -536,15 +708,93 @@ Public Class FirstRunWindow
         LabResult.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
         Main.Children.Add(LabResult)
 
-        Dim Btns As New StackPanel With {.Orientation = Orientation.Horizontal, .HorizontalAlignment = HorizontalAlignment.Right, .Margin = New Thickness(0, 12, 0, 0)}
+        '放弃迁移的确认页：与结果页在同一窗口内切换，避免在模态子窗口里再弹出模态对话框
+        Dim ConfirmMain As New StackPanel
+        ConfirmScroller = New MyScrollViewer With {
+            .VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            .HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            .Content = ConfirmMain,
+            .Margin = New Thickness(0, 0, 0, 4),
+            .Visibility = Visibility.Collapsed
+        }
+        Grid.SetRow(ConfirmScroller, 0)
+        Layout.Children.Add(ConfirmScroller)
+        Dim ConfirmTitle As New TextBlock With {
+            .Text = "放弃迁移并重启？",
+            .FontSize = 18,
+            .Margin = New Thickness(2, 0, 0, 7)
+        }
+        ConfirmTitle.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush2")
+        ConfirmMain.Children.Add(ConfirmTitle)
+        Dim ConfirmLine As New Rectangle With {.Height = 2, .Fill = ConfirmTitle.Foreground}
+        ConfirmMain.Children.Add(ConfirmLine)
+        Dim ConfirmIntro As New TextBlock With {
+            .TextWrapping = TextWrapping.Wrap,
+            .FontSize = 12.5,
+            .LineHeight = 18,
+            .Margin = New Thickness(1, 10, 1, 6),
+            .Text = "确认后，PCL Harness 会清空下列属于它自己的数据，然后自动重启并以全新的首次启动状态运行："
+        }
+        ConfirmIntro.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
+        ConfirmMain.Children.Add(ConfirmIntro)
+        Dim ConfirmScope As New TextBlock With {
+            .TextWrapping = TextWrapping.Wrap,
+            .FontSize = 12,
+            .LineHeight = 18,
+            .Margin = New Thickness(1, 0, 1, 10),
+            .Text = $"    配置与缓存：{ModFirstRun.PathNewBase} 下的全部内容（包括启动器设置、插件、联机模块、图片与音乐等）" & vbCrLf &
+                    $"    用户数据：{ModFirstRun.PathNewAppData} 下的全部内容" & vbCrLf &
+                    "    注册表：HKEY_CURRENT_USER\Software\PCLHarness"
+        }
+        ConfirmScope.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
+        ConfirmMain.Children.Add(ConfirmScope)
+        Dim ConfirmNote As New TextBlock With {
+            .TextWrapping = TextWrapping.Wrap,
+            .FontSize = 12,
+            .LineHeight = 18,
+            .Margin = New Thickness(1, 0, 1, 6),
+            .Text = "旧 PCL 的数据（原版 PCL 目录、%AppData%\PCL 与注册表 Software\PCLDebug）不会被修改或删除。已经迁移过来的内容会被移除且无法恢复，之后也不会再自动迁移旧 PCL 的数据。"
+        }
+        ConfirmNote.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushGray2")
+        ConfirmMain.Children.Add(ConfirmNote)
+        LabConfirmError = New TextBlock With {
+            .TextWrapping = TextWrapping.Wrap,
+            .FontSize = 12,
+            .Margin = New Thickness(1, 2, 1, 0),
+            .Visibility = Visibility.Collapsed
+        }
+        LabConfirmError.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrushRedLight")
+        ConfirmMain.Children.Add(LabConfirmError)
+        Dim ConfirmBtns As New StackPanel With {.Orientation = Orientation.Horizontal, .HorizontalAlignment = HorizontalAlignment.Right, .Margin = New Thickness(0, 12, 0, 0)}
+        Dim BtnConfirmBack As New MyButton With {.Text = "返回", .Height = 30, .MinWidth = 84, .Margin = New Thickness(8, 0, 0, 0)}
+        BtnConfirmAbandon = New MyButton With {.Text = "确认放弃并重启", .Height = 30, .MinWidth = 132, .Margin = New Thickness(8, 0, 0, 0), .ColorType = MyButton.ColorState.Highlight}
+        AddHandler BtnConfirmBack.Click, Sub(sender As Object, e As Input.MouseButtonEventArgs) HideAbandonConfirm()
+        AddHandler BtnConfirmAbandon.Click, Sub(sender As Object, e As Input.MouseButtonEventArgs) ConfirmAbandonMigration()
+        ConfirmBtns.Children.Add(BtnConfirmBack)
+        ConfirmBtns.Children.Add(BtnConfirmAbandon)
+        ConfirmMain.Children.Add(ConfirmBtns)
+
+        Footer = New Grid With {.Margin = New Thickness(0, 12, 0, 0)}
+        Footer.ColumnDefinitions.Add(New ColumnDefinition With {.Width = New GridLength(1, GridUnitType.Star)})
+        Footer.ColumnDefinitions.Add(New ColumnDefinition With {.Width = GridLength.Auto})
+        Dim Btns As New StackPanel With {.Orientation = Orientation.Horizontal, .HorizontalAlignment = HorizontalAlignment.Right}
         Dim BtnSkip As New MyButton With {.Text = If(SecondChance, "不再提示", "跳过"), .Height = 30, .MinWidth = 84, .Margin = New Thickness(8, 0, 0, 0)}
         Dim BtnOpen As New MyButton With {.Text = "打开旧目录", .Height = 30, .MinWidth = 96, .Margin = New Thickness(8, 0, 0, 0)}
         BtnRun = New MyButton With {.Text = If(AutoDone, "完成", "迁移并进入"), .Height = 30, .MinWidth = 104, .Margin = New Thickness(8, 0, 0, 0), .ColorType = MyButton.ColorState.Highlight}
         If AutoDone Then
-            '结果页：没有跳过与勾选，关掉即可
+            '结果页：没有跳过与勾选，关掉即可；底部左侧另给「放弃迁移并重启」的次要操作
             BtnSkip.Visibility = Visibility.Collapsed
             MigrationDone = True
             LabResult.Visibility = Visibility.Visible
+            Dim BtnAbandon As New MyButton With {.Text = "放弃迁移并重启", .Height = 30, .MinWidth = 120, .Margin = New Thickness(0, 0, 0, 0), .HorizontalAlignment = HorizontalAlignment.Left}
+            AddHandler BtnAbandon.Click, Sub(sender As Object, e As Input.MouseButtonEventArgs)
+                                             Logger.Info("[首次启动] 点击放弃迁移并重启")
+                                             ShowAbandonConfirm()
+                                         End Sub
+            Dim LeftBtns As New StackPanel With {.Orientation = Orientation.Horizontal, .HorizontalAlignment = HorizontalAlignment.Left}
+            LeftBtns.Children.Add(BtnAbandon)
+            Grid.SetColumn(LeftBtns, 0)
+            Footer.Children.Add(LeftBtns)
         ElseIf TargetItems.Count = 0 Then
             BtnRun.IsEnabled = False
         End If
@@ -559,9 +809,11 @@ Public Class FirstRunWindow
         Btns.Children.Add(BtnOpen)
         Btns.Children.Add(BtnSkip)
         Btns.Children.Add(BtnRun)
+        Grid.SetColumn(Btns, 1)
+        Footer.Children.Add(Btns)
         '按钮固定在窗口底部，不随内容滚动
-        Grid.SetRow(Btns, 1)
-        Layout.Children.Add(Btns)
+        Grid.SetRow(Footer, 1)
+        Layout.Children.Add(Footer)
 
         AddHandler MouseLeftButtonDown, Sub(sender As Object, e As Input.MouseButtonEventArgs)
                                             If IsInteractiveSource(e.OriginalSource) Then Return
@@ -570,12 +822,15 @@ Public Class FirstRunWindow
                                             Catch
                                             End Try
                                         End Sub
-        'Esc = 跳过，Enter = 迁移（方便键盘操作，也便于自动化验证）
+        'Esc = 跳过 / 返回，Enter = 迁移（方便键盘操作，也便于自动化验证）；放弃迁移必须明确点击确认
         AddHandler PreviewKeyDown, Sub(sender As Object, e As Input.KeyEventArgs)
                                        Select Case e.Key
                                            Case Input.Key.Escape
                                                e.Handled = True
-                                               If MigrationDone Then
+                                               If Confirming Then
+                                                   '确认页按 Esc 返回结果页，不做任何操作
+                                                   HideAbandonConfirm()
+                                               ElseIf MigrationDone Then
                                                    '结果页按 Esc 只是关闭，不算跳过
                                                    ModDialogFx.CloseAnimated(Me)
                                                Else
@@ -583,6 +838,7 @@ Public Class FirstRunWindow
                                                End If
                                            Case Input.Key.Enter
                                                e.Handled = True
+                                               If Confirming Then Return '确认放弃需要明确点击，避免误触回车
                                                RunMigration()
                                        End Select
                                    End Sub
@@ -654,6 +910,37 @@ Public Class FirstRunWindow
             LabResult.Text = "迁移失败：" & ex.Message
             BtnRun.IsEnabled = True
         End Try
+    End Sub
+
+    ''' <summary>结果页：切到「放弃迁移并重启」确认页。</summary>
+    Private Sub ShowAbandonConfirm()
+        If Not IsAutoDone Then Return
+        Confirming = True
+        LabConfirmError.Visibility = Visibility.Collapsed
+        BtnConfirmAbandon.IsEnabled = True
+        Scroller.Visibility = Visibility.Collapsed
+        Footer.Visibility = Visibility.Collapsed
+        ConfirmScroller.Visibility = Visibility.Visible
+        ConfirmScroller.ScrollToHome()
+    End Sub
+
+    ''' <summary>确认页：返回结果页（不做任何修改）。</summary>
+    Private Sub HideAbandonConfirm()
+        Confirming = False
+        ConfirmScroller.Visibility = Visibility.Collapsed
+        Scroller.Visibility = Visibility.Visible
+        Footer.Visibility = Visibility.Visible
+    End Sub
+
+    ''' <summary>确认页：写入待清理标记并重启启动器；重启失败时留在确认页并说明未做任何修改。</summary>
+    Private Sub ConfirmAbandonMigration()
+        If Not Confirming Then Return
+        LabConfirmError.Visibility = Visibility.Collapsed
+        BtnConfirmAbandon.IsEnabled = False
+        If ModFirstRun.AbandonMigrationAndRestart() Then Return
+        BtnConfirmAbandon.IsEnabled = True
+        LabConfirmError.Text = "重启启动器失败：没有清理任何数据，刚才写入的标记也已撤销。请关闭启动器后重新打开再试。"
+        LabConfirmError.Visibility = Visibility.Visible
     End Sub
 
 End Class
