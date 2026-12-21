@@ -27,6 +27,11 @@ Public Class FormMain
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
+            If LastVersion < 502 Then 'PCL Harness 3.13.3
+                FeatureCount += 2
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 首次启动结果页「放弃迁移并重启」的待清理标记已移出会被清空的目录，并改用带令牌的状态机；重启失败或等待旧进程超时均可撤销请求，无法撤销时会明确提示需要手动删除的标记路径。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 放弃迁移清理前会校验 PCLHarness 与用户数据目录的根目录、符号链接与目录联接、空 AppData 及盘根；启动被阻止时弹窗列出全部问题，清理仍有残留时弹窗列出前 5 项并把完整列表写入日志。"))
+            End If
             If LastVersion < 501 Then 'PCL Harness 3.13.2
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 首次启动自动迁移旧 PCL 数据后的结果页新增「放弃迁移并重启」，确认后会清空 PCL Harness 自己的配置、用户数据与注册表并以全新的首次启动状态重启，旧 PCL 的数据保持原样。"))

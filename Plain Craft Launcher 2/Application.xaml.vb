@@ -12,12 +12,13 @@ Public Class Application
             If Not (e.Args.Contains("--update") OrElse e.Args.Contains("--gpu") OrElse e.Args.Contains("--memory")) Then '若是通过命令行调用，则不检查单例、不轮换日志（#9137）
                 WaitingMutex(e)
                 '上一次在首次启动结果页选择了「放弃迁移并重启」：在初始化日志、读取设置之前清空 PCL Harness 自有数据
-                ModFirstRun.ProcessPendingReset()
+                '返回 False 表示根目录校验或标记写入失败且已弹窗报告：必须阻止本次启动（不进主界面，也不继续迁移）
+                If Not ModFirstRun.ProcessPendingReset() Then Environment.Exit(ProcessReturnValues.Cancel)
                 '把旧版注册表设置迁移到独立根（只做一次），避免与原版 PCL 互相覆盖（已经放弃过迁移时不迁移）
                 ModFirstRun.MigrateRegistry()
                 Logger.Instance = New PclLogger With {.logFolder = Paths.BaseThenName, .MinLevel = If(ModeDebug, LogLevel.Trace, LogLevel.Info)}
-                '汇报放弃迁移的清理结果（若清理失败会提示用户）
-                ModFirstRun.ReportPendingReset()
+                '把放弃迁移的清理结果（含残留错误的完整列表）补写进已初始化的日志；启动被阻止的路径不会走到这里
+                ModFirstRun.FlushPendingResetLog()
                 '首次启动：在读取设置之前自动迁移旧 PCL 的数据，迁移来的 Setup.ini 本次启动即生效（#首次启动自动迁移）
                 ModFirstRun.AutoMigrateOnStartup()
                 '一次性导入旧版启动器的正版登录信息（只对开源构建有效，官方 PCL 的密文无法解密）
@@ -170,13 +171,40 @@ RetryCacheCheck:
             PclMutex = New Mutex(True, "PCLHarness_SingletonMutex", MutexCreatedNew)
             If MutexCreatedNew Then Return
             Logger.Warn("已有一个 PCL 实例正在运行")
-            '等待已有的 PCL 退出
+            '等待已有的 PCL 退出（仅当新进程以 --wait 启动时；旧进程退出前不要继续正常启动）
             If e.Args.Length > 0 AndAlso e.Args(0) = "--wait" Then
+                Dim Acquired As Boolean = False
                 Try
-                    If PclMutex.WaitOne(10000) Then Return '等待至多 10 秒
+                    Acquired = PclMutex.WaitOne(10000) '等待至多 10 秒
                 Catch Ignored As AbandonedMutexException
                     Return '已有实例异常退出，继续启动
+                Catch ex As Exception
+                    Logger.Warn(ex, "等待已有实例退出失败", LogBehavior.None)
                 End Try
+                If Acquired Then Return
+                Try
+                    If PclMutex.WaitOne(0) Then Return '旧进程刚好退出并让出锁，继续正常启动
+                Catch Ignored As AbandonedMutexException
+                    Return
+                Catch ex As Exception
+                    Logger.Warn(ex, "确认已有实例是否退出失败", LogBehavior.None)
+                End Try
+                '旧进程仍未退出：如果这是带 --reset-token 的重启进程，撤销刚写入的放弃迁移请求，避免下次启动误清理
+                Dim ResetToken As String = FindResetTokenArg(e.Args)
+                If ResetToken IsNot Nothing Then
+                    Dim Cancelled As Boolean = False
+                    Try
+                        Cancelled = ModFirstRun.CancelAbandonRequest(ResetToken)
+                    Catch ex As Exception
+                        Logger.Warn(ex, "等待旧进程超时后撤销放弃迁移请求失败", LogBehavior.None)
+                    End Try
+                    If Cancelled Then
+                        MsgBox("等待旧进程超时：放弃迁移已撤销，本次没有清理任何数据，下次启动也不会清理。请关闭旧的启动器进程后重试。", MsgBoxStyle.Exclamation, "PCL Harness")
+                    Else
+                        MsgBox($"等待旧进程超时：放弃迁移撤销失败，下次启动仍会清理数据，请手动删除 {ModFirstRun.PathResetNew}（若存在旧位置标记 {ModFirstRun.PathResetLegacy} 也请删除）后再试。", MsgBoxStyle.Exclamation, "PCL Harness")
+                    End If
+                    Environment.[Exit](ProcessReturnValues.Cancel)
+                End If
             End If
             '把已有的 PCL Harness 窗口拖出来；只认同名进程的窗口，绝不碰原版 PCL
             Dim WindowHwnd As IntPtr = IntPtr.Zero
@@ -196,6 +224,19 @@ RetryCacheCheck:
         End Try
     End Sub
     Private Shared PclMutex As Mutex
+
+    ''' <summary>从命令行参数中提取合法的 --reset-token=&lt;Guid N 格式&gt;，没有或非法时返回 Nothing。</summary>
+    Private Shared Function FindResetTokenArg(ArgList As String()) As String
+        If ArgList Is Nothing Then Return Nothing
+        For Each Arg In ArgList
+            If Arg IsNot Nothing AndAlso Arg.StartsWith("--reset-token=", StringComparison.OrdinalIgnoreCase) Then
+                Dim RawToken As String = Arg.Substring("--reset-token=".Length)
+                Dim Parsed As Guid
+                If Guid.TryParseExact(RawToken, "N", Parsed) Then Return Parsed.ToString("N")
+            End If
+        Next
+        Return Nothing
+    End Function
 
     '结束
     Private Sub Application_SessionEnding(sender As Object, e As SessionEndingCancelEventArgs) Handles Me.SessionEnding

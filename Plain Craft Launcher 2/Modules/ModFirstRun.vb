@@ -7,7 +7,7 @@ Imports Path = System.IO.Path
 Imports Registry = Microsoft.Win32.Registry
 
 ''' <summary>
-''' 首次启动指引：PCL Harness 使用独立的配置与缓存目录（PCLHarness / %AppData%\PCLHarness），
+''' 首次启动指引：PCL Harness 使用独立的配置与数据目录（PCLHarness / %AppData%\PCLHarness；缓存另在系统临时目录），
 ''' 第一次启动时引导用户把旧 PCL 的设置等迁移过来（原版 PCL 没有插件功能，不迁移插件目录）。
 ''' </summary>
 Public Module ModFirstRun
@@ -23,9 +23,12 @@ Public Module ModFirstRun
     ''' <summary>新数据目录（%AppData%\PCLHarness\）。</summary>
     Public ReadOnly Property PathNewAppData As String = Paths.AppDataThenName
     ''' <summary>
-    ''' 结果页点了「放弃迁移并重启」后写入的待处理标记：重启后由新进程在读取日志与设置之前清空 PCL Harness 的自有数据。
+    ''' 结果页点了「放弃迁移并重启」后写入的待处理标记：位于会被清理的 PCLHarness 目录之外（与 exe 同级），
+    ''' 重启后由新进程在读取日志与设置之前清空 PCL Harness 的自有数据。内容为 requested/cleaned 状态机并带 token。
     ''' </summary>
-    Public ReadOnly Property PathReset As String = Paths.BaseThenName & "FirstRun.reset"
+    Public ReadOnly Property PathResetNew As String = Paths.Base & "PCLHarness.reset"
+    ''' <summary>3.13.2 旧版待清理标记所在位置（PCLHarness\FirstRun.reset），仅用于兼容读取与移动。</summary>
+    Public ReadOnly Property PathResetLegacy As String = Paths.BaseThenName & "FirstRun.reset"
     ''' <summary>
     ''' 已经放弃迁移并清空 PCL Harness 数据后写入的永久标记：之后不再自动迁移旧 PCL 数据，也不再弹出首次启动指引。
     ''' </summary>
@@ -61,7 +64,17 @@ Public Module ModFirstRun
 
     ''' <summary>用户已经选择「放弃迁移并重启」：不再自动迁移、导入登录信息或弹出首次启动指引。</summary>
     Public Function IsMigrationCancelled() As Boolean
-        Return File.Exists(PathCancelled) OrElse File.Exists(PathReset)
+        Return File.Exists(PathCancelled) OrElse IsResetPending()
+    End Function
+
+    ''' <summary>是否存在尚未处理完的「放弃迁移并重启」待处理标记（新位置或 3.13.2 旧位置）。</summary>
+    Public Function IsResetPending() As Boolean
+        Try
+            Return EntryExists(PathResetNew) OrElse EntryExists(PathResetLegacy)
+        Catch
+            '无法确认时按待处理对待，避免误迁移或覆盖现有标记
+            Return True
+        End Try
     End Function
 
     ''' <summary>
@@ -194,133 +207,637 @@ Public Module ModFirstRun
         End Try
     End Sub
 
-    Private PendingResetAttempted As Boolean
-    Private ReadOnly PendingResetErrors As New List(Of String)
+    ''' <summary>读取 reset 标记后得到的状态（缺失或未知 state 时按 requested 处理）。</summary>
+    Private Class ResetMarkerInfo
+        Public State As String = "requested"
+        Public Token As String = ""
+    End Class
+
+    Private Const ResetSuccessMessage As String = "已放弃迁移并重启：PCL Harness 的配置、用户数据与注册表已清空，旧 PCL 的数据保持原样"
+    Private PendingResetReportSnapshot As List(Of String) = Nothing
+
+    ''' <summary>探测路径是否存在（不用 File.Exists/Directory.Exists，避免吞掉权限异常与漏掉悬挂链接）。</summary>
+    Private Function EntryExists(EntryPath As String) As Boolean
+        Try
+            File.GetAttributes(EntryPath)
+            Return True
+        Catch ex As FileNotFoundException
+            Return False
+        Catch ex As DirectoryNotFoundException
+            Return False
+        End Try
+    End Function
 
     ''' <summary>
     ''' 重启后（已取得单实例锁、日志与设置尚未初始化时）处理「放弃迁移并重启」的待清理标记：
     ''' 只清空属于 PCL Harness 自己的配置目录、用户数据目录与注册表根，绝不改动旧 PCL 的数据。
-    ''' 清理结束后写入取消/完成标记，保证之后不再自动迁移；清理失败的项目由 <see cref="ReportPendingReset"/> 在日志初始化后告知用户。
+    ''' 返回 True 表示可以继续启动；返回 False 表示根目录校验或标记写入失败且已向用户报告，必须阻止启动。
     ''' </summary>
-    Public Sub ProcessPendingReset()
-        PendingResetAttempted = False
-        PendingResetErrors.Clear()
+    Public Function ProcessPendingReset() As Boolean
+        Dim Errors As New List(Of String)
+        Dim HasNew As Boolean
+        Dim HasLegacy As Boolean
         Try
-            If Not File.Exists(PathReset) Then Return
-        Catch
-            Return
-        End Try
-        PendingResetAttempted = True
-        Try
-            SafeClearOwnFolder(Paths.BaseThenName, Paths.Base, PendingResetErrors)
+            HasNew = EntryExists(PathResetNew)
+            HasLegacy = EntryExists(PathResetLegacy)
         Catch ex As Exception
-            PendingResetErrors.Add("配置目录：" & ex.Message)
+            Errors.Add($"无法检查待清理标记（{PathResetNew} / {PathResetLegacy}）：{ex.Message}")
+            ReportPendingReset(Errors, True)
+            Return False
         End Try
+        If Not HasNew AndAlso Not HasLegacy Then Return True
+
+        '先校验两个根目录：任一有问题都不移动旧标记、不清理、不写标记、不删 reset
+        Dim BaseProblem As String = GetOwnRootProblem(Paths.BaseThenName, False)
+        Dim AppDataProblem As String = GetOwnRootProblem(Paths.AppDataThenName, True)
+        If BaseProblem IsNot Nothing OrElse AppDataProblem IsNot Nothing Then
+            If BaseProblem IsNot Nothing Then Errors.Add("配置目录：" & BaseProblem)
+            If AppDataProblem IsNot Nothing Then Errors.Add("用户数据：" & AppDataProblem)
+            ReportPendingReset(Errors, True)
+            Return False
+        End If
+
+        '两者并存：旧位置标记只是 3.13.2 陈旧残留，先在已校验的 PCLHarness 内删除；
+        '删不掉则阻止启动并保持新 reset 原样，避免旧标记单独残留导致下次启动再次清空数据
+        If HasNew AndAlso HasLegacy Then
+            If Not RemoveStaleLegacyReset(Errors) Then
+                ReportPendingReset(Errors, True)
+                Return False
+            End If
+            HasLegacy = False
+        End If
+
+        '仅 3.13.2 旧位置存在时，先移动到被清理目录之外的新位置
+        If Not HasNew AndAlso HasLegacy Then
+            Dim LegacyAttr As FileAttributes
+            Try
+                LegacyAttr = File.GetAttributes(PathResetLegacy)
+            Catch ex As Exception
+                Errors.Add($"{PathResetLegacy}：无法检查旧版待清理标记（{ex.Message}）")
+                ReportPendingReset(Errors, True)
+                Return False
+            End Try
+            If (LegacyAttr And FileAttributes.ReparsePoint) <> 0 OrElse (LegacyAttr And FileAttributes.Directory) <> 0 Then
+                Errors.Add($"{PathResetLegacy}：旧版待清理标记不是普通文件，未处理")
+                ReportPendingReset(Errors, True)
+                Return False
+            End If
+            Try
+                File.Move(PathResetLegacy, PathResetNew)
+                HasNew = True
+                HasLegacy = False
+            Catch ex As Exception
+                Errors.Add($"移动旧版待清理标记到 {PathResetNew} 失败（{ex.Message}）")
+                ReportPendingReset(Errors, True)
+                Return False
+            End Try
+        End If
+
+        Dim Marker As ResetMarkerInfo = Nothing
+        Dim ReadProblem As String = Nothing
         Try
-            SafeClearOwnFolder(Paths.AppDataThenName, Paths.AppData, PendingResetErrors)
+            Marker = TryReadResetMarker(PathResetNew, ReadProblem)
         Catch ex As Exception
-            PendingResetErrors.Add("用户数据：" & ex.Message)
+            ReadProblem = $"读取待清理标记 {PathResetNew} 失败（{ex.Message}）"
         End Try
+        If ReadProblem IsNot Nothing Then
+            Errors.Add(ReadProblem)
+            ReportPendingReset(Errors, True)
+            Return False
+        End If
+        If Marker Is Nothing Then
+            '标记在检查后消失：没有需要清理的请求
+            Logger.Info("待清理标记已不存在，跳过放弃迁移清理")
+            Return True
+        End If
+
+        If String.Equals(Marker.State, "cleaned", StringComparison.OrdinalIgnoreCase) Then
+            '已清理过：消费新 reset 前先确认旧位置标记已清除，再只删除 cleaned 标记本身，不再重复清理数据
+            If Not RemoveStaleLegacyReset(Errors) Then
+                ReportPendingReset(Errors, True)
+                Return False
+            End If
+            Try
+                File.Delete(PathResetNew)
+            Catch ex As FileNotFoundException
+            Catch ex As DirectoryNotFoundException
+            Catch ex As Exception
+                Errors.Add($"{PathResetNew}：删除已清理标记失败（{ex.Message}），下次启动会再次尝试删除")
+            End Try
+            ReportPendingReset(Errors)
+            Return True
+        End If
+
+        'requested（或 3.13.2 旧格式/未知状态）：清空两个目录的内容与注册表根，再写永久标记与 cleaned
+        If Not SafeClearOwnFolder(Paths.BaseThenName, False, Errors) Then
+            ReportPendingReset(Errors, True)
+            Return False
+        End If
+        If Not SafeClearOwnFolder(Paths.AppDataThenName, True, Errors) Then
+            ReportPendingReset(Errors, True)
+            Return False
+        End If
         Try
             Registry.CurrentUser.DeleteSubKeyTree("Software\PCLHarness", False)
         Catch ex As Exception
-            PendingResetErrors.Add("注册表：" & ex.Message)
+            Errors.Add("注册表 HKEY_CURRENT_USER\Software\PCLHarness：" & ex.Message)
         End Try
-        '无论是否全部清空成功，都写入永久标记：避免重启后又被自动迁移，也避免以后每次启动都清掉用户新产生的数据
-        Try
-            Directory.CreateDirectory(Paths.BaseThenName)
-            File.WriteAllText(PathCancelled, $"PCL Harness 已放弃迁移并由用户重启于 {Now:yyyy-MM-dd HH:mm:ss}{vbCrLf}", New Text.UTF8Encoding(False))
-        Catch ex As Exception
-            PendingResetErrors.Add("写入放弃迁移标记：" & ex.Message)
-        End Try
-        Try
-            Directory.CreateDirectory(Paths.BaseThenName)
-            File.WriteAllText(PathMarker, $"PCL Harness 首次启动于 {Now:yyyy-MM-dd HH:mm:ss}{vbCrLf}", New Text.UTF8Encoding(False))
-        Catch ex As Exception
-            PendingResetErrors.Add("写入首次启动标记：" & ex.Message)
-        End Try
-        Try
-            If File.Exists(PathReset) Then File.Delete(PathReset)
-        Catch ex As Exception
-            PendingResetErrors.Add("删除待清理标记：" & ex.Message)
-        End Try
-    End Sub
 
-    ''' <summary>日志初始化后汇报放弃迁移的清理结果（未发生待清理操作时不做任何事）。</summary>
-    Public Sub ReportPendingReset()
-        If Not PendingResetAttempted Then Return
-        PendingResetAttempted = False
-        If PendingResetErrors.Count = 0 Then
-            Logger.Info("已放弃迁移并重启：PCL Harness 的配置、用户数据与注册表已清空，旧 PCL 的数据保持原样")
-        Else
-            Dim Detail As String = String.Join("；", PendingResetErrors.Take(5))
-            Logger.Warn($"已放弃迁移并重启，但有 {PendingResetErrors.Count} 项 PCL Harness 数据未能清空：{Detail}", LogBehavior.Toast)
+        Dim TimeText As String = Now.ToString("yyyy-MM-dd HH:mm:ss")
+        Dim MarkerError As String = Nothing
+        If Not WriteAtomicText(PathCancelled, $"PCL Harness 已放弃迁移并由用户重启于 {TimeText}{vbCrLf}", MarkerError) Then
+            Errors.Add($"{PathCancelled}：写入放弃迁移标记失败（{MarkerError}）")
+            ReportPendingReset(Errors, True)
+            Return False
         End If
-        PendingResetErrors.Clear()
-    End Sub
+        If Not WriteAtomicText(PathMarker, $"PCL Harness 首次启动于 {TimeText}{vbCrLf}", MarkerError) Then
+            Errors.Add($"{PathMarker}：写入首次启动标记失败（{MarkerError}）")
+            ReportPendingReset(Errors, True)
+            Return False
+        End If
 
-    ''' <summary>
-    ''' 结果页点「确认放弃并重启」：写入待清理标记并重启启动器。
-    ''' 当前进程不删除任何数据，真正的清理由重启后的新进程在读取日志与设置之前完成（见 <see cref="ProcessPendingReset"/>）；
-    ''' 重启失败时撤销标记，避免下次启动误清理。
-    ''' </summary>
-    Public Function AbandonMigrationAndRestart() As Boolean
+        Dim CleanedText As String = $"state=cleaned{vbCrLf}time={TimeText}{vbCrLf}token={Marker.Token}{vbCrLf}"
+        Dim CleanedError As String = Nothing
+        If WriteAtomicText(PathResetNew, CleanedText, CleanedError) Then
+            '消费新 reset 前确认旧位置标记不残留；删不掉则保留已写好的 cleaned 标记并阻止启动，下次重试
+            If Not RemoveStaleLegacyReset(Errors) Then
+                ReportPendingReset(Errors, True)
+                Return False
+            End If
+            Try
+                File.Delete(PathResetNew)
+            Catch ex As FileNotFoundException
+            Catch ex As DirectoryNotFoundException
+            Catch ex As Exception
+                Errors.Add($"{PathResetNew}：删除已完成清理的标记失败（{ex.Message}），下次启动会再次尝试删除")
+            End Try
+            ReportPendingReset(Errors)
+            Return True
+        End If
+
+        '写 cleaned 失败：先确认旧位置标记不残留，再尝试直接删除 requested 标记；删除成功仍可继续（两个永久标记已写好）
+        Errors.Add($"{PathResetNew}：写入 cleaned 标记失败（{CleanedError}）")
+        If Not RemoveStaleLegacyReset(Errors) Then
+            ReportPendingReset(Errors, True)
+            Return False
+        End If
         Try
-            Directory.CreateDirectory(Paths.BaseThenName)
-            File.WriteAllText(PathReset, $"requested={Now:yyyy-MM-dd HH:mm:ss}{vbCrLf}", New Text.UTF8Encoding(False))
+            File.Delete(PathResetNew)
+            ReportPendingReset(Errors)
+            Return True
+        Catch ex As FileNotFoundException
+            ReportPendingReset(Errors)
+            Return True
+        Catch ex As DirectoryNotFoundException
+            ReportPendingReset(Errors)
+            Return True
         Catch ex As Exception
-            Logger.Error(ex, "写入放弃迁移标记失败", LogBehavior.Toast)
+            Errors.Add($"{PathResetNew}：删除待清理标记失败（{ex.Message}）")
+            ReportPendingReset(Errors, True)
             Return False
         End Try
-        Logger.Info("用户选择放弃迁移并重启：已写入待清理标记，正在重启启动器")
-        If ModBase.RestartLauncher() Then Return True
-        DeleteMark(PathReset)
-        Return False
     End Function
 
     ''' <summary>
-    ''' 只清空属于 PCL Harness 自己的目录（必须是父目录下的 PCLHarness 且本身不是链接），
-    ''' 删除时不跟随符号链接或目录联接，绝不碰其它位置的数据。单个项目删除失败只记录，不抛出。
+    ''' 删除 3.13.2 旧位置的待清理标记（带重试）。用于新旧标记并存时清除陈旧旧标记，以及任何结束分支消费新 reset 之前，
+    ''' 避免旧标记单独残留导致下次启动重新按 requested 触发清空。返回 False 表示仍有错误或旧标记仍存在。
     ''' </summary>
-    Private Sub SafeClearOwnFolder(Folder As String, Parent As String, Errors As List(Of String))
-        Dim Root As String = Path.GetFullPath(Folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-        Dim ExpectedParent As String = Path.GetFullPath(Parent).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-        Dim ActualParent As String = Path.GetDirectoryName(Root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-        If Not String.Equals(ActualParent, ExpectedParent, StringComparison.OrdinalIgnoreCase) OrElse
-           Not String.Equals(Path.GetFileName(Root), "PCLHarness", StringComparison.OrdinalIgnoreCase) Then
-            Errors.Add($"{Root}：不是 PCL Harness 自己的目录，已跳过")
+    Private Function RemoveStaleLegacyReset(Errors As List(Of String)) As Boolean
+        Dim Exists As Boolean
+        Try
+            Exists = EntryExists(PathResetLegacy)
+        Catch ex As Exception
+            Errors.Add($"{PathResetLegacy}：无法检查旧版待清理标记（{ex.Message}）")
+            Return False
+        End Try
+        If Not Exists Then Return True
+        Dim ErrorCount As Integer = Errors.Count
+        Try
+            DeleteEntryWithRetry(PathResetLegacy, Errors)
+        Catch ex As Exception
+            Errors.Add($"{PathResetLegacy}：删除旧版待清理标记失败（{ex.Message}）")
+        End Try
+        Dim StillExists As Boolean
+        Try
+            StillExists = EntryExists(PathResetLegacy)
+        Catch ex As Exception
+            Errors.Add($"{PathResetLegacy}：无法确认旧版待清理标记是否已删除（{ex.Message}）")
+            Return False
+        End Try
+        If StillExists Then
+            If Errors.Count = ErrorCount Then Errors.Add($"{PathResetLegacy}：删除旧版待清理标记失败，文件仍然存在")
+            Return False
+        End If
+        Return Errors.Count = ErrorCount
+    End Function
+
+    ''' <summary>读取并解析 reset 标记；标记不存在返回 Nothing，读取/安全检查失败时写入 Problem。</summary>
+    Private Function TryReadResetMarker(FilePath As String, ByRef Problem As String) As ResetMarkerInfo
+        Problem = Nothing
+        Dim Attr As FileAttributes
+        Try
+            Attr = File.GetAttributes(FilePath)
+        Catch ex As FileNotFoundException
+            Return Nothing
+        Catch ex As DirectoryNotFoundException
+            Return Nothing
+        Catch ex As Exception
+            Problem = $"{FilePath}：无法检查标记文件（{ex.Message}）"
+            Return Nothing
+        End Try
+        If (Attr And FileAttributes.ReparsePoint) <> 0 Then
+            Problem = $"{FilePath}：标记文件是符号链接或目录联接，未跟随读取"
+            Return Nothing
+        End If
+        If (Attr And FileAttributes.Directory) <> 0 Then
+            Problem = $"{FilePath}：标记位置是一个目录，不是标记文件"
+            Return Nothing
+        End If
+        Dim Lines As String()
+        Try
+            Lines = File.ReadAllLines(FilePath)
+        Catch ex As Exception
+            Problem = $"{FilePath}：读取标记文件失败（{ex.Message}）"
+            Return Nothing
+        End Try
+        Dim Marker As New ResetMarkerInfo
+        For Each LineText In Lines
+            Dim Line As String = If(LineText, "").Trim()
+            If Line.StartsWith("state=", StringComparison.OrdinalIgnoreCase) Then
+                Marker.State = Line.Substring("state=".Length).Trim()
+            ElseIf Line.StartsWith("token=", StringComparison.OrdinalIgnoreCase) Then
+                Dim RawToken As String = Line.Substring("token=".Length).Trim()
+                Dim Parsed As Guid
+                If Guid.TryParseExact(RawToken, "N", Parsed) Then Marker.Token = Parsed.ToString("N")
+            End If
+        Next
+        If String.IsNullOrEmpty(Marker.State) Then Marker.State = "requested"
+        Return Marker
+    End Function
+
+    ''' <summary>
+    ''' 报告放弃迁移清理的结果：完整错误列表写入日志；有错误时再用启动早期同步弹窗提示。
+    ''' Blocking=True 表示本次启动将被阻止（此时日志尚未初始化）：弹窗列出全部错误，且不声称已写入日志；
+    ''' Blocking=False 表示清理仍有残留但继续启动：弹窗列出前 5 项并提示完整列表见日志。
+    ''' </summary>
+    Public Sub ReportPendingReset(Errors As List(Of String), Optional Blocking As Boolean = False)
+        If Errors Is Nothing Then Errors = New List(Of String)
+        PendingResetReportSnapshot = New List(Of String)(Errors)
+        If Errors.Count = 0 Then
+            Logger.Info(ResetSuccessMessage)
             Return
         End If
-        If Not Directory.Exists(Root) Then Return
-        '根目录本身是符号链接/目录联接时，绝不清空它的内容（否则会删到链接指向的另一处数据）
-        If (File.GetAttributes(Root) And FileAttributes.ReparsePoint) <> 0 Then
-            Errors.Add($"{Root}：目录是符号链接或目录联接，未清理")
-            Return
+        Dim LogHead As String = If(Blocking, "放弃迁移的清理未能完成，启动已中止：", "已放弃迁移并重启，但清理过程中出现以下问题：")
+        Logger.Warn(LogHead & vbCrLf & String.Join(vbCrLf, Errors), LogBehavior.None)
+        Dim Text As New System.Text.StringBuilder
+        If Blocking Then
+            Text.AppendLine("放弃迁移的清理未能完成：")
+            For i = 0 To Errors.Count - 1
+                Text.AppendLine($"{i + 1}. {Errors(i)}")
+            Next
+            Text.AppendLine()
+            Text.AppendLine("请处理上述问题后重新启动；本次启动已中止。")
+        Else
+            Text.AppendLine("已放弃迁移并重启，但清理过程中出现以下问题：")
+            For i = 0 To Math.Min(4, Errors.Count - 1)
+                Text.AppendLine($"{i + 1}. {Errors(i)}")
+            Next
+            If Errors.Count > 5 Then
+                Text.AppendLine($"……等共 {Errors.Count} 项（完整列表见日志）")
+            End If
+            Text.AppendLine()
+            Text.AppendLine("请关闭占用这些文件的程序后重试；所有残留路径均已记入日志，必要时请手动删除。")
         End If
-        For Each Entry In Directory.EnumerateFileSystemEntries(Root)
+        MsgBox(Text.ToString(), MsgBoxStyle.Exclamation, "PCL Harness")
+    End Sub
+
+    ''' <summary>
+    ''' Logger.Instance 初始化后补写放弃迁移的清理结果：早期 ReportPendingReset 只打到默认 Logger，
+    ''' 替换为 PclLogger 后写入的日志才会进入 Log1.txt（返回 False 的启动路径在弹窗后直接退出）。
+    ''' </summary>
+    Public Sub FlushPendingResetLog()
+        Dim Snapshot = PendingResetReportSnapshot
+        PendingResetReportSnapshot = Nothing
+        If Snapshot Is Nothing Then Return
+        If Snapshot.Count = 0 Then
+            Logger.Info(ResetSuccessMessage)
+        Else
+            Logger.Warn("已放弃迁移并重启，但清理过程中出现以下问题：" & vbCrLf & String.Join(vbCrLf, Snapshot), LogBehavior.None)
+        End If
+    End Sub
+
+    ''' <summary>最近一次「放弃迁移并重启」失败的原因，供结果页确认页显示明确提示。</summary>
+    Public ReadOnly Property LastAbandonError As String
+        Get
+            Return _LastAbandonError
+        End Get
+    End Property
+    Private _LastAbandonError As String = ""
+
+    ''' <summary>
+    ''' 结果页点「确认放弃并重启」：原子写入带 token 的 requested 标记并重启启动器。
+    ''' 当前进程不删除任何数据，真正的清理由重启后的新进程在读取日志与设置之前完成（见 <see cref="ProcessPendingReset"/>）。
+    ''' 重启失败或任何异常都会按 token 撤销请求；撤销失败时在 <see cref="LastAbandonError"/> 中给出明确的手动处理提示。
+    ''' </summary>
+    Public Function AbandonMigrationAndRestart() As Boolean
+        _LastAbandonError = ""
+        If IsResetPending() Then
+            _LastAbandonError = $"已存在待处理的放弃迁移标记（{PathResetNew} 或 {PathResetLegacy}），未覆盖；请先完成当前清理或手动删除该标记后再试。"
+            Logger.Warn(_LastAbandonError, LogBehavior.None)
+            Return False
+        End If
+        Dim Token As String = Guid.NewGuid().ToString("N")
+        Dim Written As Boolean = False
+        Try
+            Dim TimeText As String = Now.ToString("yyyy-MM-dd HH:mm:ss")
+            Dim ResetText As String = $"state=requested{vbCrLf}time={TimeText}{vbCrLf}token={Token}{vbCrLf}"
+            Dim WriteError As String = Nothing
+            If Not WriteAtomicText(PathResetNew, ResetText, WriteError) Then
+                _LastAbandonError = $"写入放弃迁移标记失败（{WriteError}）：没有清理任何数据，也没有重启。"
+                Logger.Warn(_LastAbandonError, LogBehavior.None)
+                Return False
+            End If
+            Written = True
+            Logger.Info("用户选择放弃迁移并重启：已写入待清理标记，正在重启启动器")
+            Dim Restarted As Boolean = False
             Try
-                DeleteOwnEntry(Entry)
-            Catch ex As IOException
-                ' 重启清理时旧进程可能尚未完全退出并短暂占用日志等文件，稍候重试，避免留下残留
-                Dim Cleared As Boolean = False
-                For Retry As Integer = 1 To 10
-                    Thread.Sleep(150)
+                Restarted = ModBase.RestartLauncher("--reset-token=" & Token)
+            Catch ex As Exception
+                Logger.Error(ex, "重启启动器失败", LogBehavior.None)
+            End Try
+            If Restarted Then Return True
+            Dim Cancelled As Boolean = CancelAbandonRequest(Token)
+            If Cancelled Then
+                _LastAbandonError = "重启启动器失败：已撤销刚才的放弃迁移请求，本次没有清理任何数据，下次启动也不会清理。请关闭启动器后重新打开再试。"
+                Logger.Warn("重启启动器失败，已撤销放弃迁移请求", LogBehavior.None)
+            Else
+                _LastAbandonError = $"重启启动器失败且撤销放弃迁移请求失败：下次启动将清空 PCL Harness 数据！若不想清空，请立即手动删除 {PathResetNew}（若存在旧位置标记 {PathResetLegacy} 也请删除）。"
+                Logger.Error(New Exception("重启启动器失败且撤销放弃迁移请求失败"), _LastAbandonError, LogBehavior.None)
+            End If
+            Return False
+        Catch ex As Exception
+            Logger.Error(ex, "放弃迁移并重启时出错", LogBehavior.None)
+            If Written Then
+                Dim Cancelled As Boolean = CancelAbandonRequest(Token)
+                If Cancelled Then
+                    _LastAbandonError = "放弃迁移并重启时出错：已撤销放弃迁移请求，没有清理任何数据，下次启动也不会清理。" & ex.Message
+                Else
+                    _LastAbandonError = $"放弃迁移并重启时出错且撤销请求失败：下次启动将清空 PCL Harness 数据！若不想清空，请立即手动删除 {PathResetNew}（若存在旧位置标记 {PathResetLegacy} 也请删除）。" & ex.Message
+                End If
+            Else
+                _LastAbandonError = "放弃迁移并重启时出错：" & ex.Message
+            End If
+            Return False
+        End Try
+    End Function
+
+    ''' <summary>
+    ''' 撤销刚写入的放弃迁移请求：仅当新 reset 存在、为普通文件、状态不是 cleaned 且 token 匹配时删除标记；
+    ''' 新 reset 不存在视为成功（幂等）；token 无效/不匹配、链接或 cleaned 均返回 False（不删）。
+    ''' </summary>
+    Public Function CancelAbandonRequest(Token As String) As Boolean
+        If String.IsNullOrWhiteSpace(Token) Then Return False
+        Dim ParsedToken As Guid
+        If Not Guid.TryParseExact(Token.Trim(), "N", ParsedToken) Then Return False
+        Dim CanonicalToken As String = ParsedToken.ToString("N")
+        Dim Problem As String = Nothing
+        Dim Marker As ResetMarkerInfo = Nothing
+        Try
+            Marker = TryReadResetMarker(PathResetNew, Problem)
+        Catch ex As Exception
+            Problem = $"读取放弃迁移标记失败：{PathResetNew}（{ex.Message}）"
+        End Try
+        If Problem IsNot Nothing Then
+            Logger.Warn($"撤销放弃迁移请求失败：{Problem}", LogBehavior.None)
+            Return False
+        End If
+        If Marker Is Nothing Then Return True
+        If String.Equals(Marker.State, "cleaned", StringComparison.OrdinalIgnoreCase) Then Return False
+        If String.IsNullOrEmpty(Marker.Token) OrElse Not String.Equals(Marker.Token, CanonicalToken, StringComparison.OrdinalIgnoreCase) Then
+            Return False
+        End If
+        Try
+            File.Delete(PathResetNew)
+            Logger.Info("已撤销放弃迁移并重启请求")
+            Return True
+        Catch ex As FileNotFoundException
+            Return True
+        Catch ex As DirectoryNotFoundException
+            Return True
+        Catch ex As Exception
+            Logger.Warn(ex, $"删除放弃迁移标记失败：{PathResetNew}", LogBehavior.None)
+            Return False
+        End Try
+    End Function
+
+    ''' <summary>
+    ''' 原子写入文本：先写同目录临时文件，再 File.Replace 覆盖；不支持 Replace 的文件系统回退为删除后移动，
+    ''' 移动失败时尽量恢复旧内容。任何失败都会清理临时文件并通过 ErrorText 返回原因。
+    ''' </summary>
+    Private Function WriteAtomicText(FilePath As String, Text As String, ByRef ErrorText As String) As Boolean
+        ErrorText = Nothing
+        Dim TempPath As String = FilePath & ".tmp"
+        Try
+            Dim Dir As String = Path.GetDirectoryName(FilePath)
+            If Not String.IsNullOrEmpty(Dir) Then Directory.CreateDirectory(Dir)
+            File.WriteAllText(TempPath, Text, New Text.UTF8Encoding(False))
+            If File.Exists(FilePath) Then
+                Try
+                    File.Replace(TempPath, FilePath, Nothing)
+                    Return True
+                Catch ex As Exception
+                    '部分文件系统（如 FAT/exFAT）不支持 Replace：回退为删除后移动，并尽量保留旧内容以防移动失败
+                    Dim OldText As String = Nothing
                     Try
-                        If File.Exists(Entry) OrElse Directory.Exists(Entry) Then DeleteOwnEntry(Entry)
-                        Cleared = True
-                        Exit Try
+                        OldText = File.ReadAllText(FilePath)
                     Catch
                     End Try
-                Next
-                If Not Cleared Then Errors.Add($"{Entry}：{ex.Message}")
+                    Try
+                        File.Delete(FilePath)
+                        File.Move(TempPath, FilePath)
+                        Return True
+                    Catch ex2 As Exception
+                        If OldText IsNot Nothing AndAlso Not File.Exists(FilePath) Then
+                            Try
+                                File.WriteAllText(FilePath, OldText, New Text.UTF8Encoding(False))
+                            Catch
+                            End Try
+                        End If
+                        Throw New IOException(ex2.Message, ex2)
+                    End Try
+                End Try
+            Else
+                File.Move(TempPath, FilePath)
+            End If
+            Return True
+        Catch ex As Exception
+            ErrorText = ex.Message
+            Try
+                If File.Exists(TempPath) Then File.Delete(TempPath)
+            Catch
+            End Try
+            Return False
+        End Try
+    End Function
+
+    Private Function NormalizeDirFullPath(Folder As String) As String
+        Return Path.GetFullPath(Folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+    End Function
+
+    Private Function TrimDirPath(PathText As String) As String
+        If String.IsNullOrEmpty(PathText) Then Return ""
+        Return PathText.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+    End Function
+
+    ''' <summary>
+    ''' 校验目标目录是否确属 PCL Harness：父目录与对应 Paths 项规范化后一致（忽略尾部分隔符/大小写）、
+    ''' 叶名为 PCLHarness；自身存在时必须是普通目录且不是符号链接/目录联接。返回 Nothing 表示通过。
+    ''' </summary>
+    Private Function GetOwnRootProblem(Folder As String, IsAppData As Boolean) As String
+        If IsAppData AndAlso String.IsNullOrEmpty(Paths.AppData) Then
+            Return "无法确定用户数据目录（%AppData% 为空），不能确认安全清理范围"
+        End If
+        If String.IsNullOrWhiteSpace(Folder) Then Return "目录路径为空"
+        Dim Root As String
+        Dim ExpectedParent As String
+        Try
+            Root = NormalizeDirFullPath(Folder)
+            ExpectedParent = NormalizeDirFullPath(If(IsAppData, Paths.AppData, Paths.Base))
+        Catch ex As Exception
+            Return $"{Folder}：路径无效（{ex.Message}）"
+        End Try
+        Dim ActualParent As String
+        Try
+            ActualParent = Path.GetDirectoryName(Root)
+            If String.IsNullOrEmpty(ActualParent) Then Return $"{Folder}：无法确定父目录"
+            ActualParent = NormalizeDirFullPath(ActualParent)
+        Catch ex As Exception
+            Return $"{Folder}：无法确定父目录（{ex.Message}）"
+        End Try
+        If Not String.Equals(ActualParent, ExpectedParent, StringComparison.OrdinalIgnoreCase) OrElse
+           Not String.Equals(Path.GetFileName(Root), "PCLHarness", StringComparison.OrdinalIgnoreCase) Then
+            Return $"{Folder}：不是 PCL Harness 自己的目录（实际父目录 {ActualParent}，应为 {ExpectedParent}）"
+        End If
+        If IsAppData Then
+            Dim DriveRoot As String = ""
+            Try
+                DriveRoot = TrimDirPath(Path.GetPathRoot(Root))
+            Catch
+            End Try
+            If String.IsNullOrEmpty(DriveRoot) OrElse String.Equals(ActualParent, DriveRoot, StringComparison.OrdinalIgnoreCase) Then
+                Return $"{Folder}：用户数据目录的父目录不能是盘根，已拒绝清理"
+            End If
+        End If
+        Dim Attr As FileAttributes
+        Try
+            Attr = File.GetAttributes(Root)
+        Catch ex As FileNotFoundException
+            Return Nothing
+        Catch ex As DirectoryNotFoundException
+            Return Nothing
+        Catch ex As Exception
+            Return $"{Folder}：无法检查目录状态（{ex.Message}）"
+        End Try
+        If (Attr And FileAttributes.Directory) = 0 Then
+            Return $"{Folder}：同名位置不是目录"
+        End If
+        If (Attr And FileAttributes.ReparsePoint) <> 0 Then
+            Return $"{Folder}：目录是符号链接或目录联接，未清理"
+        End If
+        Return Nothing
+    End Function
+
+    ''' <summary>
+    ''' 只清空属于 PCL Harness 自己的目录内容（先做根校验，不跟随符号链接或目录联接）。
+    ''' 返回 False 仅表示根校验失败（必须阻止启动并保留 reset）；单个项目删除失败会记入 Errors 但仍返回 True。
+    ''' </summary>
+    Private Function SafeClearOwnFolder(Folder As String, IsAppData As Boolean, Errors As List(Of String)) As Boolean
+        Dim Problem As String = GetOwnRootProblem(Folder, IsAppData)
+        If Problem IsNot Nothing Then
+            Errors.Add(Problem)
+            Return False
+        End If
+        Dim Root As String
+        Try
+            Root = NormalizeDirFullPath(Folder)
+        Catch ex As Exception
+            Errors.Add($"{Folder}：路径无效（{ex.Message}）")
+            Return False
+        End Try
+        Dim Attr As FileAttributes
+        Try
+            Attr = File.GetAttributes(Root)
+        Catch ex As FileNotFoundException
+            Return True
+        Catch ex As DirectoryNotFoundException
+            Return True
+        Catch ex As Exception
+            Errors.Add($"{Root}：无法检查目录状态（{ex.Message}）")
+            Return False
+        End Try
+        If (Attr And FileAttributes.Directory) = 0 OrElse (Attr And FileAttributes.ReparsePoint) <> 0 Then
+            Errors.Add($"{Root}：目录状态发生变化（不是普通目录），已跳过清理")
+            Return False
+        End If
+        Dim Entries As String()
+        Try
+            Entries = Directory.GetFileSystemEntries(Root)
+        Catch ex As FileNotFoundException
+            Return True
+        Catch ex As DirectoryNotFoundException
+            Return True
+        Catch ex As Exception
+            Errors.Add($"{Root}：无法枚举目录内容（{ex.Message}）")
+            Return True
+        End Try
+        For Each Entry In Entries
+            Try
+                DeleteEntryWithRetry(Entry, Errors)
             Catch ex As Exception
                 Errors.Add($"{Entry}：{ex.Message}")
             End Try
         Next
+        Return True
+    End Function
+
+    ''' <summary>逐项删除并重试：遇到锁文件等 IOException/权限异常时最多重试 10 次（每次间隔 150ms）。</summary>
+    Private Sub DeleteEntryWithRetry(Entry As String, Errors As List(Of String))
+        Dim LastError As Exception = Nothing
+        Try
+            DeleteOwnEntry(Entry)
+            Return
+        Catch ex As IOException
+            LastError = ex
+        Catch ex As UnauthorizedAccessException
+            LastError = ex
+        End Try
+        For Retry As Integer = 1 To 10
+            Thread.Sleep(150)
+            Try
+                DeleteOwnEntry(Entry)
+                Return
+            Catch ex As IOException
+                LastError = ex
+            Catch ex As UnauthorizedAccessException
+                LastError = ex
+            End Try
+        Next
+        Errors.Add($"{Entry}：{LastError.Message}")
     End Sub
 
+    ''' <summary>
+    ''' 递归删除单个文件/目录项：每层用 File.GetAttributes 重新判断（不存在即视为已删除），
+    ''' 符号链接/目录联接只删除链接本身不进入目标，目录先清 ReadOnly 属性再枚举子项后删除自身。
+    ''' </summary>
     Private Sub DeleteOwnEntry(Entry As String)
-        Dim Attr As FileAttributes = File.GetAttributes(Entry)
+        Dim Attr As FileAttributes
+        Try
+            Attr = File.GetAttributes(Entry)
+        Catch ex As FileNotFoundException
+            Return
+        Catch ex As DirectoryNotFoundException
+            Return
+        End Try
         '符号链接/目录联接只删除链接本身，不进入链接目标
         If (Attr And FileAttributes.ReparsePoint) <> 0 Then
             If (Attr And FileAttributes.Directory) <> 0 Then
@@ -331,16 +848,34 @@ Public Module ModFirstRun
             Return
         End If
         If (Attr And FileAttributes.Directory) <> 0 Then
-            For Each Child In Directory.EnumerateFileSystemEntries(Entry)
-                DeleteOwnEntry(Child)
+            If (Attr And FileAttributes.ReadOnly) <> 0 Then
+                File.SetAttributes(Entry, Attr And Not FileAttributes.ReadOnly)
+            End If
+            Dim Children As String()
+            Try
+                Children = Directory.GetFileSystemEntries(Entry)
+            Catch ex As DirectoryNotFoundException
+                Return
+            Catch ex As FileNotFoundException
+                Return
+            End Try
+            For Each Child In Children
+                Try
+                    DeleteOwnEntry(Child)
+                Catch ex As FileNotFoundException
+                    '子项在此期间消失：只跳过该子项，不当作整个目录已删
+                Catch ex As DirectoryNotFoundException
+                End Try
             Next
-            If (Attr And FileAttributes.ReadOnly) <> 0 Then File.SetAttributes(Entry, Attr And Not FileAttributes.ReadOnly)
             Directory.Delete(Entry, False)
         Else
-            If (Attr And FileAttributes.ReadOnly) <> 0 Then File.SetAttributes(Entry, Attr And Not FileAttributes.ReadOnly)
+            If (Attr And FileAttributes.ReadOnly) <> 0 Then
+                File.SetAttributes(Entry, Attr And Not FileAttributes.ReadOnly)
+            End If
             File.Delete(Entry)
         End If
     End Sub
+
 
     ''' <summary>一项可迁移的数据。</summary>
     Public Class MigrateItem
@@ -642,7 +1177,7 @@ Public Class FirstRunWindow
             .LineHeight = 17,
             .Margin = New Thickness(1, 10, 1, 8),
             .Text = "这是 PCL Harness 的独立配置目录，不会和原版 PCL 互相覆盖：" & vbCrLf &
-                    $"    配置与缓存：{ModFirstRun.PathNewBase}" & vbCrLf &
+                    $"    配置与数据：{ModFirstRun.PathNewBase}（缓存默认在系统临时目录 %TEMP%\PCLHarness）" & vbCrLf &
                     $"    用户数据：{ModFirstRun.PathNewAppData}" & vbCrLf &
                     If(AutoDone,
                        "旧 PCL 的数据已经自动迁移过来了（旧文件保持原样，没有删除也没有改动）。下面这些是本次迁移的内容：",
@@ -742,7 +1277,7 @@ Public Class FirstRunWindow
             .FontSize = 12,
             .LineHeight = 18,
             .Margin = New Thickness(1, 0, 1, 10),
-            .Text = $"    配置与缓存：{ModFirstRun.PathNewBase} 下的全部内容（包括启动器设置、插件、联机模块、图片与音乐等）" & vbCrLf &
+            .Text = $"    配置与数据：{ModFirstRun.PathNewBase} 下的配置、插件、联机模块、图片与音乐等（不含系统临时目录 %TEMP%\PCLHarness 中的缓存）" & vbCrLf &
                     $"    用户数据：{ModFirstRun.PathNewAppData} 下的全部内容" & vbCrLf &
                     "    注册表：HKEY_CURRENT_USER\Software\PCLHarness"
         }
@@ -932,15 +1467,34 @@ Public Class FirstRunWindow
         Footer.Visibility = Visibility.Visible
     End Sub
 
-    ''' <summary>确认页：写入待清理标记并重启启动器；重启失败时留在确认页并说明未做任何修改。</summary>
+    ''' <summary>确认页：写入待清理标记并重启启动器；失败时留在确认页并显示明确结果（含无法撤销的警告）。</summary>
     Private Sub ConfirmAbandonMigration()
         If Not Confirming Then Return
         LabConfirmError.Visibility = Visibility.Collapsed
         BtnConfirmAbandon.IsEnabled = False
-        If ModFirstRun.AbandonMigrationAndRestart() Then Return
-        BtnConfirmAbandon.IsEnabled = True
-        LabConfirmError.Text = "重启启动器失败：没有清理任何数据，刚才写入的标记也已撤销。请关闭启动器后重新打开再试。"
-        LabConfirmError.Visibility = Visibility.Visible
+        Dim Restarted As Boolean = False
+        Try
+            Restarted = ModFirstRun.AbandonMigrationAndRestart()
+            If Restarted Then Return
+            Dim Message As String = ModFirstRun.LastAbandonError
+            If String.IsNullOrWhiteSpace(Message) Then
+                Message = $"放弃迁移请求失败：请检查 {ModFirstRun.PathResetNew}（或旧位置 {ModFirstRun.PathResetLegacy}）是否存在，必要时手动删除后再试。"
+            End If
+            LabConfirmError.Text = Message
+            LabConfirmError.Visibility = Visibility.Visible
+            LabConfirmError.BringIntoView()
+        Catch ex As Exception
+            Logger.Error(ex, "确认放弃迁移并重启失败", LogBehavior.None)
+            Dim Message As String = ModFirstRun.LastAbandonError
+            If String.IsNullOrWhiteSpace(Message) Then
+                Message = $"放弃迁移时出错：{ex.Message}。请检查 {ModFirstRun.PathResetNew}（或旧位置 {ModFirstRun.PathResetLegacy}）是否存在，必要时手动删除。"
+            End If
+            LabConfirmError.Text = Message
+            LabConfirmError.Visibility = Visibility.Visible
+            LabConfirmError.BringIntoView()
+        Finally
+            If Not Restarted Then BtnConfirmAbandon.IsEnabled = True
+        End Try
     End Sub
 
 End Class

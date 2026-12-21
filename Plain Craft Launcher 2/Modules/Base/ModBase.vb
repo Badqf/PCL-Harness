@@ -6,12 +6,12 @@ Public Module ModBase
 #Region "声明"
 
     '下列版本信息由更新器自动修改
-    Public Const VersionBaseName As String = "3.13.2" '显示用版本名'
+    Public Const VersionBaseName As String = "3.13.3" '显示用版本名'
     Public Const CommitHash As String = "" 'Commit Hash，由 GitHub Workflow 自动替换
 #If RELEASE Then
-    Public Const VersionCode As Integer = 501 '正式版
+    Public Const VersionCode As Integer = 502 '正式版
 #Else
-    Public Const VersionCode As Integer = 501 '快照版
+    Public Const VersionCode As Integer = 502 '快照版
 #End If
 
     '版本信息
@@ -810,18 +810,29 @@ Public Module ModBase
     Public Const FeedbackUrl As String = "https://github.com/Badqf/PCL-Harness/issues"
 
     ''' <summary>
-    ''' 重启启动器：先带 --wait 启动新实例，再正常退出当前实例。
+    ''' 重启启动器：先带 --wait 启动新实例（--wait 必须在参数最前，ExtraArgs 追加在其后），再正常退出当前实例。
     ''' </summary>
-    Public Function RestartLauncher() As Boolean
+    Public Function RestartLauncher(Optional ExtraArgs As String = "") As Boolean
+        If ModMain.FrmMain Is Nothing Then Return False
         Try
-            StartProcess(New ProcessStartInfo(PathExe) With {.UseShellExecute = True, .Arguments = "--wait"})
+            Dim Arguments As String = "--wait" & If(ExtraArgs = "", "", " " & ExtraArgs)
+            Dim NewProcess As Process = StartProcess(New ProcessStartInfo(PathExe) With {.UseShellExecute = True, .Arguments = Arguments})
+            If NewProcess Is Nothing Then
+                Logger.Warn("重启启动器失败：无法启动新进程", LogBehavior.None)
+                Return False
+            End If
+            Logger.Info("已请求重启启动器")
+            Try
+                ModMain.FrmMain.EndProgram(False)
+            Catch ex As Exception
+                Logger.Error(ex, "重启启动器时结束当前进程失败", LogBehavior.None)
+                Return False
+            End Try
+            Return True
         Catch ex As Exception
             Logger.Warn(ex, "重启启动器失败")
             Return False
         End Try
-        Logger.Info("已请求重启启动器")
-        ModMain.FrmMain?.EndProgram(False)
-        Return True
     End Function
 
     Public Class RestartException
