@@ -250,23 +250,12 @@ Public Class PageOtherTest
         "你好像听到了水流声，可周围全是干的。"
     }
 
-    Private Shared ReadOnly PresetHints As String() = {
-        "四档预设都在蓝色系：标准蓝、冰蓝、海蓝、靛青，挑一个顺眼的。",
-        "饱和度默认 85%，调低更素，调高更鲜艳。",
-        "亮度别拉太满，留一点对比度图标才清楚。",
-        "改完明暗或配色，启动器会自动重启让新外观生效。"
-    }
-
     Public Shared Function GetRandomHint() As String
         Return Hints(Rand.Next(Hints.Length))
     End Function
 
     Public Shared Function GetRandomCave() As String
         Return Caves(Rand.Next(Caves.Length))
-    End Function
-
-    Public Shared Function GetRandomPresetHint() As String
-        Return PresetHints(Rand.Next(PresetHints.Length))
     End Function
 
     ' ==== 页面事件 ====

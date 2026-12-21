@@ -27,6 +27,11 @@ Public Class FormMain
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
+            If LastVersion < 500 Then 'PCL Harness 3.13.1
+                FeatureCount += 2
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(1, "修复: 修正「你知道吗」提示中与实际不符的说明，涉及 F11 用途、预设入口、插件设置、联机页面插件、数据目录、首次迁移、百宝箱清理与自定义下载位置。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 「你知道吗」提示与冷知识文案整体口语化重写，新增 13 条冷知识，并移除未使用的预设提示代码。"))
+            End If
             If LastVersion < 499 Then 'PCL Harness 3.13.0
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "新增: 插件 API 升级到 v12，插件可获取 HTTP 响应的状态码、响应头、最终地址与响应体，并新增 Host.Downloads 任务表查看插件下载与启动器内建下载的实时状态。"))
