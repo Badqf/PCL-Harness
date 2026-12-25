@@ -82,6 +82,9 @@
         Try
             PageChangeRun(PageGet(ID))
             PageID = ID
+            If FrmMain IsNot Nothing AndAlso FrmMain.PageCurrent.Page = FormMain.PageType.Other Then
+                ModPlugin.RaisePageChanged(CInt(FormMain.PageType.Other), CInt(ID))
+            End If
         Catch ex As Exception
             Logger.Error(ex, $"切换分页面失败（ID {ID}）")
         Finally

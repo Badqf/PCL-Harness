@@ -2155,10 +2155,21 @@ IgnoreCustomSkin:
             .InstanceFolder = If(McInstanceSelected?.PathIndie, "")
         }
         McLaunchPluginInfo.ProcessId = GameProcess.Id
+        McLaunchPluginInfo.LaunchTimeUtc = DateTime.UtcNow
+        If String.IsNullOrEmpty(McLaunchPluginInfo.SessionId) Then McLaunchPluginInfo.SessionId = Guid.NewGuid().ToString("N")
+        Try
+            If McInstanceSelected IsNot Nothing AndAlso Not String.IsNullOrEmpty(McInstanceSelected.PathVersion) Then
+                WriteIni(McInstanceSelected.PathVersion & "PCL\Setup.ini", "LastLaunchUtc", McLaunchPluginInfo.LaunchTimeUtc.ToString("O", Globalization.CultureInfo.InvariantCulture))
+            End If
+        Catch ex As Exception
+            Logger.Warn(ex, "记录实例最后游玩时间失败")
+        End Try
         ModPlugin.RaiseGameLaunched(McLaunchPluginInfo)
         If Loader.IsCanceled Then
             McLaunchLog("由于取消启动，已强制结束游戏进程") '#1631
             GameProcess.Kill()
+            Dim CancelDuration As Long = Math.Max(0L, CLng(Math.Round((DateTime.UtcNow - McLaunchPluginInfo.LaunchTimeUtc).TotalMilliseconds)))
+            ModPlugin.RaiseGameExited(McLaunchPluginInfo, -1, CancelDuration, False, "")
             Return
         End If
         Loader.Output = GameProcess
@@ -2210,7 +2221,7 @@ IgnoreCustomSkin:
         WindowTitle = ArgumentReplace(WindowTitle, ReplaceTime:=False)
 
         '初始化等待
-        Dim Watcher As New Watcher(Loader, McInstanceSelected, WindowTitle)
+        Dim Watcher As New Watcher(Loader, McInstanceSelected, WindowTitle, McLaunchPluginInfo)
         McLaunchWatcher = Watcher
 
         '等待
@@ -2220,13 +2231,7 @@ IgnoreCustomSkin:
         If Watcher.State = Watcher.MinecraftState.Crashed Then
             Throw New OperationCanceledException
         End If
-        '插件事件（v4）：游戏进程结束
-        Dim PluginExitCode As Integer = -1
-        Try
-            If McLaunchProcess IsNot Nothing AndAlso McLaunchProcess.HasExited Then PluginExitCode = McLaunchProcess.ExitCode
-        Catch
-        End Try
-        ModPlugin.RaiseGameExited(McLaunchPluginInfo, PluginExitCode)
+        '插件事件（v4/v13）：游戏退出事件已改为由 Watcher 在进程真正退出或崩溃后统一触发，避免窗口刚出现时提前触发或漏报崩溃。
 
     End Sub
     Private Sub McLaunchEnd()

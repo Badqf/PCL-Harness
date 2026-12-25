@@ -3026,7 +3026,11 @@ Public Class FormMain
 #End Region
 
             Logger.Info($"切换主要页面：{Stack.Page}, {SubType}")
-            ModPlugin.RaisePageChanged(CInt(Stack.Page), CInt(SubType)) 'API v6：任何入口切页都广播一次'
+            Dim EffectiveSub As Integer = CInt(SubType)
+            If EffectiveSub = -1 AndAlso (Stack.Page = PageType.Download OrElse Stack.Page = PageType.Setup OrElse Stack.Page = PageType.Other OrElse Stack.Page = PageType.InstanceSetup) Then
+                EffectiveSub = CInt(PageCurrentSub)
+            End If
+            ModPlugin.RaisePageChanged(CInt(Stack.Page), EffectiveSub, PageName) 'API v6/v13：任何入口切页都广播一次（含结构化页面信息）
             '页面切换事件由 ModPlugin.RaisePageChanged 统一广播（API v6 起事件总线也走同一条路径）
         Catch ex As Exception
             Logger.Error(ex, $"切换主要页面失败（ID {PageCurrent.Page}）")

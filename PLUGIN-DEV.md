@@ -1,6 +1,6 @@
-# PCL Harness 插件开发指南（API v12）
+# PCL Harness 插件开发指南（API v13）
 
-> 适用版本：PCL Harness 3.13.0 及以上（插件 API v12，含 v10.5 续传与逐文件取消、v10.6 签名 v2 与依赖作用域、v10.7 下载超时/限速/并发、v11 任务完成回调 / 可选文件 / 装进已有实例 / 远程整合包 / Quilt、v12 HTTP 响应层 / 下载任务表与进度事件 / 事件时间与顺序；上游 2.14.0.0 合并后的自编版）
+> 适用版本：PCL Harness 3.13.6 之后版本（插件 API v13，含 v10.5 续传与逐文件取消、v10.6 签名 v2 与依赖作用域、v10.7 下载超时/限速/并发、v11 任务完成回调 / 可选文件 / 装进已有实例 / 远程整合包 / Quilt、v12 HTTP 响应层 / 下载任务表与进度事件 / 事件时间与顺序、v13 实例快照与详情 / 游玩会话闭环 / 结构化页面切换；上游 2.14.0.0 合并后的自编版）
 > 插件根目录：`PCLHarness\Plugins\`，每个插件一个子文件夹。
 
 ---
@@ -91,7 +91,7 @@ End Class
 | `instance.select` | 中 | `Host.SelectInstance`：切换当前实例 |
 | `mods.read` | 低 | `Host.ListContents` / `ListMods` / `ListResourcePacks` / `ListShaderPacks` |
 | `mods.write` | 中 | `Host.SetContentEnabled` / `SetModEnabled` / `SetResourcePackEnabled` / `SetShaderPackEnabled` |
-| `instance.read` | 低 | `Host.InstanceInfo` / `ListInstances` / `SelectedInstance` / `InspectModpack` |
+| `instance.read` | 低 | `Host.InstanceInfo` / `ListInstances` / `SelectedInstance` / `InspectModpack` / `Host.Instances`（v13） |
 | `instance.write` | 中 | `Host.WriteInstanceFile`；以及往当前实例目录写文件（v9.1 起必需）。3.10.14 起只有 `DownloadFiles` 里 `Base = Instance` 的文件才需要它 |
 | `logs.read` | 低 | `Host.ListLogs` / `Host.ReadLog` |
 | `launch` | 中 | `Host.LaunchGame` |
@@ -1180,7 +1180,137 @@ v8 继续兼容这些接口，v7 及更早的插件无需改代码即可加载�
 
 > 示例代码只放在本仓库 `samples\DemoPlugin\`，不进插件 SDK：SDK 只带接口与文档，避免示例被当成模板复制进生产插件。
 
-## API v12（当前版本）
+## API v13（当前版本）
+
+v13 补齐了统计与监控类插件最常缺的三块数据：只读实例快照与详情、完整的游玩会话闭环（启动时间戳 + 退出时长/崩溃/报告路径），以及结构化的页面切换事件。
+
+**新增权限**：无。`Host.Instances` 复用 `instance.read`；游玩会话与页面切换事件继续复用 `events`。v12 及更早的插件零改动即可加载；引用 v13 新接口的插件建议在 `plugin.json` 里声明 `"minApiVersion": 13`。
+
+### 13.1 实例快照与详情：`Host.Instances`
+
+`Host.Instances` 提供统一的只读实例视图（不创建目录、不写设置、不弹窗、不联网、不启动外部进程）：
+
+```vb
+' 列出全部实例（默认统计目录占用，60 秒缓存）；传 False 可跳过体积扫描
+Dim All = Host.Instances.List()
+For Each Inst In All
+    Host.LogInfo($"{Inst.Name} | MC {Inst.MinecraftVersion} | Mod={Inst.ModCount} | {Inst.SizeBytes} B")
+Next
+
+' 获取单实例详情（含 Java 信息与路径）；不存在返回 Nothing
+Dim Detail = Host.Instances.[Get]("1.21.4-Fabric")
+If Detail IsNot Nothing Then
+    Host.LogInfo($"Java {Detail.JavaVersion}（模式 {Detail.JavaMode}）")
+End If
+
+' 获取当前选中实例的详情；未选中返回 Nothing
+Dim Current = Host.Instances.Current()
+```
+
+| 方法 | 签名 | 说明 |
+| --- | --- | --- |
+| `List` | `List()` / `List(IncludeSize As Boolean)` | 返回全部实例的 `PluginInstanceSummary` 快照；`IncludeSize = False` 时 `SizeBytes` 固定为 `-1` |
+| `Get` | `[Get](Name As String)` / `[Get](Name As String, IncludeSize As Boolean)` | 按实例名（优先精确匹配，其次大小写不敏感）返回 `PluginInstanceDetail`；不存在返回 `Nothing` |
+| `Current` | `Current()` / `Current(IncludeSize As Boolean)` | 返回当前选中实例的 `PluginInstanceDetail`；未选中返回 `Nothing` |
+
+**`PluginInstanceSummary` 字段**
+
+| 属性 | 类型 | 说明 |
+| --- | --- | --- |
+| `Name` | `String` | 实例名（版本文件夹名） |
+| `Folder` | `String` | 所属 `.minecraft` 文件夹的显示名（不含完整路径） |
+| `MinecraftVersion` | `String` | Minecraft 原版版本号（如 `"1.21.4"`）；无法识别时为 `""` |
+| `VersionId` | `String` | 版本 JSON 中的原始 `id` |
+| `Loaders` | `Dictionary(Of String, String)` | 已安装加载器与组件，小写键：`forge` / `neoforge` / `fabric` / `quilt` / `liteloader` / `optifine`；未知版本时值为 `""` |
+| `Modable` | `Boolean` | 是否支持安装 Mod |
+| `IsSelected` | `Boolean` | 是否为当前选中实例 |
+| `IsIsolated` | `Boolean` | 是否启用版本隔离 |
+| `ModCount` | `Integer` | `mods` 目录下的 `.jar` 数量（含 `.disabled` / `.old`） |
+| `ResourcePackCount` | `Integer` | `resourcepacks` 目录下的 `.zip` 与非隐藏子目录数量 |
+| `ShaderPackCount` | `Integer` | `shaderpacks` 目录下的 `.zip` 与非隐藏子目录数量 |
+| `SizeBytes` | `Long` | **实例版本目录**占用字节数（非隔离实例不会把共享 `.minecraft` 重复计入）；`IncludeSize = False` 或无法访问时为 `-1` |
+| `LastPlayedUtc` | `DateTime` | 最后游玩时间（UTC，`Kind = Utc`）：优先读启动时写入的 `PCL\Setup.ini` 的 `LastLaunchUtc`；对 v13 之前的历史隔离实例回退读取 `logs\latest.log` 的最后写入时间；未知时为 `DateTime.MinValue` |
+| `ReleaseTime` | `Date` | 版本发布时间 |
+
+**`PluginInstanceDetail` 额外字段**（继承自 `PluginInstanceSummary`）
+
+| 属性 | 类型 | 说明 |
+| --- | --- | --- |
+| `InheritName` | `String` | 继承的父版本名（没有则为空） |
+| `PathVersion` | `String` | 版本文件夹路径（以 `\` 结尾） |
+| `PathIndie` | `String` | 实际游戏隔离目录路径（以 `\` 结尾） |
+| `JavaVersion` | `String` | 按实例 Java 设置解析出的 Java 版本字符串（仅读取内存缓存与 `release` 文件，不启动 `java -version`）；无法确定时为 `""` |
+| `JavaMajorVersion` | `Integer` | 解析到的 Java 主版本号（无法确定时为 `0`） |
+| `JavaMode` | `String` | 选择模式：`"auto"` / `"range"` / `"instance-folder"` / `"forced"` |
+
+- 权限：以上方法都需要 `instance.read`，未声明时抛 `UnauthorizedAccessException`。
+- 体积统计采用迭代扫描并跳过符号链接/联接点（`ReparsePoint`），按实例目录缓存 **60 秒**；若实例非常大，可在后台线程调用，或在只需元数据时传 `IncludeSize = False`。
+
+### 13.2 游玩会话闭环：`游戏启动后` 与 `游戏退出`
+
+v13 为 `PluginLaunchInfo` 增加会话字段，并在 `游戏启动后` / `游戏退出` 事件尾部追加新参数，方便将一次启动与一次退出准确配对：
+
+| 属性（`PluginLaunchInfo`） | 类型 | 说明 |
+| --- | --- | --- |
+| `SessionId` | `String` | 本次游玩会话的唯一标识（启动时生成） |
+| `LaunchTimeUtc` | `DateTime` | 游戏进程实际启动时间（UTC，`Kind = Utc`） |
+| `ExitTimeUtc` | `DateTime` | 游戏进程退出时间（UTC；未退出时为 `DateTime.MinValue`） |
+| `ExitCode` | `Integer` | 进程退出码（未退出或无法取得时为 `-1`） |
+| `DurationMs` | `Long` | 本次游玩持续时长（毫秒） |
+| `Crashed` | `Boolean` | 是否检测到崩溃 |
+| `CrashReportPath` | `String` | 检测到的崩溃报告路径（未崩溃或未找到时为空字符串） |
+
+| 事件 | 完整签名（`PluginEvents.GetSignature` 返回值） |
+| --- | --- |
+| `游戏启动后` | `(info As PluginLaunchInfo, launchTimeUtc As DateTime)` |
+| `游戏退出` | `(info As PluginLaunchInfo, exitCode As Integer, durationMs As Long, crashed As Boolean, crashReportPath As String)` |
+
+```vb
+' 新签名：直接拿到启动时间戳与退出会话结果
+Host.Events.On("游戏启动后", Sub(Info As PluginLaunchInfo, LaunchTimeUtc As DateTime)
+                               Host.LogInfo($"会话 {Info.SessionId} 开始：{LaunchTimeUtc:O}")
+                           End Sub)
+
+Host.Events.On("游戏退出", Sub(Info As PluginLaunchInfo, ExitCode As Integer, DurationMs As Long, Crashed As Boolean, CrashReportPath As String)
+                             Host.LogInfo($"会话 {Info.SessionId} 结束：退出码={ExitCode} 时长={DurationMs}ms 崩溃={Crashed} 报告={CrashReportPath}")
+                         End Sub)
+```
+
+- **修复行为**：旧版 `游戏退出` 在启动等待窗口出现后就提前触发，且在崩溃分支被跳过。v13 起改由进程监控器（`Watcher`）在游戏进程**真正退出或崩溃**时统一触发一次（启动后立刻取消也会补发一次退出事件）。
+- **向后兼容**：只声明旧签名的 `On("游戏启动后", Sub(info) ...)`、`On("游戏退出", Sub(info, exitCode) ...)` 与托管接口 `IPclPluginLifecycle.OnGameExited(Info, ExitCode)` 继续正常收到前缀参数，且 `Info` 上同样带有完整的会话属性；`ModPlugin.RaiseGameExited(Info, ExitCode)` 双参数重载保留。
+
+### 13.3 结构化页面切换：`PluginPageChangeInfo` 与 `Host.CurrentPage`
+
+`页面切换` 在保留原有 `(page, subType)` 的同时，在尾部追加只读的 `PluginPageChangeInfo` 对象，方便统计各主页面与子页面的访问量：
+
+| 属性（`PluginPageChangeInfo`，只读） | 类型 | 说明 |
+| --- | --- | --- |
+| `Page` | `Integer` | 主页面枚举值（对应 `FormMain.PageType`；`100–199` 为插件自定义页面） |
+| `SubType` | `Integer` | 子页面枚举值（对应 `FormMain.PageSubType`；无子页面时为 `-1` 或 `0`） |
+| `PageName` | `String` | 稳定页面标识，如 `"Launch"`、`"Download/Mod"`、`"Setup/UI"`、`"Other/About"`、`"InstanceSetup/Mod"`、`"Plugin:<id>/<pageId>"` |
+| `Title` | `String` | 面向用户的页面标题，如 `"启动"`、`"下载 - 模组"`、`"版本设置 - 1.21.4"` |
+
+| 入口 | 签名 |
+| --- | --- |
+| 事件 `页面切换` | `(page As Integer, subType As Integer, info As PluginPageChangeInfo)` |
+| `Host.CurrentPage` | `ReadOnly Property CurrentPage As PluginPageChangeInfo` |
+| `ModPlugin.ResolvePageChangeInfo` | `(Page As Integer, Optional SubType As Integer = -1, Optional TitleOverride As String = "") As PluginPageChangeInfo` |
+
+```vb
+Host.Events.On("页面切换", Sub(Page As Integer, SubType As Integer, Info As PluginPageChangeInfo)
+                             Host.LogInfo($"访问页面：{Info.PageName}（{Info.Title}）[{Page}/{SubType}]")
+                         End Sub)
+```
+
+- 左侧边栏切换子页面（下载 / 设置 / 更多 / 版本设置）时现在也会发出对应的 `页面切换` 事件。
+- 旧签名 `On("页面切换", Sub(page As Integer, subType As Integer) ...)`、v5 `(String, String)` 与 `IPclPluginEvents.OnPageChanged(Page, SubType)` 继续正常工作。
+
+**兼容性**
+
+- v12 及更早插件零改动可用：不删除、不修改任何既有公开类型、方法或枚举值，不新增权限名（复用 `instance.read` 与 `events`）。
+- 引用 v13 新类型/成员的插件建议声明 `"minApiVersion": 13`。
+
+## API v12（历史版本）
 
 3.13 / v12 把三件宿主早已在做、但插件看不到的事开放出来：HTTP 响应的完整内容、下载任务的统一视图、事件的编号与时间。
 

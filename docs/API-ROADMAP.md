@@ -43,12 +43,12 @@
 | A1 | **HTTP 响应层**（3.13.0 已实现，API v12） | `Host.HttpRequest(Url)` / `HttpRequest(Url, Options)` 返回 `PluginHttpResponse`（`StatusCode` / `StatusDescription` / `ResponseUrl` / `Headers` / `Body` / `Text`）：需要 `net` 权限并沿用 `net.hosts` 白名单，最多 5 跳重定向、跨主机丢弃自定义请求头、响应体上限 8 MiB，4xx/5xx 照常返回对象不抛异常；`HttpGetString` / `HttpDownload` / `HttpDownloadResult` 语义不变 |
 | B1 | **下载可观测性**（3.13.0 已实现，API v12） | `Host.Downloads.List()` / `[Get](id)` / `Cancel(id)` 返回 `PluginDownloadTaskInfo` 快照（来源 `PluginDownloadSource`、状态 `PluginDownloadState`、名称、已收/总字节、起止时间、错误与发起插件），最多保留 500 条；`下载开始` / `下载完成` 载荷补全 `taskId` / `source` / `name` / 字节 / 错误（旧参数与旧签名处理器保留），新增节流的 `下载进度` 事件。内建下载只跟踪顶层任务、不统计字节、不可取消 |
 | S1 | 统计：下载速率与流量汇总（未实现） | 节流的 `下载进度` 事件（每任务 ≥500 毫秒一次，终态必发）已作为 B1 的一部分在 3.13.0 交付；统计插件据此计算实时速率与累计流量属于插件侧功能，不在启动器内实现 |
-| S2 | 统计：实例快照（未实现） | `Host.Instances.List` 只读返回全部实例：MC 版本、加载器与版本、mod/资源包/光影数量、目录占用、最后游玩时间；单实例详情补 Java 版本 |
-| S3 | 统计：游玩会话闭环（未实现） | `游戏退出` 事件补 `DurationMs`、`Crashed`、`CrashReportPath`；`游戏启动后` 带实际启动时间戳，两者配对即一次会话 |
-| S4 | 统计：页面事件结构化（未实现） | `页面切换` 保留 `(page, subType)` 的同时提供 `pageName` / `title` 只读属性，便于统计各页面访问量 |
+| S2 | 统计：实例快照（3.13.6+ 已实现，API v13） | `Host.Instances.List` / `[Get]` / `Current` 只读返回全部实例：MC 版本、加载器与版本、mod/资源包/光影数量、实例目录占用（60 秒缓存）、最后游玩时间；单实例详情补继承关系、路径与 Java 版本/模式 |
+| S3 | 统计：游玩会话闭环（3.13.6+ 已实现，API v13） | `游戏启动后` 追加 `launchTimeUtc`、`游戏退出` 追加 `DurationMs` / `Crashed` / `CrashReportPath`（`PluginLaunchInfo` 同步写入 `SessionId` 等字段），并改为由进程监控器在真正退出或崩溃时触发一次 |
+| S4 | 统计：页面事件结构化（3.13.6+ 已实现，API v13） | `页面切换` 保留 `(page, subType)` 的同时追加只读 `PluginPageChangeInfo`（`PageName` / `Title`），提供 `Host.CurrentPage` 并覆盖边栏子页面切换 |
 | S5 | 统计：时间与顺序保证（3.13.0 已实现，API v12） | 新增 `PluginEventEnvelope`（全局递增 `EventId`、`EventName`、UTC `TimeUtc`、`Args`）与 `Host.Events.OnEnvelope(EventName, Handler, Priority, OnlyOnce)`；宿主事件统一经后台单线程 `PCL-PluginEvents` 按 FIFO 投递，单个插件处理慢或出错不影响启动器与其它插件；旧式 `On` 处理器与插件自有 `Emit` 的语义保持兼容 |
 
-排序理由：A1、B1 是宿主已有能力的对外投影（`OpenHttp` 已处理请求回调、`PluginTaskHandle` 已有取消与进度），风险低、对第三方插件收益直接；S1–S3 是统计类插件当前最缺的三块数据（下载流量、实例清单、游玩时长），可随 B1 之后的下一版落地；S4、S5 属细节完善，最后做。此前 P2 的四项已在 3.10.7–3.10.15 落地，P3 的四项在 3.11.0 落地。其中 A1、B1、S5 已在 3.13.0（API v12）实现；S1 中依赖 B1 的节流 `下载进度` 事件也已作为 B1 的一部分随 3.13.0 交付，剩余 S2–S4 待后续版本。
+排序理由：A1、B1 是宿主已有能力的对外投影（`OpenHttp` 已处理请求回调、`PluginTaskHandle` 已有取消与进度），风险低、对第三方插件收益直接；S1–S3 是统计类插件当前最缺的三块数据（下载流量、实例清单、游玩时长），可随 B1 之后的下一版落地；S4、S5 属细节完善，最后做。此前 P2 的四项已在 3.10.7–3.10.15 落地，P3 的四项在 3.11.0 落地。其中 A1、B1、S5 已在 3.13.0（API v12）实现；S1 中依赖 B1 的节流 `下载进度` 事件也已作为 B1 的一部分随 3.13.0 交付；S2–S4 已在 API v13 全部实现，路线图现有计划已清空。
 
 已从计划移出（已完成，保留记录）：
 
@@ -67,3 +67,6 @@
 - A1 HTTP 响应层 —— 3.13.0 实现（API v12）：`Host.HttpRequest(Url)` / `HttpRequest(Url, Options)` 返回 `PluginHttpResponse`（`StatusCode` / `StatusDescription` / `ResponseUrl` / `Headers` / `Body` / `Text`），POST 支持 `PluginHttpOptions` 的请求头与请求体；权限复用 `net`，沿用 `net.hosts` 白名单并每跳重定向重新校验，最多 5 跳，跨主机丢弃自定义请求头，响应体上限 8 MiB（4xx/5xx 截断不抛异常）；`HttpGetString` / `HttpDownload` / `HttpDownloadResult` 与 `PluginHttpOptions` 语义不变。
 - B1 下载可观测性 —— 3.13.0 实现（API v12）：`Host.Downloads`（`List()` / `[Get](id)` / `Cancel(id)`）提供所有插件共享的下载任务表，任务以 `PluginDownloadTaskInfo` 快照返回（插件下载 `dl-N` / 启动器内建 `launcher-N`，最多 500 条，先按开始时间排序）；`下载开始` 扩为 4 参数、`下载完成` 扩为 8 参数（旧参数顺序不变，只声明旧签名的处理器继续可用）；新增 `下载进度` 事件（同一任务 ≥500 毫秒一次，终态必发，仅插件下载任务）。内建下载只跟踪顶层任务、不统计字节、不可取消；S1 中依赖 B1 的节流下载进度事件即由本项交付。
 - S5 事件时间与顺序 —— 3.13.0 实现（API v12）：新增 `PluginEventEnvelope`（全局递增 `EventId`、`EventName`、UTC `TimeUtc`、`Args`）与 `Host.Events.OnEnvelope`（支持优先级与一次性订阅）；宿主事件统一由后台单线程 `PCL-PluginEvents` 按 FIFO 投递，不再占用触发线程 / UI 线程；旧式 `On` 处理器按声明参数个数收到前缀参数继续工作，插件自有 `Emit` 仍同步执行、`EmitAsync` 仍不保序。
+- S2 实例快照与详情 —— API v13 实现：`Host.Instances.List([IncludeSize])` / `[Get](name[, IncludeSize])` / `Current([IncludeSize])` 复用 `instance.read` 权限，纯只读返回 `PluginInstanceSummary` / `PluginInstanceDetail`（含 `MinecraftVersion`、`Loaders`、`ModCount`/`ResourcePackCount`/`ShaderPackCount`、实例版本目录体积 60 秒缓存、`LastPlayedUtc` 以及详情里的 `JavaVersion`/`JavaMajorVersion`/`JavaMode`）。
+- S3 游玩会话闭环 —— API v13 实现：`PluginLaunchInfo` 扩展 `SessionId`/`LaunchTimeUtc`/`ExitTimeUtc`/`ExitCode`/`DurationMs`/`Crashed`/`CrashReportPath`；`游戏启动后` 追加 `launchTimeUtc`，`游戏退出` 追加 `durationMs`/`crashed`/`crashReportPath`（保留旧签名兼容）；启动时写入 `PCL\Setup.ini` 的 `LastLaunchUtc`，退出事件改为由 `Watcher` 在游戏进程真正退出或崩溃后统一触发一次（含崩溃日志路径提取与 `crash-reports` / `hs_err_pid*.log` 回退扫描）。
+- S4 页面事件结构化 —— API v13 实现：新增只读 `PluginPageChangeInfo`（`Page`/`SubType`/`PageName`/`Title`）、`Host.CurrentPage` 与 `ModPlugin.ResolvePageChangeInfo`；`页面切换` 保留 `(page, subType)` 并追加 `info`，同时补齐下载/设置/更多/版本设置左侧边栏切换子页面的事件派发。

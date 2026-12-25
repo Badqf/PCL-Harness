@@ -537,8 +537,10 @@ Public Module ModPlugin
     '''    内容安装、启动游戏、账号信息、全局设置只读，以及中高风险权限的风险确认；
     ''' v9 整合包识别与静默安装（InspectModpack / InstallModpack，需 instance.read / modpack.install）。
     ''' v10 实例内写文件（WriteInstanceFile）、批量下载到实例（DownloadFiles），权限读写分家并新增 instance.write。
+    ''' v12 HTTP 响应层（HttpRequest）、下载可观测性（Host.Downloads 与下载进度事件）、事件信封与 FIFO 投递（OnEnvelope）。
+    ''' v13 实例快照与详情（Host.Instances）、游玩会话闭环（游戏启动后/游戏退出补时间戳、时长、崩溃与报告路径）、结构化页面切换（PluginPageChangeInfo / Host.CurrentPage）。
     ''' </summary>
-    Public Const ApiVersionUi As Integer = 12
+    Public Const ApiVersionUi As Integer = 13
 
     ''' <summary>插件注册的全部自定义页面。</summary>
     Public ReadOnly PluginPages As New List(Of PluginPageInfo)
@@ -809,6 +811,20 @@ Public Module ModPlugin
         Public ReadOnly Property ExtraGameArgs As New List(Of String)
         ''' <summary>OnGameLaunched 阶段可读到进程 ID。</summary>
         Public Property ProcessId As Integer = -1
+        ''' <summary>API v13：本次游玩会话唯一标识（启动时生成）。</summary>
+        Public Property SessionId As String = ""
+        ''' <summary>API v13：游戏进程实际启动时间（UTC）。</summary>
+        Public Property LaunchTimeUtc As DateTime = DateTime.MinValue
+        ''' <summary>API v13：游戏进程退出时间（UTC；未退出时为 DateTime.MinValue）。</summary>
+        Public Property ExitTimeUtc As DateTime = DateTime.MinValue
+        ''' <summary>API v13：游戏进程退出码（未退出或无法取得时为 -1）。</summary>
+        Public Property ExitCode As Integer = -1
+        ''' <summary>API v13：本次游玩持续时长（毫秒）。</summary>
+        Public Property DurationMs As Long = 0
+        ''' <summary>API v13：本次游玩是否检测到崩溃。</summary>
+        Public Property Crashed As Boolean = False
+        ''' <summary>API v13：检测到的崩溃报告路径（未崩溃或未找到时为空字符串）。</summary>
+        Public Property CrashReportPath As String = ""
     End Class
 
     ''' <summary>
@@ -2315,8 +2331,130 @@ Public Module ModPlugin
         End Try
     End Sub
 
+    Private _CurrentPageInfo As PluginPageChangeInfo = ResolvePageChangeInfo(0, -1)
+
+    ''' <summary>API v13：最近一次主页面或子页面切换的结构化信息。</summary>
+    Public ReadOnly Property CurrentPageInfo As PluginPageChangeInfo
+        Get
+            Return _CurrentPageInfo
+        End Get
+    End Property
+
+    ''' <summary>API v13：把 (Page, SubType) 解析为稳定的页面标识与可读标题。</summary>
+    Public Function ResolvePageChangeInfo(Page As Integer, Optional SubType As Integer = -1, Optional TitleOverride As String = "") As PluginPageChangeInfo
+        Dim CleanOverride As String = If(TitleOverride, "").Trim()
+        Dim EffectiveSub As Integer = SubType
+        If EffectiveSub = -1 Then
+            Try
+                If FrmMain IsNot Nothing AndAlso CInt(FrmMain.PageCurrent.Page) = Page AndAlso
+                   (Page = 1 OrElse Page = 3 OrElse Page = 4 OrElse Page = 7) Then
+                    EffectiveSub = CInt(FrmMain.PageCurrentSub)
+                End If
+            Catch
+            End Try
+        End If
+        Dim PageName As String
+        Dim Title As String
+        Select Case Page
+            Case 0
+                PageName = "Launch"
+                Title = "启动"
+            Case 1
+                Select Case EffectiveSub
+                    Case 0 : PageName = "Download/Install" : Title = "下载 - 自动安装"
+                    Case 2 : PageName = "Download/Mod" : Title = "下载 - 模组"
+                    Case 3 : PageName = "Download/Pack" : Title = "下载 - 整合包"
+                    Case 4 : PageName = "Download/DataPack" : Title = "下载 - 数据包"
+                    Case 5 : PageName = "Download/ResourcePack" : Title = "下载 - 资源包"
+                    Case 6 : PageName = "Download/Shader" : Title = "下载 - 光影"
+                    Case Else : PageName = "Download" : Title = "下载"
+                End Select
+            Case 2
+                PageName = "Link"
+                Title = "联机"
+            Case 3
+                Select Case EffectiveSub
+                    Case 0 : PageName = "Setup/Launch" : Title = "设置 - 启动"
+                    Case 1 : PageName = "Setup/Link" : Title = "设置 - 联机"
+                    Case 2 : PageName = "Setup/UI" : Title = "设置 - 个性化"
+                    Case 3 : PageName = "Setup/System" : Title = "设置 - 其他"
+                    Case Else : PageName = "Setup" : Title = "设置"
+                End Select
+            Case 4
+                Select Case EffectiveSub
+                    Case 0 : PageName = "Other/Help" : Title = "更多 - 帮助"
+                    Case 1 : PageName = "Other/About" : Title = "更多 - 关于与鸣谢"
+                    Case 2 : PageName = "Other/Test" : Title = "更多 - 百宝箱"
+                    Case Else : PageName = "Other" : Title = "更多"
+                End Select
+            Case 5
+                PageName = "InstanceSelect"
+                Title = "版本选择"
+            Case 6
+                PageName = "TaskManager"
+                Title = "任务管理"
+            Case 7
+                Select Case EffectiveSub
+                    Case 0 : PageName = "InstanceSetup/Overall" : Title = "版本设置 - 概览"
+                    Case 1 : PageName = "InstanceSetup/Setup" : Title = "版本设置 - 设置"
+                    Case 2 : PageName = "InstanceSetup/Modify" : Title = "版本设置 - 自动安装"
+                    Case 3 : PageName = "InstanceSetup/Mod" : Title = "版本设置 - Mod 管理"
+                    Case 4 : PageName = "InstanceSetup/ModDisabled" : Title = "版本设置 - Mod 管理"
+                    Case 5 : PageName = "InstanceSetup/Export" : Title = "版本设置 - 导出整合包"
+                    Case Else : PageName = "InstanceSetup" : Title = "版本设置"
+                End Select
+                If CleanOverride <> "" Then Title = CleanOverride
+            Case 8
+                PageName = "ResourceDetail"
+                Title = If(CleanOverride <> "", CleanOverride, "社区资源详情")
+            Case 9
+                PageName = "HelpDetail"
+                Title = If(CleanOverride <> "", CleanOverride, "帮助详情")
+            Case 10
+                PageName = "Plugin"
+                Title = "插件"
+            Case 100 To 199
+                Dim Index As Integer = Page - 100
+                Dim NavItem As PluginNavItem = Nothing
+                Try
+                    If Index >= 0 AndAlso Index < PluginNavItems.Count Then NavItem = PluginNavItems(Index)
+                Catch
+                End Try
+                If NavItem IsNot Nothing AndAlso NavItem.Page IsNot Nothing Then
+                    Dim OwnerId As String = If(NavItem.Owner?.Id, "").Trim()
+                    Dim PageId As String = If(NavItem.Page.Id, "").Trim()
+                    If OwnerId <> "" AndAlso PageId <> "" Then
+                        PageName = $"Plugin:{OwnerId}/{PageId}"
+                    ElseIf PageId <> "" Then
+                        PageName = $"Plugin:{PageId}"
+                    Else
+                        PageName = $"Plugin:{Index}"
+                    End If
+                    Dim FallbackTitle As String = If(String.IsNullOrWhiteSpace(NavItem.Page.Title), If(NavItem.Text, ""), NavItem.Page.Title)
+                    Title = If(CleanOverride <> "", CleanOverride, If(String.IsNullOrWhiteSpace(FallbackTitle), "插件页面", FallbackTitle))
+                ElseIf NavItem IsNot Nothing Then
+                    PageName = $"Plugin:{Index}"
+                    Title = If(CleanOverride <> "", CleanOverride, If(String.IsNullOrWhiteSpace(NavItem.Text), "插件页面", NavItem.Text))
+                Else
+                    PageName = $"Plugin:{Index}"
+                    Title = If(CleanOverride <> "", CleanOverride, "插件页面")
+                End If
+            Case Else
+                PageName = $"Unknown:{Page}"
+                Title = If(CleanOverride <> "", CleanOverride, $"未知页面 ({Page})")
+        End Select
+        Return New PluginPageChangeInfo(Page, SubType, PageName, Title)
+    End Function
+
     ''' <summary>主页面切换完成。</summary>
     Public Sub RaisePageChanged(Page As Integer, Optional SubType As Integer = -1)
+        RaisePageChanged(Page, SubType, "")
+    End Sub
+
+    ''' <summary>API v13：主页面或子页面切换完成（附带可选标题覆盖）。</summary>
+    Public Sub RaisePageChanged(Page As Integer, SubType As Integer, TitleOverride As String)
+        Dim Info As PluginPageChangeInfo = ResolvePageChangeInfo(Page, SubType, TitleOverride)
+        _CurrentPageInfo = Info
         For Each Entry In PluginEventHandlers.ToList()
             Try
                 Entry.Handler.OnPageChanged(Page, SubType)
@@ -2324,7 +2462,7 @@ Public Module ModPlugin
                 NotePluginFailure(Entry.Owner, "事件 OnPageChanged", ex)
             End Try
         Next
-        EmitPluginEvent(PluginEvents.PageChanged, Page, SubType)
+        EmitPluginEvent(PluginEvents.PageChanged, Page, SubType, Info)
     End Sub
 
     ''' <summary>构建启动参数时；插件可往 Info.ExtraJvmArgs / ExtraGameArgs 追加参数。</summary>
@@ -2349,6 +2487,15 @@ Public Module ModPlugin
 
     ''' <summary>游戏进程刚启动后。</summary>
     Public Sub RaiseGameLaunched(Info As PluginLaunchInfo)
+        If Info IsNot Nothing Then
+            If Info.LaunchTimeUtc = DateTime.MinValue Then
+                Info.LaunchTimeUtc = DateTime.UtcNow
+            ElseIf Info.LaunchTimeUtc.Kind <> DateTimeKind.Utc Then
+                Info.LaunchTimeUtc = DateTime.SpecifyKind(Info.LaunchTimeUtc.ToUniversalTime(), DateTimeKind.Utc)
+            End If
+            If String.IsNullOrEmpty(Info.SessionId) Then Info.SessionId = Guid.NewGuid().ToString("N")
+        End If
+        Dim LaunchedUtc As DateTime = If(Info IsNot Nothing, Info.LaunchTimeUtc, DateTime.UtcNow)
         For Each Entry In PluginEventHandlers.ToList()
             Try
                 Entry.Handler.OnGameLaunched(Info)
@@ -2364,23 +2511,41 @@ Public Module ModPlugin
             GuardCallTimed(Target, "同步钩子 OnAfterLaunch", Sub() Sync.OnAfterLaunch(Info), 5000)
             Target.AddEvent($"OnAfterLaunch({Info.InstanceName}, 进程 {Info.ProcessId})")
         Next
-        EmitPluginEvent(PluginEvents.GameLaunched, Info)
+        EmitPluginEvent(PluginEvents.GameLaunched, Info, LaunchedUtc)
     End Sub
 
     ' ================= 事件分发（v4） =================
 
-    ''' <summary>游戏进程退出后。</summary>
+    ''' <summary>游戏进程退出后（保留双参数签名兼容既有调用方）。</summary>
     Public Sub RaiseGameExited(Info As PluginLaunchInfo, ExitCode As Integer)
+        Dim Duration As Long = 0L
+        If Info IsNot Nothing AndAlso Info.LaunchTimeUtc > DateTime.MinValue Then
+            Duration = Math.Max(0L, CLng(Math.Round((DateTime.UtcNow - Info.LaunchTimeUtc).TotalMilliseconds)))
+        End If
+        RaiseGameExited(Info, ExitCode, Duration, False, "")
+    End Sub
+
+    ''' <summary>API v13：游戏进程退出后（带持续时长、崩溃标记与崩溃报告路径）。</summary>
+    Public Sub RaiseGameExited(Info As PluginLaunchInfo, ExitCode As Integer, DurationMs As Long, Crashed As Boolean, CrashReportPath As String)
+        Dim SafeDuration As Long = Math.Max(0L, DurationMs)
+        Dim SafeCrashPath As String = If(CrashReportPath, "")
+        If Info IsNot Nothing Then
+            Info.ExitTimeUtc = DateTime.UtcNow
+            Info.ExitCode = ExitCode
+            Info.DurationMs = SafeDuration
+            Info.Crashed = Crashed
+            Info.CrashReportPath = SafeCrashPath
+        End If
         For Each Entry In PluginLifecycleHandlers.ToList()
             Try
                 Entry.Handler.OnGameExited(Info, ExitCode)
-                Entry.Owner.AddEvent($"OnGameExited(退出码 {ExitCode})")
+                Entry.Owner.AddEvent($"OnGameExited(退出码 {ExitCode}, 时长 {SafeDuration}ms{If(Crashed, ", 崩溃", "")})")
             Catch ex As Exception
                 Entry.Owner.AddEvent("OnGameExited 失败：" & ex.GetBaseException().Message)
                 NotePluginFailure(Entry.Owner, "事件 OnGameExited", ex)
             End Try
         Next
-        EmitPluginEvent(PluginEvents.GameExited, Info, ExitCode)
+        EmitPluginEvent(PluginEvents.GameExited, Info, ExitCode, SafeDuration, Crashed, SafeCrashPath)
     End Sub
 
     ''' <summary>当前版本切换后。</summary>
@@ -2990,11 +3155,13 @@ Public Module ModPlugin
                 Case LauncherReady.ToLowerInvariant()
                     Return "()"
                 Case PageChanged.ToLowerInvariant()
-                    Return "(page As Integer, subType As Integer)"
-                Case GameLaunching.ToLowerInvariant(), GameLaunched.ToLowerInvariant()
+                    Return "(page As Integer, subType As Integer, info As PluginPageChangeInfo)"
+                Case GameLaunching.ToLowerInvariant()
                     Return "(info As PluginLaunchInfo)"
+                Case GameLaunched.ToLowerInvariant()
+                    Return "(info As PluginLaunchInfo, launchTimeUtc As DateTime)"
                 Case GameExited.ToLowerInvariant()
-                    Return "(info As PluginLaunchInfo, exitCode As Integer)"
+                    Return "(info As PluginLaunchInfo, exitCode As Integer, durationMs As Long, crashed As Boolean, crashReportPath As String)"
                 Case InstanceChanged.ToLowerInvariant()
                     Return "(instanceName As String)"
                 Case ThemeChanged.ToLowerInvariant()
@@ -4734,6 +4901,750 @@ Public Class PluginInstanceEntry
 End Class
 
 ''' <summary>
+''' API v13：结构化的页面切换信息（只读）。随「页面切换」事件第 3 个参数投递，也可经 Host.CurrentPage 读取。
+''' </summary>
+Public Class PluginPageChangeInfo
+    ''' <summary>主页面枚举值（对应 FormMain.PageType；100–199 为插件页面）。</summary>
+    Public ReadOnly Property Page As Integer
+    ''' <summary>子页面枚举值（对应 FormMain.PageSubType；无子页面时通常为 -1 或 0）。</summary>
+    Public ReadOnly Property SubType As Integer
+    ''' <summary>稳定的页面标识符（例如 Launch / Download/Mod / Setup/UI / Plugin:id/page）。</summary>
+    Public ReadOnly Property PageName As String
+    ''' <summary>面向用户展示的页面标题。</summary>
+    Public ReadOnly Property Title As String
+
+    Public Sub New(Page As Integer, SubType As Integer, PageName As String, Title As String)
+        Me.Page = Page
+        Me.SubType = SubType
+        Me.PageName = If(PageName, "")
+        Me.Title = If(Title, "")
+    End Sub
+
+    Public Overrides Function ToString() As String
+        Return If(String.IsNullOrEmpty(Title), PageName, $"{PageName} ({Title})")
+    End Function
+End Class
+
+''' <summary>
+''' API v13：游戏实例列表的只读快照（需要 instance.read 权限）。
+''' </summary>
+Public Class PluginInstanceSummary
+    ''' <summary>实例名（版本文件夹名）。</summary>
+    Public Property Name As String = ""
+    ''' <summary>所属 .minecraft 文件夹的显示名（不含完整路径）。</summary>
+    Public Property Folder As String = ""
+    ''' <summary>Minecraft 原版版本号（如 1.21.4）；无法识别时为空字符串。</summary>
+    Public Property MinecraftVersion As String = ""
+    ''' <summary>版本 JSON 中的原始 id。</summary>
+    Public Property VersionId As String = ""
+    ''' <summary>已安装的加载器与组件（小写键：forge / neoforge / fabric / quilt / liteloader / optifine；版本未知时值为空字符串）。</summary>
+    Public Property Loaders As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
+    ''' <summary>是否支持安装 Mod。</summary>
+    Public Property Modable As Boolean
+    ''' <summary>是否为当前选中的实例。</summary>
+    Public Property IsSelected As Boolean
+    ''' <summary>是否启用版本隔离。</summary>
+    Public Property IsIsolated As Boolean
+    ''' <summary>mods 目录下的模组数量（.jar，含 .disabled / .old）。</summary>
+    Public Property ModCount As Integer
+    ''' <summary>resourcepacks 目录下的资源包数量（.zip 与非隐藏子目录）。</summary>
+    Public Property ResourcePackCount As Integer
+    ''' <summary>shaderpacks 目录下的光影数量（.zip 与非隐藏子目录）。</summary>
+    Public Property ShaderPackCount As Integer
+    ''' <summary>实例版本目录占用字节数；IncludeSize = False 或无法读取时为 -1。</summary>
+    Public Property SizeBytes As Long = -1
+    ''' <summary>最后游玩时间（UTC）；未知时为 DateTime.MinValue。</summary>
+    Public Property LastPlayedUtc As DateTime = DateTime.MinValue
+    ''' <summary>版本发布时间。</summary>
+    Public Property ReleaseTime As Date = Date.MinValue
+End Class
+
+''' <summary>
+''' API v13：单个游戏实例的只读详情（在快照基础上补充继承关系、路径与 Java 信息）。
+''' </summary>
+Public Class PluginInstanceDetail
+    Inherits PluginInstanceSummary
+    ''' <summary>继承的父版本名（没有则为空）。</summary>
+    Public Property InheritName As String = ""
+    ''' <summary>版本文件夹路径（以 \ 结尾）。</summary>
+    Public Property PathVersion As String = ""
+    ''' <summary>实际游戏隔离目录路径（以 \ 结尾）。</summary>
+    Public Property PathIndie As String = ""
+    ''' <summary>当前解析到的 Java 版本字符串（无法确定时为空字符串）。</summary>
+    Public Property JavaVersion As String = ""
+    ''' <summary>当前解析到的 Java 主版本号（无法确定时为 0）。</summary>
+    Public Property JavaMajorVersion As Integer = 0
+    ''' <summary>Java 选择模式：auto / range / instance-folder / forced。</summary>
+    Public Property JavaMode As String = "auto"
+End Class
+
+''' <summary>
+''' API v13：只读实例快照与详情管理器（Host.Instances，需要 instance.read 权限）。
+''' 不会创建目录、写设置、弹窗、联网或启动外部进程。
+''' </summary>
+Public Class PluginInstanceManager
+    Friend ReadOnly Owner As ModPlugin.PluginInfo
+
+    Private Shared ReadOnly SizeCacheLock As New Object()
+    Private Shared ReadOnly SizeCache As New Dictionary(Of String, KeyValuePair(Of Long, DateTime))(StringComparer.OrdinalIgnoreCase)
+    Private Shared ReadOnly SizeCacheTtl As TimeSpan = TimeSpan.FromSeconds(60)
+
+    ''' <summary>仅供测试覆盖：提供 (显示名, .minecraft 根目录) 集合。</summary>
+    Friend Shared FolderRootsOverride As Func(Of IEnumerable(Of KeyValuePair(Of String, String))) = Nothing
+    ''' <summary>仅供测试覆盖：提供 (Java Version, java bin 文件夹) 集合。</summary>
+    Friend Shared JavaCandidatesOverride As Func(Of IEnumerable(Of KeyValuePair(Of Version, String))) = Nothing
+    ''' <summary>仅供测试覆盖：指定当前选中的实例版本目录。</summary>
+    Friend Shared SelectedInstancePathOverride As String = Nothing
+
+    Friend Sub New(Owner As ModPlugin.PluginInfo)
+        Me.Owner = Owner
+    End Sub
+
+    Friend Shared Sub ClearSizeCache()
+        SyncLock SizeCacheLock
+            SizeCache.Clear()
+        End SyncLock
+    End Sub
+
+    ''' <summary>列出全部游戏实例的只读快照（默认计算目录占用，60 秒缓存）。</summary>
+    Public Function List() As List(Of PluginInstanceSummary)
+        Return List(True)
+    End Function
+
+    ''' <summary>列出全部游戏实例的只读快照；IncludeSize = False 可跳过目录体积统计。</summary>
+    Public Function List(IncludeSize As Boolean) As List(Of PluginInstanceSummary)
+        EnsureAllowed()
+        Dim Result As New List(Of PluginInstanceSummary)
+        Dim LoadedMap As Dictionary(Of String, McInstance) = BuildLoadedInstanceMap()
+        Dim SelectedPath As String = GetSelectedVersionPath()
+        For Each RootPair In GetFolderRoots()
+            Dim FolderName As String = If(RootPair.Key, "")
+            Dim McRoot As String = NormalizeSlashDir(RootPair.Value)
+            If McRoot = "" Then Continue For
+            Dim VersionsDir As String = IO.Path.Combine(McRoot, "versions")
+            If Not IO.Directory.Exists(VersionsDir) Then Continue For
+            Dim VersionDirs As String()
+            Try
+                VersionDirs = IO.Directory.GetDirectories(VersionsDir)
+            Catch ex As Exception
+                Logger.Warn(ex, "枚举实例目录失败：" & VersionsDir)
+                Continue For
+            End Try
+            For Each VersionDir In VersionDirs
+                Dim DirName As String = IO.Path.GetFileName(VersionDir.TrimEnd("\"c, "/"c))
+                If String.IsNullOrEmpty(DirName) OrElse DirName.StartsWithF(".") Then Continue For
+                Try
+                    Dim Inst As McInstance = ResolveMcInstance(VersionDir, LoadedMap)
+                    If Inst Is Nothing Then Continue For
+                    Dim Summary As New PluginInstanceSummary()
+                    PopulateSummary(Summary, Inst, FolderName, McRoot, SelectedPath, IncludeSize)
+                    Result.Add(Summary)
+                Catch ex As Exception
+                    Logger.Warn(ex, "读取实例快照失败：" & VersionDir)
+                End Try
+            Next
+        Next
+        Return Result
+    End Function
+
+    ''' <summary>按实例名查询单个实例的只读详情（默认计算目录占用，60 秒缓存）；不存在返回 Nothing。</summary>
+    Public Function [Get](Name As String) As PluginInstanceDetail
+        Return [Get](Name, True)
+    End Function
+
+    ''' <summary>按实例名查询单个实例的只读详情；不存在返回 Nothing。</summary>
+    Public Function [Get](Name As String, IncludeSize As Boolean) As PluginInstanceDetail
+        EnsureAllowed()
+        Dim TargetName As String = If(Name, "").Trim()
+        If TargetName = "" Then Return Nothing
+        Dim LoadedMap As Dictionary(Of String, McInstance) = BuildLoadedInstanceMap()
+        Dim SelectedPath As String = GetSelectedVersionPath()
+        For Each RootPair In GetFolderRoots()
+            Dim FolderName As String = If(RootPair.Key, "")
+            Dim McRoot As String = NormalizeSlashDir(RootPair.Value)
+            If McRoot = "" Then Continue For
+            Dim VersionsDir As String = IO.Path.Combine(McRoot, "versions")
+            If Not IO.Directory.Exists(VersionsDir) Then Continue For
+            Dim DirectDir As String = IO.Path.Combine(VersionsDir, TargetName)
+            If IO.Directory.Exists(DirectDir) Then
+                Try
+                    Dim Inst As McInstance = ResolveMcInstance(DirectDir, LoadedMap)
+                    If Inst IsNot Nothing Then
+                        Return BuildDetail(Inst, FolderName, McRoot, SelectedPath, IncludeSize)
+                    End If
+                Catch ex As Exception
+                    Logger.Warn(ex, "读取实例详情失败：" & DirectDir)
+                End Try
+            End If
+            ' 大小写不敏感兜底查找
+            Try
+                For Each VersionDir In IO.Directory.GetDirectories(VersionsDir)
+                    Dim DirName As String = IO.Path.GetFileName(VersionDir.TrimEnd("\"c, "/"c))
+                    If Not String.Equals(DirName, TargetName, StringComparison.OrdinalIgnoreCase) Then Continue For
+                    Dim Inst As McInstance = ResolveMcInstance(VersionDir, LoadedMap)
+                    If Inst IsNot Nothing Then
+                        Return BuildDetail(Inst, FolderName, McRoot, SelectedPath, IncludeSize)
+                    End If
+                Next
+            Catch ex As Exception
+                Logger.Warn(ex, "查找实例详情失败：" & TargetName)
+            End Try
+        Next
+        Return Nothing
+    End Function
+
+    ''' <summary>获取当前选中实例的只读详情（默认计算目录占用，60 秒缓存）；未选中返回 Nothing。</summary>
+    Public Function Current() As PluginInstanceDetail
+        Return Current(True)
+    End Function
+
+    ''' <summary>获取当前选中实例的只读详情；未选中返回 Nothing。</summary>
+    Public Function Current(IncludeSize As Boolean) As PluginInstanceDetail
+        EnsureAllowed()
+        Dim SelectedPath As String = GetSelectedVersionPath()
+        If FolderRootsOverride IsNot Nothing Then
+            If SelectedPath = "" Then Return Nothing
+            Dim NormSel As String = NormalizeSlashDir(SelectedPath)
+            For Each RootPair In GetFolderRoots()
+                Dim McRoot As String = NormalizeSlashDir(RootPair.Value)
+                Dim VersionsPrefix As String = NormalizeSlashDir(IO.Path.Combine(McRoot, "versions"))
+                If NormSel.StartsWithF(VersionsPrefix, True) AndAlso IO.Directory.Exists(NormSel) Then
+                    Dim Inst As New McInstance(NormSel)
+                    Return BuildDetail(Inst, If(RootPair.Key, ""), McRoot, SelectedPath, IncludeSize)
+                End If
+            Next
+            Return Nothing
+        End If
+        Dim CurrentInst As McInstance = Nothing
+        Try
+            CurrentInst = McInstanceSelected
+        Catch
+        End Try
+        If CurrentInst Is Nothing Then Return Nothing
+        Dim OwnFolder As String = ""
+        Dim OwnRoot As String = ""
+        Dim InstVersionPath As String = NormalizeSlashDir(CurrentInst.PathVersion)
+        For Each RootPair In GetFolderRoots()
+            Dim CandidateRoot As String = NormalizeSlashDir(RootPair.Value)
+            If CandidateRoot = "" Then Continue For
+            Dim Prefix As String = NormalizeSlashDir(IO.Path.Combine(CandidateRoot, "versions"))
+            If InstVersionPath.StartsWithF(Prefix, True) Then
+                OwnFolder = If(RootPair.Key, "")
+                OwnRoot = CandidateRoot
+                Exit For
+            End If
+        Next
+        Return BuildDetail(CurrentInst, OwnFolder, OwnRoot, InstVersionPath, IncludeSize)
+    End Function
+
+    Private Sub EnsureAllowed()
+        If Owner IsNot Nothing Then Owner.EnsurePermission("instance.read")
+    End Sub
+
+    Private Shared Function NormalizeSlashDir(PathText As String) As String
+        If String.IsNullOrWhiteSpace(PathText) Then Return ""
+        Try
+            Return PathUtils.AddSlashSuffix(PathUtils.RemoveExtendedPrefix(PathText.Trim()))
+        Catch
+            Return PathText.Trim().TrimEnd("\"c, "/"c) & "\"
+        End Try
+    End Function
+
+    Private Shared Function GetSelectedVersionPath() As String
+        If SelectedInstancePathOverride IsNot Nothing Then Return NormalizeSlashDir(SelectedInstancePathOverride)
+        Try
+            If McInstanceSelected IsNot Nothing Then Return NormalizeSlashDir(McInstanceSelected.PathVersion)
+        Catch
+        End Try
+        Return ""
+    End Function
+
+    Private Shared Function GetFolderRoots() As List(Of KeyValuePair(Of String, String))
+        Dim Result As New List(Of KeyValuePair(Of String, String))
+        Dim Override = FolderRootsOverride
+        If Override IsNot Nothing Then
+            For Each Item In Override()
+                If Not String.IsNullOrWhiteSpace(Item.Value) Then Result.Add(Item)
+            Next
+            Return Result
+        End If
+        Try
+            For Each Folder In McFolderList.ToArray()
+                If Folder Is Nothing OrElse String.IsNullOrWhiteSpace(Folder.Location) Then Continue For
+                Result.Add(New KeyValuePair(Of String, String)(If(Folder.Name, ""), Folder.Location))
+            Next
+        Catch ex As Exception
+            Logger.Warn(ex, "读取实例文件夹列表失败")
+        End Try
+        Return Result
+    End Function
+
+    Private Shared Function BuildLoadedInstanceMap() As Dictionary(Of String, McInstance)
+        Dim Map As New Dictionary(Of String, McInstance)(StringComparer.OrdinalIgnoreCase)
+        If FolderRootsOverride IsNot Nothing Then Return Map
+        Try
+            Dim Snapshot = McInstanceList.ToArray()
+            For Each Pair In Snapshot
+                If Pair.Value Is Nothing Then Continue For
+                For Each Inst In Pair.Value.ToArray()
+                    If Inst Is Nothing OrElse String.IsNullOrEmpty(Inst.PathVersion) Then Continue For
+                    Map(NormalizeSlashDir(Inst.PathVersion)) = Inst
+                Next
+            Next
+        Catch
+        End Try
+        Return Map
+    End Function
+
+    Private Shared Function ResolveMcInstance(VersionDir As String, LoadedMap As Dictionary(Of String, McInstance)) As McInstance
+        Dim Key As String = NormalizeSlashDir(VersionDir)
+        Dim Cached As McInstance = Nothing
+        If LoadedMap IsNot Nothing AndAlso LoadedMap.TryGetValue(Key, Cached) AndAlso Cached IsNot Nothing Then Return Cached
+        Return New McInstance(Key)
+    End Function
+
+    Private Shared Function BuildDetail(Inst As McInstance, FolderName As String, McRoot As String, SelectedPath As String, IncludeSize As Boolean) As PluginInstanceDetail
+        Dim Detail As New PluginInstanceDetail()
+        PopulateSummary(Detail, Inst, FolderName, McRoot, SelectedPath, IncludeSize)
+        Try
+            Detail.InheritName = If(Inst.InheritName, "")
+        Catch
+            Detail.InheritName = ""
+        End Try
+        Detail.PathVersion = NormalizeSlashDir(Inst.PathVersion)
+        Detail.PathIndie = TryGetPathIndieReadOnly(Inst, McRoot)
+        Dim JavaInfo = ResolveInstanceJavaReadOnly(Inst)
+        Detail.JavaVersion = JavaInfo.VersionText
+        Detail.JavaMajorVersion = JavaInfo.Major
+        Detail.JavaMode = JavaInfo.Mode
+        Return Detail
+    End Function
+
+    Private Shared Sub PopulateSummary(Target As PluginInstanceSummary, Inst As McInstance, FolderName As String, McRoot As String, SelectedPath As String, IncludeSize As Boolean)
+        Dim NormVersion As String = NormalizeSlashDir(Inst.PathVersion)
+        Dim IndieDir As String = TryGetPathIndieReadOnly(Inst, McRoot)
+        Dim IsIsolated As Boolean = (NormVersion <> "" AndAlso IndieDir <> "" AndAlso String.Equals(NormVersion, IndieDir, StringComparison.OrdinalIgnoreCase))
+
+        Target.Name = If(Inst.Name, "")
+        Target.Folder = If(FolderName, "")
+        Target.IsSelected = (SelectedPath <> "" AndAlso String.Equals(NormVersion, SelectedPath, StringComparison.OrdinalIgnoreCase))
+        Target.IsIsolated = IsIsolated
+
+        Try
+            Dim Json = Inst.JsonObject
+            If Json IsNot Nothing AndAlso Json("id") IsNot Nothing Then Target.VersionId = Json("id").ToString()
+        Catch
+            Target.VersionId = ""
+        End Try
+
+        Try
+            Dim Vanilla As String = If(Inst.Version?.VanillaName, "")
+            Target.MinecraftVersion = If(Vanilla = "" OrElse String.Equals(Vanilla, "Unknown", StringComparison.OrdinalIgnoreCase), "", Vanilla)
+        Catch
+            Target.MinecraftVersion = ""
+        End Try
+
+        Target.Loaders = ExtractInstanceLoaders(Inst)
+
+        Try
+            Dim HasLoader As Boolean = (Target.Loaders.Count > 0 AndAlso Target.Loaders.Keys.Any(Function(K) Not String.Equals(K, "optifine", StringComparison.OrdinalIgnoreCase)))
+            Target.Modable = HasLoader OrElse Inst.DisplayType = McInstanceCardType.API
+            If Not Target.Modable AndAlso Inst.IsLoaded Then Target.Modable = Inst.Modable
+        Catch
+            Target.Modable = False
+        End Try
+
+        Try
+            Target.ReleaseTime = Inst.ReleaseTime
+        Catch
+            Target.ReleaseTime = Date.MinValue
+        End Try
+
+        Target.ModCount = CountContentEntriesReadOnly(IndieDir, "mods", False)
+        Target.ResourcePackCount = CountContentEntriesReadOnly(IndieDir, "resourcepacks", True)
+        Target.ShaderPackCount = CountContentEntriesReadOnly(IndieDir, "shaderpacks", True)
+        Target.SizeBytes = If(IncludeSize, ComputeDirectorySizeBytesCached(NormVersion), -1L)
+        Target.LastPlayedUtc = ReadLastPlayedUtc(Inst, IndieDir, IsIsolated)
+    End Sub
+
+    Private Shared Function TryGetPathIndieReadOnly(Inst As McInstance, McRoot As String) As String
+        Dim NormVersion As String = NormalizeSlashDir(Inst.PathVersion)
+        Dim NormRoot As String = NormalizeSlashDir(McRoot)
+        Try
+            If Settings.HasSaved("VersionArgumentIndieV2", Instance:=Inst) Then
+                Return If(Settings.Get(Of Boolean)("VersionArgumentIndieV2", Instance:=Inst), NormVersion, If(NormRoot <> "", NormRoot, NormVersion))
+            End If
+            If Settings.HasSaved("VersionArgumentIndie", Instance:=Inst) Then
+                Dim OldVal As Integer = Settings.Get(Of Integer)("VersionArgumentIndie", Instance:=Inst)
+                If OldVal > 0 Then Return If(OldVal = 1, NormVersion, If(NormRoot <> "", NormRoot, NormVersion))
+            End If
+            If NormVersion <> "" AndAlso (IO.Directory.Exists(IO.Path.Combine(NormVersion, "mods")) OrElse IO.Directory.Exists(IO.Path.Combine(NormVersion, "saves"))) Then
+                Return NormVersion
+            End If
+            Dim GlobalMode As Integer = Settings.Get(Of Integer)("LaunchArgumentIndieV2")
+            Dim IsModable As Boolean = False
+            Dim IsRelease As Boolean = True
+            Try
+                IsModable = Inst.Version.ModLoaders.Flags.Any OrElse Inst.DisplayType = McInstanceCardType.API
+                IsRelease = (Not Inst.Version.IsFool) AndAlso (Not Inst.Version.IsSnapshot) AndAlso (Inst.State <> McInstance.McInstanceState.Old)
+            Catch
+            End Try
+            Select Case GlobalMode
+                Case 0 : Return If(NormRoot <> "", NormRoot, NormVersion)
+                Case 1 : Return If(IsModable, NormVersion, If(NormRoot <> "", NormRoot, NormVersion))
+                Case 2 : Return If(Not IsRelease, NormVersion, If(NormRoot <> "", NormRoot, NormVersion))
+                Case 3 : Return If((Not IsRelease) OrElse IsModable, NormVersion, If(NormRoot <> "", NormRoot, NormVersion))
+                Case Else : Return NormVersion
+            End Select
+        Catch
+            If NormVersion <> "" AndAlso (IO.Directory.Exists(IO.Path.Combine(NormVersion, "mods")) OrElse IO.Directory.Exists(IO.Path.Combine(NormVersion, "saves"))) Then
+                Return NormVersion
+            End If
+            Return If(NormRoot <> "", NormRoot, NormVersion)
+        End Try
+    End Function
+
+    Private Shared Function ExtractInstanceLoaders(Inst As McInstance) As Dictionary(Of String, String)
+        Dim Map As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
+        Try
+            Dim Ver = Inst.Version
+            If Ver Is Nothing Then Return Map
+            Dim JsonText As String = ""
+            Try
+                JsonText = If(Inst.JsonText, "")
+            Catch
+            End Try
+            For Each Pair In Ver.ModLoaderVersions
+                Dim CleanVal As String = If(Pair.Value, "").Trim()
+                If CleanVal = "未知版本" Then CleanVal = ""
+                Select Case Pair.Key
+                    Case ModLoaders.Forge
+                        Map("forge") = CleanVal
+                    Case ModLoaders.NeoForge
+                        Map("neoforge") = CleanVal
+                    Case ModLoaders.LiteLoader
+                        Map("liteloader") = CleanVal
+                    Case ModLoaders.Quilt
+                        Map("quilt") = CleanVal
+                    Case ModLoaders.Fabric
+                        ' PCLCS.McVersion 将 org.quiltmc:quilt-loader 归到 Fabric 键下，这里按 JSON 区分出 quilt
+                        If Not Ver.ModLoaderVersions.ContainsKey(ModLoaders.Quilt) AndAlso
+                           JsonText.IndexOf("org.quiltmc:quilt-loader", StringComparison.OrdinalIgnoreCase) >= 0 AndAlso
+                           JsonText.IndexOf("net.fabricmc:fabric-loader", StringComparison.OrdinalIgnoreCase) < 0 Then
+                            Map("quilt") = CleanVal
+                        Else
+                            Map("fabric") = CleanVal
+                        End If
+                End Select
+            Next
+            If Ver.HasOptiFine Then
+                Dim OfVer As String = If(Ver.OptiFine, "").Trim()
+                If OfVer = "未知版本" Then OfVer = ""
+                Map("optifine") = OfVer
+            End If
+        Catch
+        End Try
+        Return Map
+    End Function
+
+    Private Shared Function CountContentEntriesReadOnly(IndieDir As String, SubFolder As String, AllowDirectories As Boolean) As Integer
+        If String.IsNullOrEmpty(IndieDir) Then Return 0
+        Dim TargetDir As String = IO.Path.Combine(IndieDir, SubFolder)
+        If Not IO.Directory.Exists(TargetDir) Then Return 0
+        Dim Count As Integer = 0
+        Dim Suffix As String = If(String.Equals(SubFolder, "mods", StringComparison.OrdinalIgnoreCase), ".jar", ".zip")
+        Try
+            For Each FilePath In IO.Directory.EnumerateFiles(TargetDir)
+                Dim Name As String = IO.Path.GetFileName(FilePath)
+                If String.IsNullOrEmpty(Name) Then Continue For
+                If Name.EndsWithF(".disabled", True) Then
+                    Name = Name.Substring(0, Name.Length - 9)
+                ElseIf Name.EndsWithF(".old", True) Then
+                    Name = Name.Substring(0, Name.Length - 4)
+                End If
+                If Name.EndsWithF(Suffix, True) Then Count += 1
+            Next
+        Catch
+        End Try
+        If AllowDirectories Then
+            Try
+                For Each DirPath In IO.Directory.EnumerateDirectories(TargetDir)
+                    Dim Name As String = IO.Path.GetFileName(DirPath.TrimEnd("\"c, "/"c))
+                    If Not String.IsNullOrEmpty(Name) AndAlso Not Name.StartsWithF(".") Then Count += 1
+                Next
+            Catch
+            End Try
+        End If
+        Return Count
+    End Function
+
+    Private Shared Function ComputeDirectorySizeBytesCached(PathVersion As String) As Long
+        If String.IsNullOrEmpty(PathVersion) OrElse Not IO.Directory.Exists(PathVersion) Then Return -1L
+        Dim NowUtc As DateTime = DateTime.UtcNow
+        SyncLock SizeCacheLock
+            Dim Cached As KeyValuePair(Of Long, DateTime)
+            If SizeCache.TryGetValue(PathVersion, Cached) AndAlso (NowUtc - Cached.Value) < SizeCacheTtl Then
+                Return Cached.Key
+            End If
+        End SyncLock
+        Dim Total As Long = ComputeDirectorySizeBytesIterative(PathVersion)
+        SyncLock SizeCacheLock
+            SizeCache(PathVersion) = New KeyValuePair(Of Long, DateTime)(Total, NowUtc)
+        End SyncLock
+        Return Total
+    End Function
+
+    Private Shared Function ComputeDirectorySizeBytesIterative(RootPath As String) As Long
+        Dim Total As Long = 0L
+        Dim Stack As New Stack(Of IO.DirectoryInfo)
+        Try
+            Dim RootInfo As New IO.DirectoryInfo(RootPath)
+            If Not RootInfo.Exists Then Return -1L
+            If (RootInfo.Attributes And IO.FileAttributes.ReparsePoint) <> 0 Then Return 0L
+            Stack.Push(RootInfo)
+        Catch
+            Return -1L
+        End Try
+        While Stack.Count > 0
+            Dim Current As IO.DirectoryInfo = Stack.Pop()
+            Try
+                For Each FileItem In Current.EnumerateFiles()
+                    Try
+                        Total += FileItem.Length
+                    Catch
+                    End Try
+                Next
+            Catch
+            End Try
+            Try
+                For Each SubDir In Current.EnumerateDirectories()
+                    Try
+                        If (SubDir.Attributes And IO.FileAttributes.ReparsePoint) <> 0 Then Continue For
+                        Stack.Push(SubDir)
+                    Catch
+                    End Try
+                Next
+            Catch
+            End Try
+        End While
+        Return Total
+    End Function
+
+    Private Shared Function ReadIniValueSimple(IniPath As String, Key As String) As String
+        If String.IsNullOrEmpty(IniPath) OrElse Not IO.File.Exists(IniPath) Then Return ""
+        Try
+            For Each Line In IO.File.ReadLines(IniPath, Encoding.UTF8)
+                Dim Trimmed As String = If(Line, "").Trim()
+                If Trimmed = "" OrElse Trimmed.StartsWithF(";") OrElse Trimmed.StartsWithF("#") OrElse Trimmed.StartsWithF("[") Then Continue For
+                Dim Sep As Integer = Trimmed.IndexOf(":"c)
+                Dim Eq As Integer = Trimmed.IndexOf("="c)
+                If Sep < 0 OrElse (Eq >= 0 AndAlso Eq < Sep) Then Sep = Eq
+                If Sep <= 0 Then Continue For
+                Dim FoundKey As String = Trimmed.Substring(0, Sep).Trim()
+                If String.Equals(FoundKey, Key, StringComparison.OrdinalIgnoreCase) Then
+                    Return Trimmed.Substring(Sep + 1).Trim()
+                End If
+            Next
+        Catch
+        End Try
+        Return ""
+    End Function
+
+    Private Shared Function ReadLastPlayedUtc(Inst As McInstance, PathIndie As String, IsIsolated As Boolean) As DateTime
+        Dim SetupIni As String = If(String.IsNullOrEmpty(Inst.PathVersion), "", IO.Path.Combine(Inst.PathVersion, "PCL", "Setup.ini"))
+        If SetupIni <> "" Then
+            Dim Raw As String = ""
+            Try
+                Raw = ReadIni(SetupIni, "LastLaunchUtc", "")
+            Catch
+            End Try
+            If String.IsNullOrWhiteSpace(Raw) Then Raw = ReadIniValueSimple(SetupIni, "LastLaunchUtc")
+            If Not String.IsNullOrWhiteSpace(Raw) Then
+                Dim Parsed As DateTime
+                If DateTime.TryParse(Raw.Trim(), Globalization.CultureInfo.InvariantCulture,
+                                     Globalization.DateTimeStyles.AdjustToUniversal Or Globalization.DateTimeStyles.AssumeUniversal, Parsed) Then
+                    Return DateTime.SpecifyKind(Parsed, DateTimeKind.Utc)
+                End If
+            End If
+        End If
+        If IsIsolated AndAlso Not String.IsNullOrEmpty(PathIndie) Then
+            Try
+                Dim LatestLog As String = IO.Path.Combine(PathIndie, "logs", "latest.log")
+                If IO.File.Exists(LatestLog) Then
+                    Return DateTime.SpecifyKind(IO.File.GetLastWriteTimeUtc(LatestLog), DateTimeKind.Utc)
+                End If
+            Catch
+            End Try
+        End If
+        Return DateTime.MinValue
+    End Function
+
+    Private Shared Function ParseJavaReleaseVersion(JavaBinFolder As String) As Version
+        If String.IsNullOrWhiteSpace(JavaBinFolder) Then Return Nothing
+        Try
+            Dim CleanBin As String = JavaBinFolder.Trim().TrimEnd("\"c, "/"c)
+            Dim ParentDir As String = IO.Path.GetDirectoryName(CleanBin)
+            If String.IsNullOrEmpty(ParentDir) Then Return Nothing
+            Dim ReleaseFile As String = IO.Path.Combine(ParentDir, "release")
+            If Not IO.File.Exists(ReleaseFile) Then Return Nothing
+            For Each Line In IO.File.ReadLines(ReleaseFile, Encoding.UTF8)
+                If Line Is Nothing Then Continue For
+                Dim Trimmed As String = Line.Trim()
+                If Not Trimmed.StartsWith("JAVA_VERSION=", StringComparison.OrdinalIgnoreCase) Then Continue For
+                Dim VerStr As String = Trimmed.Substring(13).Trim().Trim(""""c)
+                VerStr = VerStr.Replace("_", ".").Replace("+", ".")
+                Dim Dash As Integer = VerStr.IndexOf("-"c)
+                If Dash > 0 Then VerStr = VerStr.Substring(0, Dash)
+                If VerStr.StartsWith("1.", StringComparison.Ordinal) Then VerStr = VerStr.Substring(2)
+                Dim Parts = VerStr.Split("."c).Where(Function(S) S <> "").Take(4).ToList()
+                If Parts.Count = 0 Then Return Nothing
+                While Parts.Count < 2
+                    Parts.Add("0")
+                End While
+                Dim Parsed As Version = Nothing
+                If Version.TryParse(String.Join(".", Parts), Parsed) Then Return Parsed
+            Next
+        Catch
+        End Try
+        Return Nothing
+    End Function
+
+    Private Shared Function ScanInstanceFolderJavaRelease(RootPath As String, MaxDepth As Integer) As Version
+        If String.IsNullOrEmpty(RootPath) OrElse Not IO.Directory.Exists(RootPath) Then Return Nothing
+        Dim Stack As New Stack(Of KeyValuePair(Of IO.DirectoryInfo, Integer))
+        Try
+            Stack.Push(New KeyValuePair(Of IO.DirectoryInfo, Integer)(New IO.DirectoryInfo(RootPath), 0))
+        Catch
+            Return Nothing
+        End Try
+        While Stack.Count > 0
+            Dim Current = Stack.Pop()
+            Dim Dir = Current.Key
+            Dim Depth = Current.Value
+            Try
+                Dim ReleaseFile As String = IO.Path.Combine(Dir.FullName, "release")
+                Dim BinJava As String = IO.Path.Combine(Dir.FullName, "bin")
+                If IO.File.Exists(ReleaseFile) AndAlso IO.Directory.Exists(BinJava) Then
+                    Dim Ver = ParseJavaReleaseVersion(BinJava)
+                    If Ver IsNot Nothing Then Return Ver
+                End If
+            Catch
+            End Try
+            If Depth >= MaxDepth Then Continue While
+            Try
+                For Each SubDir In Dir.EnumerateDirectories()
+                    Try
+                        If (SubDir.Attributes And IO.FileAttributes.ReparsePoint) <> 0 Then Continue For
+                        Stack.Push(New KeyValuePair(Of IO.DirectoryInfo, Integer)(SubDir, Depth + 1))
+                    Catch
+                    End Try
+                Next
+            Catch
+            End Try
+        End While
+        Return Nothing
+    End Function
+
+    Private Shared Function GetJavaCandidatesReadOnly() As List(Of KeyValuePair(Of Version, String))
+        Dim Result As New List(Of KeyValuePair(Of Version, String))
+        Dim Override = JavaCandidatesOverride
+        If Override IsNot Nothing Then
+            For Each Item In Override()
+                If Item.Key IsNot Nothing Then Result.Add(Item)
+            Next
+            Return Result
+        End If
+        Try
+            For Each Entry In Configs.JavaList.Get()
+                If Entry Is Nothing Then Continue For
+                Dim Ver As Version = Entry.Version
+                If Ver Is Nothing Then Ver = ParseJavaReleaseVersion(Entry.Folder)
+                If Ver IsNot Nothing Then Result.Add(New KeyValuePair(Of Version, String)(Ver, If(Entry.Folder, "")))
+            Next
+        Catch
+        End Try
+        Return Result
+    End Function
+
+    Private Shared Function ResolveInstanceJavaReadOnly(Inst As McInstance) As (VersionText As String, Major As Integer, Mode As String)
+        Dim ModeCode As Integer = 0
+        Try
+            ModeCode = Settings.Get(Of Integer)("VersionArgumentJavaV2", Instance:=Inst)
+        Catch
+        End Try
+        ' 无 Settings 初始化时，允许直接从 PCL\config.json 推断 forced 模式
+        If ModeCode = 0 Then
+            Try
+                Dim RawMode As String = ReadInstanceConfigJavaField(Inst, "VersionArgumentJavaV2")
+                Dim ParsedMode As Integer
+                If Integer.TryParse(RawMode, ParsedMode) Then ModeCode = ParsedMode
+            Catch
+            End Try
+        End If
+        Dim Mode As String
+        Select Case ModeCode
+            Case 1 : Mode = "range"
+            Case 2 : Mode = "instance-folder"
+            Case 3 : Mode = "forced"
+            Case Else : Mode = "auto"
+        End Select
+
+        If ModeCode = 3 Then
+            Try
+                Dim Forced = Configs.JavaForced.Get(Inst.Config)
+                If Forced IsNot Nothing Then
+                    Dim Ver As Version = Forced.Version
+                    If Ver Is Nothing Then Ver = ParseJavaReleaseVersion(Forced.Folder)
+                    If Ver IsNot Nothing Then Return (Ver.ToString(), Ver.Major, Mode)
+                End If
+            Catch
+            End Try
+            Return ("", 0, Mode)
+        End If
+
+        If ModeCode = 2 Then
+            Dim NormVersion As String = NormalizeSlashDir(Inst.PathVersion)
+            For Each Candidate In GetJavaCandidatesReadOnly()
+                If Candidate.Key IsNot Nothing AndAlso Not String.IsNullOrEmpty(Candidate.Value) AndAlso
+                   NormalizeSlashDir(Candidate.Value).StartsWithF(NormVersion, True) Then
+                    Return (Candidate.Key.ToString(), Candidate.Key.Major, Mode)
+                End If
+            Next
+            Dim Scanned = ScanInstanceFolderJavaRelease(NormVersion, 3)
+            If Scanned IsNot Nothing Then Return (Scanned.ToString(), Scanned.Major, Mode)
+            Return ("", 0, Mode)
+        End If
+
+        Dim Range As ValueRange(Of Version) = ValueRange(Of Version).All()
+        Try
+            Range = ModJava.GetJavaRequirement(Inst).Range
+        Catch
+        End Try
+        If Range Is Nothing OrElse Range.IsEmpty Then Range = ValueRange(Of Version).All()
+        For Each Candidate In GetJavaCandidatesReadOnly()
+            If Candidate.Key IsNot Nothing AndAlso Range.Contains(Candidate.Key) Then
+                Return (Candidate.Key.ToString(), Candidate.Key.Major, Mode)
+            End If
+        Next
+        Return ("", 0, Mode)
+    End Function
+
+    Private Shared Function ReadInstanceConfigJavaField(Inst As McInstance, Key As String) As String
+        Try
+            If Inst Is Nothing OrElse String.IsNullOrEmpty(Inst.PathVersion) Then Return ""
+            Dim ConfigPath As String = IO.Path.Combine(Inst.PathVersion, "PCL", "config.json")
+            If Not IO.File.Exists(ConfigPath) Then Return ""
+            Dim Obj = JObject.Parse(IO.File.ReadAllText(ConfigPath, Encoding.UTF8))
+            Dim Token = Obj(Key)
+            If Token Is Nothing Then Return ""
+            Return Token.ToString()
+        Catch
+            Return ""
+        End Try
+    End Function
+End Class
+
+''' <summary>
 ''' 当前实例里的一个内容文件（模组 / 资源包 / 光影，API v7.3，需要 mods.read 权限，只读）。
 ''' </summary>
 Public Class PluginContentEntry
@@ -5438,13 +6349,24 @@ Public Class PluginHost
     ''' <summary>API v6.4：管理其他插件（列出/导入/启停/卸载），需要 plugins 权限。</summary>
     Public ReadOnly Plugins As ModPlugin.PluginHostPlugins
 
+    ''' <summary>API v13：只读实例快照与详情（List / Get / Current），需要 instance.read 权限。</summary>
+    Public ReadOnly Instances As PluginInstanceManager
+
     Friend Sub New(Info As ModPlugin.PluginInfo)
         Me.Info = Info
         Me.Services = New PluginServiceAccessor(If(Info.Id, Info.DisplayName))
         Me.Tasks = New PluginTaskManager(If(Info.Id, Info.DisplayName))
         Me.Plugins = New ModPlugin.PluginHostPlugins(Info)
+        Me.Instances = New PluginInstanceManager(Info)
         Me.Events.OwnerInfo = Info
     End Sub
+
+    ''' <summary>API v13：最近一次主页面或子页面切换的结构化信息。</summary>
+    Public ReadOnly Property CurrentPage As PluginPageChangeInfo
+        Get
+            Return ModPlugin.CurrentPageInfo
+        End Get
+    End Property
 
     ''' <summary>API v6：在开发日志里记一条信息（会显示在插件页的开发模式控制台）。</summary>
     Public Sub DevLog(Message As String)

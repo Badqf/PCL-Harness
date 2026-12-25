@@ -63,11 +63,22 @@ Public Module ModWatcher
         Private WindowTitle As String = ""
         Private PID As Integer
         Public Loader As LoaderTask(Of Process, Integer)
+        Private ReadOnly LaunchInfo As PluginLaunchInfo
+        Private ReadOnly LaunchedAtUtc As DateTime
+        Private DetectedCrashReportPath As String = ""
+        Private ExitedEventRaised As Integer = 0
         Public Sub New(Loader As LoaderTask(Of Process, Integer), Instance As McInstance, WindowTitle As String)
+            Me.New(Loader, Instance, WindowTitle, Nothing)
+        End Sub
+        Public Sub New(Loader As LoaderTask(Of Process, Integer), Instance As McInstance, WindowTitle As String, LaunchInfo As PluginLaunchInfo)
             Me.Loader = Loader
             Me.Instance = Instance
             Me.WindowTitle = WindowTitle
             Me.PID = Loader.Input.Id
+            Me.LaunchInfo = LaunchInfo
+            Me.LaunchedAtUtc = If(LaunchInfo IsNot Nothing AndAlso LaunchInfo.LaunchTimeUtc > DateTime.MinValue,
+                                  If(LaunchInfo.LaunchTimeUtc.Kind = DateTimeKind.Utc, LaunchInfo.LaunchTimeUtc, DateTime.SpecifyKind(LaunchInfo.LaunchTimeUtc.ToUniversalTime(), DateTimeKind.Utc)),
+                                  DateTime.UtcNow)
             WatcherLog("开始 Minecraft 日志监控")
             If Me.WindowTitle <> "" Then WatcherLog("要求窗口标题：" & WindowTitle)
 
@@ -111,9 +122,114 @@ Public Module ModWatcher
                 Catch ex As Exception
                     Logger.Error(ex, "Minecraft 日志监控主循环出错")
                     State = MinecraftState.Ended
+                Finally
+                    RaiseExitedOnce()
                 End Try
             End Sub, "Minecraft Watcher PID " & PID)
         End Sub
+
+        Private Sub RaiseExitedOnce()
+            If System.Threading.Interlocked.Exchange(ExitedEventRaised, 1) <> 0 Then Return
+            Try
+                Dim InfoToEmit As PluginLaunchInfo = LaunchInfo
+                If InfoToEmit Is Nothing Then
+                    InfoToEmit = New PluginLaunchInfo With {
+                        .InstanceName = If(Instance?.Name, ""),
+                        .InstanceFolder = If(Instance?.PathIndie, ""),
+                        .ProcessId = PID,
+                        .LaunchTimeUtc = LaunchedAtUtc
+                    }
+                End If
+                If GameProcess IsNot Nothing Then
+                    Try
+                        If Not GameProcess.HasExited Then GameProcess.WaitForExit(5000)
+                    Catch
+                    End Try
+                End If
+                Dim ExitCode As Integer = -1
+                Try
+                    If GameProcess IsNot Nothing AndAlso GameProcess.HasExited Then ExitCode = GameProcess.ExitCode
+                Catch
+                End Try
+                Dim IsCrashed As Boolean = (State = MinecraftState.Crashed)
+                Dim DurationMs As Long = Math.Max(0L, CLng(Math.Round((DateTime.UtcNow - LaunchedAtUtc).TotalMilliseconds)))
+                Dim CrashPath As String = If(IsCrashed, FindCrashReportPath(If(Instance?.PathIndie, ""), DetectedCrashReportPath, LaunchedAtUtc), "")
+                ModPlugin.RaiseGameExited(InfoToEmit, ExitCode, DurationMs, IsCrashed, CrashPath)
+            Catch ex As Exception
+                Logger.Error(ex, "派发游戏退出插件事件失败")
+            End Try
+        End Sub
+
+        Friend Shared Function TryExtractCrashReportPathFromLogLine(Line As String, IndieFolder As String) As String
+            If String.IsNullOrWhiteSpace(Line) Then Return ""
+            Dim Markers As String() = {"This crash report has been saved to:", "Crash report saved to:", "Crash report saved to "}
+            Dim Extracted As String = ""
+            For Each Marker In Markers
+                Dim Idx As Integer = Line.IndexOf(Marker, StringComparison.OrdinalIgnoreCase)
+                If Idx >= 0 Then
+                    Extracted = Line.Substring(Idx + Marker.Length).Trim()
+                    Exit For
+                End If
+            Next
+            If Extracted = "" Then Return ""
+            Extracted = Extracted.Trim(""""c, "'"c, " "c, vbTab(0))
+            If Extracted.EndsWith(".") AndAlso Not Extracted.EndsWith("..") Then Extracted = Extracted.TrimEnd("."c).Trim()
+            If Extracted = "" Then Return ""
+            Try
+                If Not IO.Path.IsPathRooted(Extracted) AndAlso Not String.IsNullOrWhiteSpace(IndieFolder) Then
+                    Extracted = IO.Path.Combine(IndieFolder, Extracted)
+                End If
+                Return IO.Path.GetFullPath(Extracted)
+            Catch
+                Return Extracted
+            End Try
+        End Function
+
+        Friend Shared Function FindCrashReportPath(IndieFolder As String, DetectedFromLog As String, LaunchTimeUtc As DateTime) As String
+            Try
+                If Not String.IsNullOrWhiteSpace(DetectedFromLog) AndAlso IO.File.Exists(DetectedFromLog) Then
+                    Return IO.Path.GetFullPath(DetectedFromLog)
+                End If
+            Catch
+            End Try
+            If String.IsNullOrWhiteSpace(IndieFolder) Then Return ""
+            Dim ThresholdUtc As DateTime = If(LaunchTimeUtc > DateTime.MinValue, LaunchTimeUtc.AddSeconds(-2), DateTime.UtcNow.AddMinutes(-5))
+            Dim BestPath As String = ""
+            Dim BestTime As DateTime = DateTime.MinValue
+            Try
+                Dim CrashDir As String = IO.Path.Combine(IndieFolder, "crash-reports")
+                If IO.Directory.Exists(CrashDir) Then
+                    For Each FilePath In IO.Directory.EnumerateFiles(CrashDir)
+                        Try
+                            Dim Info As New IO.FileInfo(FilePath)
+                            If Info.Exists AndAlso Info.Length > 0 AndAlso Info.LastWriteTimeUtc >= ThresholdUtc AndAlso Info.LastWriteTimeUtc > BestTime Then
+                                BestTime = Info.LastWriteTimeUtc
+                                BestPath = Info.FullName
+                            End If
+                        Catch
+                        End Try
+                    Next
+                End If
+            Catch
+            End Try
+            If BestPath <> "" Then Return BestPath
+            Try
+                If IO.Directory.Exists(IndieFolder) Then
+                    For Each FilePath In IO.Directory.EnumerateFiles(IndieFolder, "hs_err_pid*.log")
+                        Try
+                            Dim Info As New IO.FileInfo(FilePath)
+                            If Info.Exists AndAlso Info.Length > 0 AndAlso Info.LastWriteTimeUtc >= ThresholdUtc AndAlso Info.LastWriteTimeUtc > BestTime Then
+                                BestTime = Info.LastWriteTimeUtc
+                                BestPath = Info.FullName
+                            End If
+                        Catch
+                        End Try
+                    Next
+                End If
+            Catch
+            End Try
+            Return BestPath
+        End Function
 
         '状态
         Private _State As MinecraftState = MinecraftState.Loading
@@ -219,6 +335,8 @@ Public Module ModWatcher
                 ElseIf Text.Contains("Crash report saved to") OrElse Text.Contains("This crash report has been saved to:") Then
                     ' Text.Contains("Minecraft ran into a problem! Report saved to:") Then
                     'Minecraft 崩溃，忽略 VanillaFix
+                    Dim FoundReport As String = TryExtractCrashReportPathFromLogLine(Text, If(Instance?.PathIndie, ""))
+                    If FoundReport <> "" Then DetectedCrashReportPath = FoundReport
                     WatcherLog("识别为崩溃的 Log：" & Text, LogLevel.Error)
                     Crashed()
                 ElseIf Text.Contains("Could not save crash report to") Then

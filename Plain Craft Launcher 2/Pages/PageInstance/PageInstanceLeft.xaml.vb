@@ -75,6 +75,9 @@ Public Class PageInstanceLeft
         Try
             PageChangeRun(PageGet(ID))
             PageID = ID
+            If FrmMain IsNot Nothing AndAlso FrmMain.PageCurrent.Page = FormMain.PageType.InstanceSetup Then
+                ModPlugin.RaisePageChanged(CInt(FormMain.PageType.InstanceSetup), CInt(ID), "版本设置 - " & If(Instance Is Nothing, "未知版本", Instance.Name))
+            End If
         Catch ex As Exception
             Logger.Error(ex, $"切换分页面失败（ID {ID}）")
         Finally

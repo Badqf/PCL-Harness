@@ -114,6 +114,9 @@ Public Class PageSetupLeft
             End Select
 
             PageID = ID
+            If FrmMain IsNot Nothing AndAlso FrmMain.PageCurrent.Page = FormMain.PageType.Setup Then
+                ModPlugin.RaisePageChanged(CInt(FormMain.PageType.Setup), CInt(ID))
+            End If
         Catch ex As Exception
             Logger.Error(ex, $"切换分页面失败（ID {ID}）")
         Finally
