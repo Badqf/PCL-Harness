@@ -1205,46 +1205,200 @@ Public Module ModDownload
 
 #Region "DlMod | Mod 镜像源请求"
 
+    Private Const ModSourceWinnerTtlMs As Long = 5 * 60 * 1000
+    Private Const ModSourceHedgeDelayMs As Integer = 450
+    Private ReadOnly ModSourceWinner As New ConcurrentDictionary(Of String, (PreferMirror As Boolean, ExpireTick As Long))
+
+    ''' <summary>
+    ''' 清空 Mod API 胜出源记忆（供测试使用）。
+    ''' </summary>
+    Public Sub ResetModSourceCache()
+        ModSourceWinner.Clear()
+    End Sub
+
+    ''' <summary>
+    ''' 对两个等价 JSON 接口执行对冲竞速：首选源在 HedgeDelayMs 内未完成或立即失败时并发补发备用源，
+    ''' 首个返回合法 JSON 的结果胜出并取消另一路。
+    ''' </summary>
+    Friend Function ExecuteHedgedJsonRequest(PrimaryUrl As String, BackupUrl As String,
+                                             HedgeDelayMs As Integer, AttemptTimeoutMs As Integer,
+                                             Optional Method As HttpMethod = Nothing,
+                                             Optional Content As String = Nothing,
+                                             Optional ContentType As String = Nothing,
+                                             Optional ExternalCancelToken As CancellationToken = Nothing) As (Token As JToken, UsedBackup As Boolean)
+        If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
+        Dim RaceCts As CancellationTokenSource = If(ExternalCancelToken.CanBeCanceled,
+            CancellationTokenSource.CreateLinkedTokenSource(ExternalCancelToken),
+            New CancellationTokenSource())
+        Dim DoneEvent As New ManualResetEventSlim(False)
+        Dim BackupGate As New ManualResetEventSlim(False)
+        Dim WinnerLock As New Object
+        Dim HasWinner As Boolean = False
+        Dim WinnerToken As JToken = Nothing
+        Dim WinnerUsedBackup As Boolean = False
+        Dim FailCount As Integer = 0
+        Dim BackupStarted As Integer = 0
+        Dim Errors As New ConcurrentQueue(Of Exception)
+
+        Dim RunAttempt =
+            Sub(TargetUrl As String, IsBackup As Boolean)
+                Try
+                    Dim Parsed As JToken = NetRequestByClient(TargetUrl, Method, Content, ContentType, Timeout:=AttemptTimeoutMs, Encoding:=Encoding.UTF8, RequireJson:=True, ExternalCancelToken:=RaceCts.Token).DeserializeJson()
+                    Dim WonHere As Boolean = False
+                    SyncLock WinnerLock
+                        If Not HasWinner Then
+                            HasWinner = True
+                            WinnerToken = Parsed
+                            WinnerUsedBackup = IsBackup
+                            WonHere = True
+                        End If
+                    End SyncLock
+                    If WonHere Then
+                        DoneEvent.Set()
+                        Try
+                            RaceCts.Cancel()
+                        Catch
+                        End Try
+                    End If
+                Catch ex As Exception
+                    If Not ExternalCancelToken.IsCancellationRequested AndAlso Not RaceCts.IsCancellationRequested Then
+                        Errors.Enqueue(ex)
+                    ElseIf TypeOf ex IsNot OperationCanceledException Then
+                        Errors.Enqueue(ex)
+                    End If
+                    If Not IsBackup Then BackupGate.Set() '首选立即失败，立刻放行备用源，不再傻等对冲延迟
+                    If Interlocked.Increment(FailCount) >= 2 Then DoneEvent.Set()
+                End Try
+            End Sub
+
+        Try
+            Threading.Tasks.Task.Run(Sub() RunAttempt(PrimaryUrl, False))
+            If HedgeDelayMs > 0 Then
+                If Not DoneEvent.Wait(0) Then
+                    BackupGate.Wait(HedgeDelayMs, ExternalCancelToken)
+                End If
+            End If
+            If Not DoneEvent.IsSet AndAlso Not ExternalCancelToken.IsCancellationRequested Then
+                If Interlocked.CompareExchange(BackupStarted, 1, 0) = 0 Then
+                    Threading.Tasks.Task.Run(Sub() RunAttempt(BackupUrl, True))
+                End If
+            ElseIf Not HasWinner AndAlso Not ExternalCancelToken.IsCancellationRequested Then
+                If Interlocked.CompareExchange(BackupStarted, 1, 0) = 0 Then
+                    Threading.Tasks.Task.Run(Sub() RunAttempt(BackupUrl, True))
+                End If
+            End If
+            DoneEvent.Wait(ExternalCancelToken)
+            If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
+            SyncLock WinnerLock
+                If HasWinner Then Return (WinnerToken, WinnerUsedBackup)
+            End SyncLock
+            Throw New AggregateException(Errors.ToArray())
+        Catch ex As OperationCanceledException
+            Try
+                RaceCts.Cancel()
+            Catch
+            End Try
+            Throw
+        Finally
+            DoneEvent.Dispose()
+            BackupGate.Dispose()
+            '不立即 Dispose RaceCts 以避免仍在退出的后台任务访问已释放的 TokenSource
+            Threading.Tasks.Task.Delay(1000).ContinueWith(Sub(t)
+                                                              Try
+                                                                  RaceCts.Dispose()
+                                                              Catch
+                                                              End Try
+                                                          End Sub)
+        End Try
+    End Function
+
     ''' <summary>
     ''' 对可能涉及 Mod 镜像源的请求进行处理，返回 JToken。
-    ''' 调用 NetRequest，会进行重试。
+    ''' 支持对冲竞速与胜出源短期记忆；调用 NetRequestByClient。
     ''' </summary>
     Public Function DlModRequest(Url As String, Optional Method As HttpMethod = Nothing,
-                                 Optional Content As String = Nothing, Optional ContentType As String = Nothing) As JToken
-        Dim Urls As New List(Of (Url As String, Timeout As Integer))
+                                 Optional Content As String = Nothing, Optional ContentType As String = Nothing,
+                                 Optional ExternalCancelToken As CancellationToken = Nothing) As JToken
+        If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
         Dim McimUrl As String = DlSourceModGet(Url)
         If McimUrl <> Url Then
-            '开源版没有 CurseForge 官方 Key，直接打官方 API 只会拿到 403，所以这时强制优先镜像
+            Dim IsCurseForge As Boolean = Url.Contains("api.curseforge.com")
+            '开源版没有 CurseForge 官方 Key，直接打官方 API 只会拿到 403，所以这时强制走镜像，不与官方竞速
+            If String.IsNullOrWhiteSpace(CurseForgeAPIKey) AndAlso IsCurseForge Then
+                Dim CfUrls As New List(Of (Url As String, Timeout As Integer)) From {
+                    (McimUrl, 10),
+                    (McimUrl, 15),
+                    (Url, 10)
+                }
+                Dim CfErrors As New List(Of Exception)
+                For Each Source In CfUrls
+                    If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
+                    Try
+                        Return NetRequestByClient(Source.Url, Method, Content, ContentType, Timeout:=Source.Timeout * 1000, Encoding:=Encoding.UTF8, RequireJson:=True, ExternalCancelToken:=ExternalCancelToken).DeserializeJson()
+                    Catch ex As OperationCanceledException
+                        Throw
+                    Catch ex As Exception
+                        CfErrors.Add(ex)
+                    End Try
+                Next
+                Throw New AggregateException(CfErrors)
+            End If
+
+            '确定首选与备用顺序：优先命中短期胜出源记忆，否则遵循用户设置
             Dim SourceMode As Integer = Settings.Get(Of Integer)("ToolDownloadMod")
-            If String.IsNullOrWhiteSpace(CurseForgeAPIKey) AndAlso Url.Contains("api.curseforge.com") Then SourceMode = 0
-            Select Case SourceMode
-                Case 0
-                    Urls.Add((McimUrl, 10))
-                    Urls.Add((McimUrl, 10))
-                    Urls.Add((Url, 30))
-                Case 1
-                    Urls.Add((Url, If(Url.Contains("modrinth"), 20, 10))) '至少 20s，要不然 Modrinth 返回不过来
-                    Urls.Add((McimUrl, 10))
-                    Urls.Add((Url, 30))
-                    Urls.Add((McimUrl, 30))
-                Case Else
-                    Urls.Add((Url, If(Url.Contains("modrinth"), 20, 10)))
-                    Urls.Add((Url, 30))
-                    Urls.Add((McimUrl, 30))
-            End Select
-        Else
-            Urls.Add((Url, If(Url.Contains("modrinth"), 20, 10)))
-            Urls.Add((Url, 30))
-        End If
-        Dim Errors As New List(Of Exception)
-        For Each Source In Urls
+            Dim PlatformKey As String = If(IsCurseForge, "curseforge", "modrinth")
+            Dim PreferMirror As Boolean = (SourceMode = 0)
+            Dim CachedWinner As (PreferMirror As Boolean, ExpireTick As Long) = Nothing
+            If ModSourceWinner.TryGetValue(PlatformKey, CachedWinner) AndAlso GetTimeMs() < CachedWinner.ExpireTick Then
+                PreferMirror = CachedWinner.PreferMirror
+            End If
+            Dim PrimaryUrl As String = If(PreferMirror, McimUrl, Url)
+            Dim BackupUrl As String = If(PreferMirror, Url, McimUrl)
+
+            Dim Errors As New List(Of Exception)
             Try
-                Return NetRequestByClient(Source.Url, Method, Content, ContentType, Timeout:=Source.Timeout * 1000, Encoding:=Encoding.UTF8, RequireJson:=True).DeserializeJson()
+                Dim RaceResult = ExecuteHedgedJsonRequest(PrimaryUrl, BackupUrl, ModSourceHedgeDelayMs, 12000, Method, Content, ContentType, ExternalCancelToken)
+                Dim WinnerIsMirror As Boolean = If(RaceResult.UsedBackup, Not PreferMirror, PreferMirror)
+                ModSourceWinner(PlatformKey) = (WinnerIsMirror, GetTimeMs() + ModSourceWinnerTtlMs)
+                Return RaceResult.Token
+            Catch ex As OperationCanceledException
+                Throw
             Catch ex As Exception
                 Errors.Add(ex)
             End Try
-        Next
-        Throw New AggregateException(Errors)
+
+            '对冲轮均失败时，执行一次顺序慢速兜底重试
+            For Each FallbackUrl In {PrimaryUrl, BackupUrl}
+                If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
+                Try
+                    Dim Parsed As JToken = NetRequestByClient(FallbackUrl, Method, Content, ContentType, Timeout:=20000, Encoding:=Encoding.UTF8, RequireJson:=True, ExternalCancelToken:=ExternalCancelToken).DeserializeJson()
+                    ModSourceWinner(PlatformKey) = (FallbackUrl = McimUrl, GetTimeMs() + ModSourceWinnerTtlMs)
+                    Return Parsed
+                Catch ex As OperationCanceledException
+                    Throw
+                Catch ex As Exception
+                    Errors.Add(ex)
+                End Try
+            Next
+            Throw New AggregateException(Errors)
+        Else
+            Dim DirectUrls As New List(Of (Url As String, Timeout As Integer)) From {
+                (Url, If(Url.Contains("modrinth"), 20, 10)),
+                (Url, 30)
+            }
+            Dim Errors As New List(Of Exception)
+            For Each Source In DirectUrls
+                If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
+                Try
+                    Return NetRequestByClient(Source.Url, Method, Content, ContentType, Timeout:=Source.Timeout * 1000, Encoding:=Encoding.UTF8, RequireJson:=True, ExternalCancelToken:=ExternalCancelToken).DeserializeJson()
+                Catch ex As OperationCanceledException
+                    Throw
+                Catch ex As Exception
+                    Errors.Add(ex)
+                End Try
+            Next
+            Throw New AggregateException(Errors)
+        End If
     End Function
 
 #End Region
@@ -1387,7 +1541,7 @@ Public Module ModDownload
     ''' 通过公共图片代理获取图片。镜像站只会 302 回源到被墙的 CDN，所以这里单独走能取到字节的代理。
     ''' </summary>
     Public Function DlSourceModImageProxy(Original As String) As String
-        Return "https://wsrv.nl/?output=png&url=" & Uri.EscapeDataString(Original)
+        Return "https://wsrv.nl/?w=100&h=100&fit=cover&output=webp&q=85&url=" & Uri.EscapeDataString(Original)
     End Function
     'Mod 下载源
     Public Function DlSourceModGet(Original As String) As String

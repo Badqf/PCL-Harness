@@ -287,7 +287,7 @@ Public Class MyPageRight
                 PageState = PageStates.ContentStay
             Case PageStates.LoaderEnter
                 PageState = PageStates.LoaderStayForce
-                AniStart(AaCode(AddressOf PageOnLoaderStayFinished, 400), "PageRight PageChange " & PageUuid)
+                AniStart(AaCode(AddressOf PageOnLoaderStayFinished, 160), "PageRight PageChange " & PageUuid)
             Case Else
                 Throw New Exception("在状态为 " & PageState.ToString() & " 时触发了 PageOnEnterAnimationFinished 事件。")
         End Select

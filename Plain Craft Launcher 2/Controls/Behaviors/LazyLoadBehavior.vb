@@ -22,10 +22,10 @@ Public Class LazyLoadBehavior
             '判断元素是否可见
             If Element.RenderSize.Width < Double.Epsilon Then Return
             If Not Element.IsVisible Then Return
-            '判断是否在 ScrollViewer 的可视区域内
+            '判断是否在 ScrollViewer 的可视区域内（增加提前加载缓冲区，滚动前提前实例化控件并预拉图片）
             Dim Scroll = FindParentScrollViewer(Element)
             If Scroll Is Nothing Then Return
-            If Not New Rect(0, 0, Scroll.ViewportWidth, Scroll.ViewportHeight).IntersectsWith(
+            If Not New Rect(0, -100, Scroll.ViewportWidth, Scroll.ViewportHeight + 500).IntersectsWith(
                Element.TransformToAncestor(Scroll).TransformBounds(New Rect(New Point(0, 0), Element.RenderSize))) Then Return
             '执行
             Handled = True

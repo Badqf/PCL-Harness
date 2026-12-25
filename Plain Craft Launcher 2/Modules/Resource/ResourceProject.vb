@@ -570,12 +570,18 @@ Public Class ResourceProject
         If String.IsNullOrEmpty(LogoUrl) Then
             Img.Source = PathImage & "Icons/NoIcon.png"
         ElseIf ModImageNeedProxy(LogoUrl) Then
-            '部分网络无法直连 Modrinth / CurseForge 的图片 CDN，且镜像只做 302 回源，最终仍会失败
-            Img.Source = DlSourceModImageProxy(LogoUrl)
-            Img.FallbackSource = LogoUrl
+            '直连 CDN 与缩略图代理对冲竞速，自适应记住当前网络更快的通道
+            Img.SetNetworkSource(LogoUrl, DlSourceModImageProxy(LogoUrl))
         Else
-            Img.Source = LogoUrl
-            Img.FallbackSource = DlSourceModGet(LogoUrl)
+            Img.SetNetworkSource(LogoUrl, DlSourceModGet(LogoUrl))
+        End If
+    End Sub
+    Public Sub PrefetchLogo()
+        If String.IsNullOrEmpty(LogoUrl) Then Return
+        If ModImageNeedProxy(LogoUrl) Then
+            MyImage.Prefetch(LogoUrl, DlSourceModImageProxy(LogoUrl))
+        Else
+            MyImage.Prefetch(LogoUrl, DlSourceModGet(LogoUrl))
         End If
     End Sub
     Public Function GetControlTitle(HasModLoaderDescription As Boolean) As (Title As String, SubTitle As String)

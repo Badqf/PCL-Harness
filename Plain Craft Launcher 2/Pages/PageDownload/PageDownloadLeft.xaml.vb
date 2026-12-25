@@ -60,6 +60,7 @@ Public Class PageDownloadLeft
     End Sub
     Private Shared Sub PageChangeRun(Target As MyPageRight)
         AniStop("FrmMain PageChangeRight") '停止主页面的右页面切换动画，防止它与本动画一起触发多次 PageOnEnter
+        TryCast(Target.Child, PageResource)?.PreloadIfNeeded() '不等 160ms 切页动画，立即预启动资源加载/缓存读取
         If Target.Parent IsNot Nothing Then Target.SetValue(ContentPresenter.ContentProperty, Nothing)
         FrmMain.PageRight = Target
         CType(FrmMain.PanMainRight.Child, MyPageRight).PageOnExit()
@@ -103,39 +104,19 @@ Public Class PageDownloadLeft
                 DlOptiFabricLoader.Start(IsForceRestart:=True)
                 ItemInstall.Checked = True
             Case FormMain.PageSubType.DownloadMod
-                If FrmDownloadMod IsNot Nothing Then
-                    FrmDownloadMod.Content.Storage = New ResourceSearcher.SearchResult
-                    FrmDownloadMod.Content.Page = 0
-                    FrmDownloadMod.PageLoaderRestart()
-                End If
+                If FrmDownloadMod IsNot Nothing Then FrmDownloadMod.Content.ForceRefresh()
                 ItemMod.Checked = True
             Case FormMain.PageSubType.DownloadPack
-                If FrmDownloadPack IsNot Nothing Then
-                    FrmDownloadPack.Content.Storage = New ResourceSearcher.SearchResult
-                    FrmDownloadPack.Content.Page = 0
-                    FrmDownloadPack.PageLoaderRestart()
-                End If
+                If FrmDownloadPack IsNot Nothing Then FrmDownloadPack.Content.ForceRefresh()
                 ItemPack.Checked = True
             Case FormMain.PageSubType.DownloadResourcePack
-                If FrmDownloadResourcePack IsNot Nothing Then
-                    FrmDownloadResourcePack.Content.Storage = New ResourceSearcher.SearchResult
-                    FrmDownloadResourcePack.Content.Page = 0
-                    FrmDownloadResourcePack.PageLoaderRestart()
-                End If
+                If FrmDownloadResourcePack IsNot Nothing Then FrmDownloadResourcePack.Content.ForceRefresh()
                 ItemResourcePack.Checked = True
             Case FormMain.PageSubType.DownloadShader
-                If FrmDownloadShader IsNot Nothing Then
-                    FrmDownloadShader.Content.Storage = New ResourceSearcher.SearchResult
-                    FrmDownloadShader.Content.Page = 0
-                    FrmDownloadShader.PageLoaderRestart()
-                End If
+                If FrmDownloadShader IsNot Nothing Then FrmDownloadShader.Content.ForceRefresh()
                 ItemShader.Checked = True
             Case FormMain.PageSubType.DownloadDataPack
-                If FrmDownloadDataPack IsNot Nothing Then
-                    FrmDownloadDataPack.Content.Storage = New ResourceSearcher.SearchResult
-                    FrmDownloadDataPack.Content.Page = 0
-                    FrmDownloadDataPack.PageLoaderRestart()
-                End If
+                If FrmDownloadDataPack IsNot Nothing Then FrmDownloadDataPack.Content.ForceRefresh()
                 ItemDataPack.Checked = True
         End Select
         Hint("正在刷新……", Log:=False)

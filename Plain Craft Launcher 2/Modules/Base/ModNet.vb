@@ -10,14 +10,16 @@ Public Module ModNet
     Public Function NetRequestByClient(Url As String, Optional Method As HttpMethod = Nothing,
             Optional Content As Object = Nothing, Optional ContentType As String = Nothing, Optional Accept As String = "*/*",
             Optional Timeout As Integer = 25000, Optional Headers As String(,) = Nothing, Optional RequireJson As Boolean = False,
-            Optional Encoding As Encoding = Nothing, Optional SimulateBrowserHeaders As Boolean = False, Optional MakeLog As Boolean = True) As String
+            Optional Encoding As Encoding = Nothing, Optional SimulateBrowserHeaders As Boolean = False, Optional MakeLog As Boolean = True,
+            Optional ExternalCancelToken As CancellationToken = Nothing) As String
         If Method Is Nothing Then Method = HttpMethod.Get
+        If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
         If MakeLog Then Logger.Info($"发起网络请求（{Method.Method}，{Url}），最大超时 {Timeout}")
         Try
             Dim HeaderDictionary = If(Headers, {}).ToDictionary
             If ContentType IsNot Nothing Then HeaderDictionary("Content-Type") = ContentType
             If Accept IsNot Nothing Then HeaderDictionary("Accept") = Accept
-            Dim Result = SendRequest(Url, Method, Content, HeaderDictionary, Timeout:=Timeout, Encoding:=Encoding, SimulateBrowserHeaders:=SimulateBrowserHeaders).GetString(Encoding)
+            Dim Result = SendRequest(Url, Method, Content, HeaderDictionary, Timeout:=Timeout, Encoding:=Encoding, SimulateBrowserHeaders:=SimulateBrowserHeaders, ExternalCancelToken:=ExternalCancelToken).GetString(Encoding)
             '检查结果是否为完整 JSON（在 #6683 中可能返回空，在被 GFW 截断时可能不完整）
             '在此处检查并报错，可以让 NetRequestByClientRetry 等方法进行重试
             If RequireJson Then
@@ -29,9 +31,12 @@ Public Module ModNet
                 End If
             End If
             Return Result
+        Catch ex As OperationCanceledException
+            Throw
         Catch ex As FormatException
             Throw
         Catch ex As Exception
+            If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
             If MakeLog Then Logger.Warn(ex, $"网络请求失败（{Method.Method}，{Url}）")
             Throw
         End Try
@@ -213,10 +218,20 @@ Retry:
 #Region "基础请求引擎"
 
     '基础请求函数
+    Private Function CreatePhaseCancelSource(Timeout As Integer, ExternalCancelToken As CancellationToken) As CancellationTokenSource
+        If ExternalCancelToken.CanBeCanceled Then
+            Dim Linked = CancellationTokenSource.CreateLinkedTokenSource(ExternalCancelToken)
+            Linked.CancelAfter(Timeout)
+            Return Linked
+        End If
+        Return New CancellationTokenSource(Timeout)
+    End Function
     Private Function SendRequest(Url As String, Method As HttpMethod,
             Optional Content As Object = Nothing, Optional Headers As Dictionary(Of String, String) = Nothing,
-            Optional SimulateBrowserHeaders As Boolean = False, Optional Timeout As Integer = 25000, Optional Encoding As Encoding = Nothing) As Byte()
+            Optional SimulateBrowserHeaders As Boolean = False, Optional Timeout As Integer = 25000, Optional Encoding As Encoding = Nothing,
+            Optional ExternalCancelToken As CancellationToken = Nothing) As Byte()
         If RunInUi() AndAlso Not Url.Contains("//127.") Then Throw New Exception("在 UI 线程执行了网络请求")
+        If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
         Dim Request As HttpRequestMessage = Nothing, CancelToken As CancellationTokenSource = Nothing, Response As HttpResponseMessage = Nothing
         Try
             '构建 RequestClient
@@ -251,9 +266,9 @@ Retry:
             SecretHeadersSign(Url, Request, SimulateBrowserHeaders)
             '发送请求
             'CacheCow 读取缓存时若文件被占用，会调用不存在的 System.Net.Http.Formatting.resources，抛出异常（#8150）
-            Retrier.Attempt(delay:=Function() TimeSpan.FromMilliseconds(200), isRetryAllowed:=Function(ex) TypeOf ex Is FileNotFoundException OrElse TypeOf ex Is IOException, action:=
+            Retrier.Attempt(delay:=Function() TimeSpan.FromMilliseconds(200), isRetryAllowed:=Function(ex) Not ExternalCancelToken.IsCancellationRequested AndAlso (TypeOf ex Is FileNotFoundException OrElse TypeOf ex Is IOException), action:=
             Sub(Attempt)
-                CancelToken?.Dispose() : CancelToken = New CancellationTokenSource(Timeout)
+                CancelToken?.Dispose() : CancelToken = CreatePhaseCancelSource(Timeout, ExternalCancelToken)
                 Dim ClonedRequest As HttpRequestMessage = Request.Clone() 'HttpRequestMessage 只能发送一次，重试时需要克隆一个新的
                 Try
                     Response = RequestClient.SendAsync(ClonedRequest, HttpCompletionOption.ResponseHeadersRead, CancelToken.Token).GetResultWithTimeout(CancelToken, Timeout)
@@ -263,7 +278,7 @@ Retry:
             End Sub)
             '读取响应
             Dim ResponseBytes As Byte()
-            CancelToken.Dispose() : CancelToken = New CancellationTokenSource(Timeout)
+            CancelToken.Dispose() : CancelToken = CreatePhaseCancelSource(Timeout, ExternalCancelToken)
             Using ResponseStream = Response.Content.ReadAsStreamAsync().GetResultWithTimeout(CancelToken, Timeout)
                 Using Stream As New MemoryStream
                     ResponseStream.CopyToAsync(Stream, 81920, CancelToken.Token).GetResultWithTimeout(CancelToken, Timeout)
@@ -277,11 +292,16 @@ Retry:
                     If(String.IsNullOrEmpty(ResponseMessage), "", vbCrLf & ResponseMessage), Response.StatusCode, ResponseMessage)
             End If
             Return ResponseBytes
+        Catch ex As OperationCanceledException
+            Throw
         Catch ex As HttpRequestException
+            If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
             Throw
         Catch ex As TimeoutException
+            If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
             Throw New WebException($"连接服务器超时，请稍后再试，或使用 VPN 改善网络环境（{Method}, {Url}）", WebExceptionStatus.Timeout)
         Catch ex As Exception
+            If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
             If TypeOf ex IsNot TaskCanceledException Then ex.ThrowIfCanceled() 'GetResultWithTimeout 会抛出 TaskCanceledException
             If ex.IsBadNetwork Then
                 Throw New WebException($"网络请求失败，请稍后再试，或使用 VPN 改善网络环境（{Method}, {Url}）", WebExceptionStatus.Timeout)
