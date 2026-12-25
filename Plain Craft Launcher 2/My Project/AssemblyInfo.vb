@@ -10,9 +10,9 @@ Imports System.Runtime.InteropServices
 
 <Assembly: AssemblyTitle("PCL Harness 启动器")>
 <Assembly: AssemblyDescription("Minecraft 启动器")>
-<Assembly: AssemblyCompany("")>
+<Assembly: AssemblyCompany("PCL Harness")>
 <Assembly: AssemblyProduct("PCL Harness")>
-<Assembly: AssemblyCopyright("Copyright © 成都瓜皮龙科技有限公司")>
+<Assembly: AssemblyCopyright("Copyright © Badqf / PCL Harness (based on PCL2)")>
 <Assembly: AssemblyConfiguration("PCL2 Config Mark")>
 <Assembly: ComVisible(False)>
 
@@ -52,5 +52,6 @@ Imports System.Runtime.InteropServices
 ' 方法是按如下所示使用“*”
 
 <Assembly: AssemblyVersion("3.1.2.0")>
-<Assembly: AssemblyFileVersion("3.1.13.0")>
+<Assembly: AssemblyFileVersion("3.13.5.0")>
+<Assembly: AssemblyInformationalVersion("3.13.5")>
 <Assembly: NeutralResourcesLanguage("")>

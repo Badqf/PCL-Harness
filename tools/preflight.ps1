@@ -209,6 +209,22 @@ if (Test-Path $modBase) {
             if ($hasBlock) { Pass 'update log' ("FormMain block for {0} present" -f $code) }
             else { Fail 'update log' ("FormMain.xaml.vb has no 'LastVersion < {0}' block - the in-app update log would stay empty" -f $code) }
         }
+
+        # PE 文件详细属性（FileVersion / ProductVersion）必须与 VersionBaseName 同步
+        $asmInfo = Join-Path $root 'Plain Craft Launcher 2/My Project/AssemblyInfo.vb'
+        if (Test-Path $asmInfo) {
+            $asmText = [IO.File]::ReadAllText($asmInfo)
+            $expectedFileVer = if (($ver -split '\.').Count -ge 4) { $ver } else { "$ver.0" }
+            $fileVer = ([regex]::Match($asmText, 'AssemblyFileVersion\("([^"]+)"\)')).Groups[1].Value
+            $infoVer = ([regex]::Match($asmText, 'AssemblyInformationalVersion\("([^"]+)"\)')).Groups[1].Value
+            if ($fileVer -eq $expectedFileVer -and $infoVer -eq $ver) {
+                Pass 'AssemblyInfo.vb' ("FileVersion={0}, InfoVersion={1}" -f $fileVer, $infoVer)
+            } else {
+                Fail 'AssemblyInfo.vb' ("found FileVersion='{0}' (expected '{1}'), InfoVersion='{2}' (expected '{3}')" -f $fileVer, $expectedFileVer, $infoVer, $ver)
+            }
+        } else {
+            Fail 'AssemblyInfo.vb' 'file not found'
+        }
     }
 }
 else { Fail 'ModBase.vb' 'file not found' }
