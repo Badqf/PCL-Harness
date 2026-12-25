@@ -27,6 +27,12 @@ Public Class FormMain
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
+            If LastVersion < 504 Then 'PCL Harness 3.13.5
+                FeatureCount += 3
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 版本列表加载大幅提速：非标准版本也能稳定命中缓存、不再重复读取大体积版本包；仅在必要时才读取版本压缩包，并合并版本配置写入与切页预加载，冷加载与热加载耗时均显著降低。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 修复错误版本在版本列表缓存中重复校验、修复后不移出错误分组以及增量加载在删除或重命名版本时误回退全量重扫的问题。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 统一插件信任状态与联网授权记录的并发读写与持久化，加固插件文件路径通配匹配，修复整合包导出时复制当前启动器文件的问题，并清理上游残留的赞助与旧版更新入口。"))
+            End If
             If LastVersion < 503 Then 'PCL Harness 3.13.4
                 FeatureCount += 3
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 版本列表加载提速：版本文件夹未变时直接复用缓存，新增版本时只加载新增部分并复用已有版本，不再每次重读全部版本。"))
