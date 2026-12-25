@@ -977,26 +977,51 @@ ExitDataLoad:
             '不可用
             If Not FolderList.Any() Then
                 WriteIni(PathMc & "PCL.ini", "InstanceCache", "") '清空缓存
+                WriteIni(PathMc & "PCL.ini", "InstanceCacheVer", "")
                 GoTo OnLoaded
             End If
             '有可用版本
             Dim FolderListCheck As Integer = (Versions.McInstanceCacheVersion & "#" & FolderList.Join("#"c)).GetStableHashCode() Mod (Integer.MaxValue - 1) '根据文件夹名列表生成辨识码
-            If Not McInstanceListForceRefresh AndAlso Val(ReadIni(PathMc & "PCL.ini", "InstanceCache")) = FolderListCheck Then
+            Dim CachedInstanceCache As String = ReadIni(PathMc & "PCL.ini", "InstanceCache")
+            Dim CachedInstanceCacheValue As Integer
+            Dim HasCachedInstanceCache As Boolean = Integer.TryParse(CachedInstanceCache, CachedInstanceCacheValue)
+            Dim IsInstanceCacheFingerprintValid As Boolean = HasCachedInstanceCache AndAlso CachedInstanceCacheValue = FolderListCheck
+            Dim CachedInstanceCacheVer As Integer
+            Dim IsInstanceCacheVerValid As Boolean = Integer.TryParse(ReadIni(PathMc & "PCL.ini", "InstanceCacheVer"), CachedInstanceCacheVer) AndAlso CachedInstanceCacheVer = Versions.McInstanceCacheVersion
+            Dim HasPclIgnore As Boolean = FolderList.Any(Function(FolderName) FileUtils.Exists(PathMc & "versions\" & FolderName & "\.pclignore"))
+            Dim IsCacheLoaded As Boolean = False
+            If Not McInstanceListForceRefresh AndAlso IsInstanceCacheFingerprintValid AndAlso IsInstanceCacheVerValid AndAlso Not HasPclIgnore Then
                 '可以使用缓存
                 Logger.Info($"使用版本加载缓存（{FolderList.Count} 个版本文件夹）")
                 Dim Result = InitMcInstanceListWithCache(PathMc)
-                If Result Is Nothing Then
-                    GoTo Reload
-                Else
+                Dim CachedInstancesValid = FlattenInstanceCache(PathMc, Result)
+                If CachedInstancesValid IsNot Nothing AndAlso Result.Count = ReadIni(PathMc & "PCL.ini", "CardCount", -1) Then
                     McInstanceList = Result
+                    IsCacheLoaded = True
                 End If
-            Else
-                '文件夹列表不符
-Reload:
-                McInstanceListForceRefresh = False
-                Logger.Info("文件夹列表变更，重载所有版本")
-                WriteIni(PathMc & "PCL.ini", "InstanceCache", FolderListCheck)
-                McInstanceList = InitMcInstanceListWithoutCache(PathMc)
+            End If
+            If Not IsCacheLoaded Then
+                Dim CachedInstances As Dictionary(Of String, McInstance) = Nothing
+                Dim CanIncrementalLoad As Boolean = Not McInstanceListForceRefresh AndAlso HasCachedInstanceCache AndAlso Not IsInstanceCacheFingerprintValid AndAlso IsInstanceCacheVerValid AndAlso Not HasPclIgnore
+                If CanIncrementalLoad Then
+                    '文件夹列表变化时复用缓存实例，仅重新加载新增版本
+                    CachedInstances = FlattenInstanceCache(PathMc, InitMcInstanceListWithCache(PathMc))
+                End If
+                If CachedInstances IsNot Nothing Then
+                    Dim ReusedCount As Integer = 0
+                    Dim LoadedCount As Integer = 0
+                    McInstanceList = InitMcInstanceListWithoutCache(PathMc, CachedInstances, ReusedCount, LoadedCount)
+                    Logger.Info($"版本列表增量加载：复用 {ReusedCount} 个版本，新加载 {LoadedCount} 个版本")
+                    WriteIni(PathMc & "PCL.ini", "InstanceCache", FolderListCheck)
+                    WriteIni(PathMc & "PCL.ini", "InstanceCacheVer", Versions.McInstanceCacheVersion)
+                Else
+                    '文件夹列表不符
+                    McInstanceListForceRefresh = False
+                    Logger.Info("文件夹列表变更，重载所有版本")
+                    McInstanceList = InitMcInstanceListWithoutCache(PathMc)
+                    WriteIni(PathMc & "PCL.ini", "InstanceCache", FolderListCheck)
+                    WriteIni(PathMc & "PCL.ini", "InstanceCacheVer", Versions.McInstanceCacheVersion)
+                End If
             End If
             IsFirstMcInstanceListLoad = False
 
@@ -1031,9 +1056,32 @@ OnLoaded:
         Catch ex As Exception
             If Loader.IsCanceled OrElse ex.IsCanceled Then Return '#5617
             WriteIni(PathMc & "PCL.ini", "InstanceCache", "") '要求下次重新加载
+            WriteIni(PathMc & "PCL.ini", "InstanceCacheVer", "")
             Logger.Error(ex, "加载 .minecraft 版本列表失败")
         End Try
     End Sub
+
+    ''' <summary>
+    ''' 将卡片缓存中的版本实例展平为按版本文件夹名索引的字典，结构异常时返回 Nothing。
+    ''' </summary>
+    Private Function FlattenInstanceCache(Folder As String, CachedResult As Dictionary(Of McInstanceCardType, List(Of McInstance))) As Dictionary(Of String, McInstance)
+        If CachedResult Is Nothing Then Return Nothing
+        Dim Instances As New Dictionary(Of String, McInstance)(StringComparer.OrdinalIgnoreCase)
+        Try
+            For Each InstanceList In CachedResult.Values
+                If InstanceList Is Nothing Then Return Nothing
+                For Each Instance As McInstance In InstanceList
+                    If Instance Is Nothing OrElse String.IsNullOrEmpty(Instance.Name) Then Return Nothing
+                    If Instance.PathVersion <> (Folder & "versions\" & Instance.Name & "\") Then Return Nothing
+                    If Instances.ContainsKey(Instance.Name) Then Return Nothing
+                    Instances.Add(Instance.Name, Instance)
+                Next
+            Next
+        Catch ex As Exception
+            Return Nothing
+        End Try
+        Return Instances
+    End Function
 
     '获取版本列表
     Private Function InitMcInstanceListWithCache(Folder As String) As Dictionary(Of McInstanceCardType, List(Of McInstance))
@@ -1068,7 +1116,7 @@ OnLoaded:
                         Instance.Logo = ReadIni(Instance.PathVersion & "PCL\Setup.ini", "Logo", Instance.Logo)
                         Instance.State = ReadIni(Instance.PathVersion & "PCL\Setup.ini", "State", Instance.State)
                         Instance.IsStar = ReadIni(Instance.PathVersion & "PCL\Setup.ini", "IsStar", False)
-                        Instance.DisplayType = ReadIni(Folder & "PCL\Setup.ini", "DisplayType", McInstanceCardType.Auto)
+                        Instance.DisplayType = ReadIni(Instance.PathVersion & "PCL\Setup.ini", "DisplayType", McInstanceCardType.Auto)
                         Dim Manifest As McInstallManifest = Nothing
                         If Instance.State <> McInstance.McInstanceState.Error Then
                             '安装清单可能来自更早的版本、带有当前枚举里不存在的加载器键，读取失败时不要让整个版本列表回退到全量重载
@@ -1102,7 +1150,7 @@ OnLoaded:
                                     Return If(Value = "", Nothing, Value) '对老版本 Setup.ini 的空值兼容
                                 End Function
                                 Version = New McVersion(CachedVanillaName) With {.OptiFine = ReadCachedInfo("VersionOptiFine")}
-                                For Each Loader In {ModLoaders.Fabric, ModLoaders.Forge, ModLoaders.NeoForge}
+                                For Each Loader In {ModLoaders.Fabric, ModLoaders.Forge, ModLoaders.NeoForge, ModLoaders.Quilt}
                                     Dim CachedVersion = ReadCachedInfo($"Version{Loader}")
                                     If CachedVersion IsNot Nothing Then Version.ModLoaderVersions(Loader) = CachedVersion
                                 Next
@@ -1161,7 +1209,7 @@ OnLoaded:
             Return Nothing
         End Try
     End Function
-    Private Function InitMcInstanceListWithoutCache(Folder As String) As Dictionary(Of McInstanceCardType, List(Of McInstance))
+    Private Function InitMcInstanceListWithoutCache(Folder As String, Optional CachedInstances As Dictionary(Of String, McInstance) = Nothing, Optional ByRef ReusedCount As Integer = 0, Optional ByRef LoadedCount As Integer = 0) As Dictionary(Of McInstanceCardType, List(Of McInstance))
         Dim InstanceList As New List(Of McInstance)
 
 #Region "循环加载每个版本的信息"
@@ -1185,9 +1233,16 @@ OnLoaded:
                     Continue For
                 End If
             End If
-            Dim Instance As New McInstance(VersionFolder)
+            Dim Instance As McInstance = Nothing
+            If CachedInstances IsNot Nothing Then CachedInstances.TryGetValue(VersionFolderInfo.Name, Instance)
+            If Instance IsNot Nothing Then
+                ReusedCount += 1
+            Else
+                Instance = New McInstance(VersionFolder)
+                Instance.Load()
+                If CachedInstances IsNot Nothing Then LoadedCount += 1
+            End If
             InstanceList.Add(Instance)
-            Instance.Load()
         Next
 #End Region
 
