@@ -609,10 +609,6 @@ Friend Module ModSecret
         Return Result
     End Function
 
-    Friend IsUpdateWaitingRestart As Boolean = False
-    Public Sub UpdateRestart(TriggerRestartAndByEnd As Boolean)
-    End Sub
-
     ''' <summary>
     ''' 删除文件的「网络标记」（Zone.Identifier 备用数据流）。
     ''' .NET 的 File.Delete 不支持带冒号的 ADS 路径，这里直接调 Win32 DeleteFile。
@@ -705,14 +701,6 @@ Friend Module ModSecret
         End Try
     End Sub
 
-    ''' <summary>
-    ''' 确保 PathTemp/Latest.exe 是最新正式版的 PCL，它会被用于整合包打包。
-    ''' 如果不是，则下载一个。
-    ''' </summary>
-    Friend Sub DownloadLatestPCL(Optional LoaderToSyncProgress As LoaderBase = Nothing)
-        '注意：如果要自行实现这个功能，请换用另一个文件路径，以免与官方版本冲突
-    End Sub
-
 #End Region
 #Region "联网配置"
 
@@ -727,18 +715,7 @@ Friend Module ModSecret
 
 #End Region
 
-#Region "赞助等级"
-
-    Public ReadOnly Property CurrentRank As DonationRank
-        Get
-            Return DonationRank.None
-        End Get
-    End Property
-
-    Public Sub InputPotatoCode(IsUpdating As Boolean)
-    End Sub
-    Friend Sub GeneratePotatoCode()
-    End Sub
+#Region "设备标识"
 
     ''' <summary>
     ''' 获取设备识别码。
