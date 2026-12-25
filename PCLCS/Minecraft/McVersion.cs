@@ -110,7 +110,17 @@ public sealed class McVersion {
     /// <param name="instanceName">实例文件夹名。</param>
     /// <param name="json">展开的版本 JSON。</param>
     /// <param name="jarVersionJson">版本 JAR 中的 version.json。</param>
-    public McVersion(string instanceName, JObject json, JObject? jarVersionJson = null) {
+    public McVersion(string instanceName, JObject json, JObject? jarVersionJson = null)
+        : this(instanceName, json, jarVersionJson is null ? null : () => jarVersionJson) {
+    }
+
+    /// <summary>
+    /// 通过 JSON 识别 Minecraft 版本和已安装组件，仅在需要回退时才惰性读取版本 JAR 中的 version.json。
+    /// </summary>
+    /// <param name="instanceName">实例文件夹名。</param>
+    /// <param name="json">展开的版本 JSON。</param>
+    /// <param name="jarVersionJsonProvider">按需提供版本 JAR 中 version.json 的委托。</param>
+    public McVersion(string instanceName, JObject json, Func<JObject?>? jarVersionJsonProvider) {
         string jsonText = json.ToString(Formatting.None);
         DateTime releaseTime = new(1970, 1, 1, 15, 0, 0); // 未知版本也可能显示为 1970 年
         try {
@@ -119,7 +129,7 @@ public sealed class McVersion {
         }
         bool reliable = true;
         // 获取游戏版本
-        string vanillaName = (GetVanillaName(instanceName, json, jarVersionJson, releaseTime, ref reliable) ?? "Unknown").Replace("_unobfuscated", "").Replace(" Unobfuscated", "");
+        string vanillaName = (GetVanillaName(instanceName, json, jarVersionJsonProvider, releaseTime, ref reliable) ?? "Unknown").Replace("_unobfuscated", "").Replace(" Unobfuscated", "");
         Reliable = reliable;
         VanillaName = vanillaName;
         ReleaseTime = releaseTime;
@@ -151,7 +161,7 @@ public sealed class McVersion {
         }
     }
 
-    private static string? GetVanillaName(string instanceName, JObject json, JObject? jarVersionJson, DateTime releaseTime, ref bool reliable) {
+    private static string? GetVanillaName(string instanceName, JObject json, Func<JObject?>? jarVersionJsonProvider, DateTime releaseTime, ref bool reliable) {
         // 获取发布时间并判断是否为老版本
         if (releaseTime.Year is > 2000 and < 2013) return "Old";
         // 实验性快照
@@ -187,8 +197,8 @@ public sealed class McVersion {
         }
         // 从 jar 项中获取版本号
         if (json["jar"] is JToken jarToken) return jarToken.ToString();
-        // 从 jar 文件的 version.json 中获取版本号
-        if (jarVersionJson?["name"] is JToken jarNameToken && jarNameToken.ToString() is { Length: < 32 } jarName) { // 因为 wiki 说这玩意儿可能是个 hash，虽然我没发现
+        // 从 jar 文件的 version.json 中获取版本号（仅在前面规则均未命中时才打开 jar）
+        if (jarVersionJsonProvider?.Invoke()?["name"] is JToken jarNameToken && jarNameToken.ToString() is { Length: < 32 } jarName) { // 因为 wiki 说这玩意儿可能是个 hash，虽然我没发现
             Logger.Info($"从版本 jar 中的 version.json 获取到版本号：{jarName}");
             return jarName;
         }

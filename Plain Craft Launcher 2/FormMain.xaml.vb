@@ -2988,6 +2988,9 @@ Public Class FormMain
                 Case PageType.InstanceSelect '版本选择
                     If FrmSelectLeft Is Nothing Then FrmSelectLeft = New PageSelectLeft
                     If FrmSelectRight Is Nothing Then FrmSelectRight = New PageSelectRight
+                    If Not String.IsNullOrEmpty(McFolderSelected) AndAlso DirectoryUtils.Exists(McFolderSelected) Then
+                        LoaderFolderRun(McInstanceListLoader, McFolderSelected, LoaderFolderRunType.RunOnUpdated, MaxDepth:=1, ExtraPath:="versions\")
+                    End If
                     PageChangeAnim(FrmSelectLeft, FrmSelectRight)
                 Case PageType.TaskManager '任务管理
                     If FrmSpeedLeft Is Nothing Then FrmSpeedLeft = New PageSpeedLeft

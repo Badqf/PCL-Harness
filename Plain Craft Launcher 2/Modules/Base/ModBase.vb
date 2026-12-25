@@ -526,6 +526,10 @@ Public Module ModBase
     Public Sub DeleteIniKey(FileName As String, Key As String)
         WriteIni(FileName, Key, Nothing)
     End Sub
+    Private Function NormalizeIniPath(FileName As String) As String
+        If Not FileName.Contains(":\") Then FileName = $"{Paths.BaseThenName}{FileName}.ini"
+        Return If(FileName.Contains(":\"), FileName, Paths.Base & FileName)
+    End Function
     ''' <summary>
     ''' 写入 ini 文件，这会更新缓存。
     ''' 若 Value 为 Nothing，则删除该键。
@@ -539,8 +543,9 @@ Public Module ModBase
             If Key.Contains(":") Then Throw New Exception($"尝试写入 ini 文件 {FileName} 的键名中包含了冒号：{Key}")
             Key = Key.ReplaceLineEndings("")
             Value = Value?.ReplaceLineEndings("")
+            Dim NormalizedPath As String = NormalizeIniPath(FileName)
             '获取目前文件
-            Dim Content = IniGetContent(FileName)
+            Dim Content = IniGetContent(NormalizedPath)
             If Content Is Nothing Then Content = New ConcurrentDictionary(Of String, String)
             '更新值
             If Value Is Nothing Then
@@ -550,7 +555,8 @@ Public Module ModBase
                 If Content.TryGetValue(Key, ExistingValue) AndAlso ExistingValue = Value Then Return '无需处理
                 Content(Key) = Value
             End If
-            '写入文件
+            '注册缓存并写入文件
+            IniCache(NormalizedPath) = Content
             Dim FileContent As New StringBuilder
             For Each Pair In Content
                 FileContent.Append(Pair.Key)
@@ -558,12 +564,48 @@ Public Module ModBase
                 FileContent.Append(Pair.Value)
                 FileContent.Append(vbCrLf)
             Next
-            If Not FileName.Contains(":\") Then FileName = $"{Paths.BaseThenName}{FileName}.ini"
-            '处理相对路径
-            FileName = If(FileName.Contains(":\"), FileName, Paths.Base & FileName)
-            FileUtils.Write(FileName, FileContent.ToString)
+            FileUtils.Write(NormalizedPath, FileContent.ToString)
         Catch ex As Exception
             Logger.Error(ex, $"写入文件失败（{FileName} → {Key}:{Value}）", LogBehavior.Toast)
+        End Try
+    End Sub
+    ''' <summary>
+    ''' 批量写入多个键值到同一 ini 文件，仅在有实际变更时写盘一次，并更新缓存。
+    ''' 若某项 Value 为 Nothing，则删除该键。
+    ''' </summary>
+    Public Sub WriteIniBatch(FileName As String, Pairs As IEnumerable(Of KeyValuePair(Of String, String)))
+        If Pairs Is Nothing Then Return
+        Try
+            Dim NormalizedPath As String = NormalizeIniPath(FileName)
+            Dim Content = IniGetContent(NormalizedPath)
+            If Content Is Nothing Then Content = New ConcurrentDictionary(Of String, String)
+            Dim Changed As Boolean = False
+            For Each Pair In Pairs
+                If Pair.Key.Contains(":") Then Throw New Exception($"尝试写入 ini 文件 {FileName} 的键名中包含了冒号：{Pair.Key}")
+                Dim Key As String = Pair.Key.ReplaceLineEndings("")
+                Dim Value As String = Pair.Value?.ReplaceLineEndings("")
+                If Value Is Nothing Then
+                    If Content.Remove(Key) Then Changed = True
+                Else
+                    Dim ExistingValue As String = Nothing
+                    If Not (Content.TryGetValue(Key, ExistingValue) AndAlso ExistingValue = Value) Then
+                        Content(Key) = Value
+                        Changed = True
+                    End If
+                End If
+            Next
+            If Not Changed Then Return
+            IniCache(NormalizedPath) = Content
+            Dim FileContent As New StringBuilder
+            For Each Pair In Content
+                FileContent.Append(Pair.Key)
+                FileContent.Append(":")
+                FileContent.Append(Pair.Value)
+                FileContent.Append(vbCrLf)
+            Next
+            FileUtils.Write(NormalizedPath, FileContent.ToString)
+        Catch ex As Exception
+            Logger.Error(ex, $"批量写入文件失败（{FileName}）", LogBehavior.Toast)
         End Try
     End Sub
 

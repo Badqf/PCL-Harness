@@ -328,7 +328,7 @@ Public Module ModMinecraft
             Get
                 If _Version IsNot Nothing Then Return _Version
                 Try
-                    Dim Result = New McVersion(Name, JsonObject, JsonVersion)
+                    Dim Result = New McVersion(Name, JsonObject, Function() JsonVersion)
                     _Version = Result
                     If Result.VanillaName = "Unknown" Then Info = "PCL 无法识别该版本的 MC 版本号"
                 Catch ex As Exception
@@ -703,20 +703,24 @@ ExitDataLoad:
                 DisplayType = ReadIni(PathVersion & "PCL\Setup.ini", "DisplayType", McInstanceCardType.Auto)
                 '写入缓存
                 If DirectoryUtils.Exists(PathVersion) Then
-                    WriteIni(PathVersion & "PCL\Setup.ini", "State", State)
-                    WriteIni(PathVersion & "PCL\Setup.ini", "Info", Info)
-                    WriteIni(PathVersion & "PCL\Setup.ini", "Logo", Logo)
-                End If
-                If State <> McInstanceState.Error AndAlso Version.Reliable Then
-                    WriteIni(PathVersion & "PCL\Setup.ini", "ReleaseTime", ReleaseTime.ToString("yyyy'-'MM'-'dd HH':'mm"))
-                    WriteIni(PathVersion & "PCL\Setup.ini", "VersionFabric", If(Version.ModLoaders.HasFlagF(ModLoaders.Fabric), Version.ModLoaderVersions(ModLoaders.Fabric), Nothing))
-                    WriteIni(PathVersion & "PCL\Setup.ini", "VersionQuilt", If(Version.ModLoaders.HasFlagF(ModLoaders.Quilt), Version.ModLoaderVersions(ModLoaders.Quilt), Nothing))
-                    WriteIni(PathVersion & "PCL\Setup.ini", "VersionOptiFine", If(Version.OptiFineAsMod, Nothing, Version.OptiFine))
-                    WriteIni(PathVersion & "PCL\Setup.ini", "VersionLiteLoader", Version.ModLoaders.HasFlagF(ModLoaders.LiteLoader))
-                    WriteIni(PathVersion & "PCL\Setup.ini", "VersionForge", If(Version.ModLoaders.HasFlagF(ModLoaders.Forge), Version.ModLoaderVersions(ModLoaders.Forge), Nothing))
-                    WriteIni(PathVersion & "PCL\Setup.ini", "VersionNeoForge", If(Version.ModLoaders.HasFlagF(ModLoaders.NeoForge), Version.ModLoaderVersions(ModLoaders.NeoForge), Nothing))
-                    WriteIni(PathVersion & "PCL\Setup.ini", "VersionVanillaName", Version.VanillaName)
-                    WriteIni(PathVersion & "PCL\Setup.ini", "VersionVanilla", Version.Vanilla.ToString)
+                    Dim SetupPairs As New List(Of KeyValuePair(Of String, String)) From {
+                        New KeyValuePair(Of String, String)("State", CInt(State).ToString()),
+                        New KeyValuePair(Of String, String)("Info", Info),
+                        New KeyValuePair(Of String, String)("Logo", Logo)
+                    }
+                    If State <> McInstanceState.Error AndAlso Version.VanillaName <> "Unknown" Then
+                        SetupPairs.Add(New KeyValuePair(Of String, String)("ReleaseTime", ReleaseTime.ToString("yyyy'-'MM'-'dd HH':'mm")))
+                        SetupPairs.Add(New KeyValuePair(Of String, String)("VersionFabric", If(Version.ModLoaders.HasFlagF(ModLoaders.Fabric), Version.ModLoaderVersions(ModLoaders.Fabric), Nothing)))
+                        SetupPairs.Add(New KeyValuePair(Of String, String)("VersionQuilt", If(Version.ModLoaders.HasFlagF(ModLoaders.Quilt), Version.ModLoaderVersions(ModLoaders.Quilt), Nothing)))
+                        SetupPairs.Add(New KeyValuePair(Of String, String)("VersionOptiFine", If(Version.OptiFineAsMod, Nothing, Version.OptiFine)))
+                        SetupPairs.Add(New KeyValuePair(Of String, String)("VersionLiteLoader", Version.ModLoaders.HasFlagF(ModLoaders.LiteLoader).ToString()))
+                        SetupPairs.Add(New KeyValuePair(Of String, String)("VersionForge", If(Version.ModLoaders.HasFlagF(ModLoaders.Forge), Version.ModLoaderVersions(ModLoaders.Forge), Nothing)))
+                        SetupPairs.Add(New KeyValuePair(Of String, String)("VersionNeoForge", If(Version.ModLoaders.HasFlagF(ModLoaders.NeoForge), Version.ModLoaderVersions(ModLoaders.NeoForge), Nothing)))
+                        SetupPairs.Add(New KeyValuePair(Of String, String)("VersionVanillaName", Version.VanillaName))
+                        SetupPairs.Add(New KeyValuePair(Of String, String)("VersionVanilla", Version.Vanilla.ToString()))
+                        SetupPairs.Add(New KeyValuePair(Of String, String)("VersionReliable", Version.Reliable.ToString()))
+                    End If
+                    WriteIniBatch(PathVersion & "PCL\Setup.ini", SetupPairs)
                 End If
             Catch ex As Exception
                 Info = ex.GetDisplay(False)
@@ -751,6 +755,7 @@ ExitDataLoad:
         ''' 例如 “快照 16w01a”、“原版 1.12.2, Forge 1.2.3”、“愚人节版本 2.0”。
         ''' </summary>
         Public Function VersionDisplayName() As String
+            If State = McInstanceState.Error Then Return Me.Info '已有错误信息，不要触发 Version 解析覆盖错误原因
             'Mod Loader 信息
             Dim ModLoaderInfo As String = ""
             If Version.ModLoaders.HasFlagF(ModLoaders.Forge) Then ModLoaderInfo += ", Forge" & If(Version.ModLoaderVersions(ModLoaders.Forge) = "未知版本", "", " " & Version.ModLoaderVersions(ModLoaders.Forge))
@@ -976,8 +981,10 @@ ExitDataLoad:
             End If
             '不可用
             If Not FolderList.Any() Then
-                WriteIni(PathMc & "PCL.ini", "InstanceCache", "") '清空缓存
-                WriteIni(PathMc & "PCL.ini", "InstanceCacheVer", "")
+                WriteIniBatch(PathMc & "PCL.ini", {
+                    New KeyValuePair(Of String, String)("InstanceCache", ""), '清空缓存
+                    New KeyValuePair(Of String, String)("InstanceCacheVer", "")
+                })
                 GoTo OnLoaded
             End If
             '有可用版本
@@ -1005,22 +1012,26 @@ ExitDataLoad:
                 Dim CanIncrementalLoad As Boolean = Not McInstanceListForceRefresh AndAlso HasCachedInstanceCache AndAlso Not IsInstanceCacheFingerprintValid AndAlso IsInstanceCacheVerValid AndAlso Not HasPclIgnore
                 If CanIncrementalLoad Then
                     '文件夹列表变化时复用缓存实例，仅重新加载新增版本
-                    CachedInstances = FlattenInstanceCache(PathMc, InitMcInstanceListWithCache(PathMc))
+                    CachedInstances = FlattenInstanceCache(PathMc, InitMcInstanceListWithCache(PathMc, SkipMissingFolders:=True))
                 End If
                 If CachedInstances IsNot Nothing Then
                     Dim ReusedCount As Integer = 0
                     Dim LoadedCount As Integer = 0
                     McInstanceList = InitMcInstanceListWithoutCache(PathMc, CachedInstances, ReusedCount, LoadedCount)
                     Logger.Info($"版本列表增量加载：复用 {ReusedCount} 个版本，新加载 {LoadedCount} 个版本")
-                    WriteIni(PathMc & "PCL.ini", "InstanceCache", FolderListCheck)
-                    WriteIni(PathMc & "PCL.ini", "InstanceCacheVer", Versions.McInstanceCacheVersion)
+                    WriteIniBatch(PathMc & "PCL.ini", {
+                        New KeyValuePair(Of String, String)("InstanceCache", FolderListCheck.ToString()),
+                        New KeyValuePair(Of String, String)("InstanceCacheVer", Versions.McInstanceCacheVersion.ToString())
+                    })
                 Else
                     '文件夹列表不符
                     McInstanceListForceRefresh = False
                     Logger.Info("文件夹列表变更，重载所有版本")
                     McInstanceList = InitMcInstanceListWithoutCache(PathMc)
-                    WriteIni(PathMc & "PCL.ini", "InstanceCache", FolderListCheck)
-                    WriteIni(PathMc & "PCL.ini", "InstanceCacheVer", Versions.McInstanceCacheVersion)
+                    WriteIniBatch(PathMc & "PCL.ini", {
+                        New KeyValuePair(Of String, String)("InstanceCache", FolderListCheck.ToString()),
+                        New KeyValuePair(Of String, String)("InstanceCacheVer", Versions.McInstanceCacheVersion.ToString())
+                    })
                 End If
             End If
             IsFirstMcInstanceListLoad = False
@@ -1055,8 +1066,10 @@ OnLoaded:
             If Settings.Get(Of Boolean)("SystemDebugDelay") Then Thread.Sleep(RandomInteger(200, 3000))
         Catch ex As Exception
             If Loader.IsCanceled OrElse ex.IsCanceled Then Return '#5617
-            WriteIni(PathMc & "PCL.ini", "InstanceCache", "") '要求下次重新加载
-            WriteIni(PathMc & "PCL.ini", "InstanceCacheVer", "")
+            WriteIniBatch(PathMc & "PCL.ini", {
+                New KeyValuePair(Of String, String)("InstanceCache", ""), '要求下次重新加载
+                New KeyValuePair(Of String, String)("InstanceCacheVer", "")
+            })
             Logger.Error(ex, "加载 .minecraft 版本列表失败")
         End Try
     End Sub
@@ -1084,7 +1097,7 @@ OnLoaded:
     End Function
 
     '获取版本列表
-    Private Function InitMcInstanceListWithCache(Folder As String) As Dictionary(Of McInstanceCardType, List(Of McInstance))
+    Private Function InitMcInstanceListWithCache(Folder As String, Optional SkipMissingFolders As Boolean = False) As Dictionary(Of McInstanceCardType, List(Of McInstance))
         Dim Results As New Dictionary(Of McInstanceCardType, List(Of McInstance))
         Try
             Dim CardCount As Integer = ReadIni(Folder & "PCL.ini", "CardCount", -1)
@@ -1097,6 +1110,7 @@ OnLoaded:
                 For Each VersionName As String In ReadIni(Folder & "PCL.ini", "CardValue" & (i + 1), ":").Split(":")
                     If VersionName = "" Then Continue For
                     Dim FolderVersions As String = $"{Folder}versions\{VersionName}\"
+                    If SkipMissingFolders AndAlso Not DirectoryUtils.Exists(FolderVersions) Then Continue For
                     If FileUtils.Exists(FolderVersions & ".pclignore") Then
                         If IsFirstMcInstanceListLoad Then
                             Logger.Info($"清理残留的忽略项目：{FolderVersions}") '#2781
@@ -1135,38 +1149,46 @@ OnLoaded:
                                 Instance.Config.Save()
                             End If
                         End If
-                        Dim CachedVanillaName = ReadIni(Instance.PathVersion & "PCL\Setup.ini", "VersionVanillaName", "Unknown")
-                        If Instance.State <> McInstance.McInstanceState.Error AndAlso (Manifest IsNot Nothing OrElse CachedVanillaName <> "Unknown") Then
-                            Dim Version As McVersion
-                            If Manifest IsNot Nothing Then
-                                '从 manifest 中读取版本信息
-                                Version = New McVersion(Manifest.Components) With {
-                                    .OptiFineAsMod = Manifest.ManagedFiles.Any(Function(File) File.Component = "OptiFine")}
+                        Dim WasCachedError As Boolean = (Instance.State = McInstance.McInstanceState.Error)
+                        If Not WasCachedError Then
+                            Dim CachedVanillaName = ReadIni(Instance.PathVersion & "PCL\Setup.ini", "VersionVanillaName", "Unknown")
+                            If Manifest IsNot Nothing OrElse CachedVanillaName <> "Unknown" Then
+                                Dim Version As McVersion
+                                If Manifest IsNot Nothing Then
+                                    '从 manifest 中读取版本信息
+                                    Version = New McVersion(Manifest.Components) With {
+                                        .OptiFineAsMod = Manifest.ManagedFiles.Any(Function(File) File.Component = "OptiFine")}
+                                Else
+                                    '从 Setup.ini 中读取版本信息
+                                    Dim ReadCachedInfo =
+                                    Function(Key As String) As String
+                                        Dim Value = ReadIni(Instance.PathVersion & "PCL\Setup.ini", Key, Nothing)
+                                        Return If(Value = "", Nothing, Value) '对老版本 Setup.ini 的空值兼容
+                                    End Function
+                                    Dim CachedReliable As Boolean = Not ReadIni(Instance.PathVersion & "PCL\Setup.ini", "VersionReliable", "True").Equals("False", StringComparison.OrdinalIgnoreCase)
+                                    Version = New McVersion(CachedVanillaName, CachedReliable) With {.OptiFine = ReadCachedInfo("VersionOptiFine")}
+                                    For Each Loader In {ModLoaders.Fabric, ModLoaders.Forge, ModLoaders.NeoForge, ModLoaders.Quilt}
+                                        Dim CachedVersion = ReadCachedInfo($"Version{Loader}")
+                                        If CachedVersion IsNot Nothing Then Version.ModLoaderVersions(Loader) = CachedVersion
+                                    Next
+                                    If ReadIni(Instance.PathVersion & "PCL\Setup.ini", "VersionLiteLoader", False) Then Version.ModLoaderVersions(ModLoaders.LiteLoader) = "未知版本"
+                                End If
+                                Version.ReleaseTime = ReadIni(Instance.PathVersion & "PCL\Setup.ini", "ReleaseTime", New Date(1970, 1, 1, 15, 0, 0))
+                                Version.IsFool = Version.IsFool OrElse Instance.State = McInstance.McInstanceState.Fool
+                                Version.IsSnapshot = Version.IsSnapshot OrElse Instance.State = McInstance.McInstanceState.Snapshot OrElse Instance.Name.ContainsIgnoreCase("combat")
+                                Instance.Version = Version
+                                If Manifest IsNot Nothing Then Instance.RefreshInfo()
                             Else
-                                '从 Setup.ini 中读取版本信息
-                                Dim ReadCachedInfo =
-                                Function(Key As String) As String
-                                    Dim Value = ReadIni(Instance.PathVersion & "PCL\Setup.ini", Key, Nothing)
-                                    Return If(Value = "", Nothing, Value) '对老版本 Setup.ini 的空值兼容
-                                End Function
-                                Version = New McVersion(CachedVanillaName) With {.OptiFine = ReadCachedInfo("VersionOptiFine")}
-                                For Each Loader In {ModLoaders.Fabric, ModLoaders.Forge, ModLoaders.NeoForge, ModLoaders.Quilt}
-                                    Dim CachedVersion = ReadCachedInfo($"Version{Loader}")
-                                    If CachedVersion IsNot Nothing Then Version.ModLoaderVersions(Loader) = CachedVersion
-                                Next
-                                If ReadIni(Instance.PathVersion & "PCL\Setup.ini", "VersionLiteLoader", False) Then Version.ModLoaderVersions(ModLoaders.LiteLoader) = "未知版本"
+                                Instance.Load()
+                                If Instance.State = McInstance.McInstanceState.Error Then
+                                    Logger.Info($"版本 {Instance.Name} 变为错误状态，触发重载分类：{Instance.Info}")
+                                    Return Nothing
+                                End If
                             End If
-                            Version.ReleaseTime = ReadIni(Instance.PathVersion & "PCL\Setup.ini", "ReleaseTime", New Date(1970, 1, 1, 15, 0, 0))
-                            Version.IsFool = Version.IsFool OrElse Instance.State = McInstance.McInstanceState.Fool
-                            Version.IsSnapshot = Version.IsSnapshot OrElse Instance.State = McInstance.McInstanceState.Snapshot OrElse Instance.Name.ContainsIgnoreCase("combat")
-                            Instance.Version = Version
-                            If Manifest IsNot Nothing Then Instance.RefreshInfo()
-                        Else
-                            Instance.Load()
                         End If
 
                         '重新检查错误版本
-                        If Instance.State = McInstance.McInstanceState.Error Then
+                        If WasCachedError Then
                             '重新尝试获取版本信息
                             Dim OldDesc As String = Instance.Info
                             Instance.State = McInstance.McInstanceState.Original
@@ -1387,15 +1409,18 @@ OnLoaded:
 
 #End Region
 #Region "保存卡片缓存"
-        WriteIni(Folder & "PCL.ini", "CardCount", Results.Count)
+        Dim CardPairs As New List(Of KeyValuePair(Of String, String)) From {
+            New KeyValuePair(Of String, String)("CardCount", Results.Count.ToString())
+        }
         For i = 0 To Results.Count - 1
-            WriteIni(Folder & "PCL.ini", "CardKey" & (i + 1), Results.Keys(i))
+            CardPairs.Add(New KeyValuePair(Of String, String)("CardKey" & (i + 1), CInt(Results.Keys(i)).ToString()))
             Dim Value As String = ""
             For Each Instance As McInstance In Results.Values(i)
                 Value += Instance.Name & ":"
             Next
-            WriteIni(Folder & "PCL.ini", "CardValue" & (i + 1), Value)
+            CardPairs.Add(New KeyValuePair(Of String, String)("CardValue" & (i + 1), Value))
         Next
+        WriteIniBatch(Folder & "PCL.ini", CardPairs)
 #End Region
 
         Return Results
