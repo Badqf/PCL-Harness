@@ -27,6 +27,12 @@ Public Class FormMain
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
+            If LastVersion < 503 Then 'PCL Harness 3.13.4
+                FeatureCount += 3
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 版本列表加载提速：版本文件夹未变时直接复用缓存，新增版本时只加载新增部分并复用已有版本，不再每次重读全部版本。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 版本缓存现在会校验结构、重复、路径和卡片数量，异常时回退全量重扫；带 .pclignore 的目录不再走缓存捷径，缓存中也保留卡片分类与 Quilt 加载器版本。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 自动更新只认官方 Release 的版本号与 SHA-256，校验版本号、下载地址和文件哈希，覆盖前再复核，失败保留旧版本；自删除改用 PowerShell 编码命令，不再拼接 cmd.exe 命令。"))
+            End If
             If LastVersion < 502 Then 'PCL Harness 3.13.3
                 FeatureCount += 2
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 首次启动结果页「放弃迁移并重启」的待清理标记已移出会被清空的目录，并改用带令牌的状态机；重启失败或等待旧进程超时均可撤销请求，无法撤销时会明确提示需要手动删除的标记路径。"))
