@@ -27,6 +27,13 @@ Public Class FormMain
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
+            If LastVersion < 505 Then 'PCL Harness 3.13.6
+                FeatureCount += 4
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 社区资源列表（Mod、整合包、资源包、光影、数据包）加载提速：官方与镜像源自动对冲竞速并记住较快线路，默认首页支持本地缓存秒开与切页预加载。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 双源搜索不再干等较慢来源，优先展示先返回的列表并在后台补充另一来源；已向下滚动或悬停浏览时不跳屏，通过顶部提示条与左下角提示通知手动合并。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 社区资源图标改用轻量连接池、并发去重、内存缓存与缩略图竞速加载，并增加首屏预取与滚动提前加载，图片展示更快且切页不闪烁。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 更新程序文件详细属性中的文件版本、产品版本与版权信息，使其与当前版本一致。"))
+            End If
             If LastVersion < 504 Then 'PCL Harness 3.13.5
                 FeatureCount += 3
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 版本列表加载大幅提速：非标准版本也能稳定命中缓存、不再重复读取大体积版本包；仅在必要时才读取版本压缩包，并合并版本配置写入与切页预加载，冷加载与热加载耗时均显著降低。"))
