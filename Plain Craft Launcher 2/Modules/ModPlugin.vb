@@ -520,7 +520,7 @@ Public Module ModPlugin
         Public [Error] As String = ""
         Public Instance As Object
         Public Host As PluginHost
-        ''' <summary>插件声明的权限（net / files / args / ui / process）。空表示只按默认权限运行。</summary>
+        ''' <summary>插件声明的权限（net / files / args / ui / process）。空表示没有任何权限（fail-closed）。</summary>
         Public ReadOnly Permissions As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
         ''' <summary>插件声明的依赖（其它插件的 id）。</summary>
         Public ReadOnly Dependencies As New List(Of String)
@@ -2780,7 +2780,7 @@ Public Module ModPlugin
         End Try
     End Function
 
-    ''' <summary>检查网址是否在插件的 net 白名单里（未声明 hosts 时按全部允许处理）。</summary>
+    ''' <summary>检查网址是否在插件的 net 白名单里（旧式无 Detail 的清单保持兼容放行；有 Detail 时未列 hosts 且非 NetAny 一律拒绝）。</summary>
     Public Sub EnsureHostAllowed(Info As PluginInfo, Url As String)
         If Info Is Nothing OrElse Not Info.Detail.HasDetail Then Return
         If Info.Detail.Hosts.Count = 0 AndAlso Not Info.Detail.NetAny Then
@@ -7525,12 +7525,11 @@ Public Class PluginHost
         ModMain.Hint(If(Text, ""), Type, True)
     End Sub
 
-    ''' <summary>检查权限。未在 plugin.json 声明 permissions 的旧插件默认放行，保持兼容。</summary>
+    ''' <summary>检查是否声明了指定权限；未声明任何 permissions 时返回 False（fail-closed）。</summary>
     Public Function HasPermission(Name As String) As Boolean
         Return Info.HasPermission(Name)
     End Function
 
-    ''' <summary>读写任意路径需要 files 权限；未声明时只允许访问插件自己的 data 目录与当前版本目录。</summary>
     ''' <summary>3.10.14：路径是否在选中实例目录内（按目录边界比较，避免 versions\1.20 放行 versions\1.20.1）。</summary>
     Private Function IsInsideInstanceFolder(FullPath As String) As Boolean
         Try
@@ -7543,6 +7542,7 @@ Public Class PluginHost
         End Try
     End Function
 
+    ''' <summary>检查插件能否访问指定路径：无 files 时仅允许自身 data 目录（及选中实例目录的只读/按 instance.write 写）；有 files 时按 Detail 读写清单或 instance.write 判定，越界与目录前缀一律拒绝；旧式未写 Detail 的 files 清单保持兼容。</summary>
     Private Sub CheckFileAccess(Path As String, Optional ForWrite As Boolean = False)
         If Info.HasPermission("files") Then
             If Not Info.Detail.HasDetail Then Return
