@@ -212,6 +212,84 @@ namespace PclPluginSecurityTests
             }
         }
     }
+
+    public static class TrustConcurrencyRunner
+    {
+        public static string[] Run(
+            object[] infos,
+            System.Reflection.MethodInfo mTrustPlugin,
+            System.Reflection.MethodInfo mIsTrusted,
+            System.Reflection.MethodInfo mRevokeTrust,
+            System.Reflection.MethodInfo mSetPromptSkipped,
+            System.Reflection.MethodInfo mIsPromptSkipped,
+            System.Reflection.MethodInfo mApproveHost,
+            System.Reflection.MethodInfo mIsHostApproved,
+            System.Reflection.MethodInfo mListApprovedHosts,
+            System.Reflection.MethodInfo mRevokeHosts,
+            System.Reflection.MethodInfo mForgetTrustById,
+            int threadCount,
+            int iterations)
+        {
+            List<string> errors = new List<string>();
+            object errLock = new object();
+            Thread[] threads = new Thread[threadCount];
+            for (int t = 0; t < threadCount; t++)
+            {
+                int workerId = t;
+                threads[t] = new Thread(new ThreadStart(delegate
+                {
+                    try
+                    {
+                        for (int i = 0; i < iterations; i++)
+                        {
+                            object info = infos[(workerId + i) % infos.Length];
+                            string host = "h" + ((workerId + i) % 5).ToString() + ".example.test";
+                            string id = "conc" + ((workerId + i) % infos.Length).ToString();
+                            switch ((workerId + i) % 10)
+                            {
+                                case 0: mTrustPlugin.Invoke(null, new object[] { info }); break;
+                                case 1: mIsTrusted.Invoke(null, new object[] { info }); break;
+                                case 2: mRevokeTrust.Invoke(null, new object[] { info }); break;
+                                case 3: mSetPromptSkipped.Invoke(null, new object[] { info, (i % 2 == 0) }); break;
+                                case 4: mIsPromptSkipped.Invoke(null, new object[] { info }); break;
+                                case 5: mApproveHost.Invoke(null, new object[] { info, host }); break;
+                                case 6: mIsHostApproved.Invoke(null, new object[] { info, host }); break;
+                                case 7: mListApprovedHosts.Invoke(null, new object[] { id }); break;
+                                case 8: mRevokeHosts.Invoke(null, new object[] { id }); break;
+                                case 9: mForgetTrustById.Invoke(null, new object[] { id }); break;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Exception root = ex;
+                        while (root is System.Reflection.TargetInvocationException && root.InnerException != null)
+                        {
+                            root = root.InnerException;
+                        }
+                        lock (errLock)
+                        {
+                            errors.Add("worker " + workerId.ToString() + ": " + root.GetType().FullName + ": " + root.Message);
+                        }
+                    }
+                }));
+                threads[t].IsBackground = true;
+            }
+            for (int t = 0; t < threadCount; t++) { threads[t].Start(); }
+            for (int t = 0; t < threadCount; t++) { threads[t].Join(30000); }
+            for (int t = 0; t < threadCount; t++)
+            {
+                if (threads[t].IsAlive)
+                {
+                    lock (errLock)
+                    {
+                        errors.Add("worker " + t.ToString() + ": timed out");
+                    }
+                }
+            }
+            return errors.ToArray();
+        }
+    }
 }
 '@
 
@@ -431,6 +509,20 @@ try {
     $mHostHasPerm = Get-MethodByName $hostT 'HasPermission' 1 $flagsInstance
     $mFileAccess = Get-MethodByName $hostT 'CheckFileAccess' 2 $flagsInstance
     $mOpenHttp = Get-MethodByName $hostT 'OpenHttpWithFinalUrl' 8 $flagsInstance
+    $fTrustOverride = $mod.GetField('TrustFilePathOverride', $flagsStatic)
+    if ($null -eq $fTrustOverride) { throw 'production field not found: PCL.ModPlugin.TrustFilePathOverride' }
+    $mLoadTrustState = Get-MethodByName $mod 'LoadTrustState' 0 $flagsStatic
+    $mSaveTrustState = Get-MethodByName $mod 'SaveTrustState' 0 $flagsStatic
+    $mIsTrusted = Get-MethodByName $mod 'IsTrusted' 1 $flagsStatic
+    $mTrustPlugin = Get-MethodByName $mod 'TrustPlugin' 1 $flagsStatic
+    $mRevokeTrust = Get-MethodByName $mod 'RevokeTrust' 1 $flagsStatic
+    $mForgetTrustById = Get-MethodByName $mod 'ForgetTrustById' 1 $flagsStatic
+    $mIsPromptSkipped = Get-MethodByName $mod 'IsPromptSkipped' 1 $flagsStatic
+    $mSetPromptSkipped = Get-MethodByName $mod 'SetPromptSkipped' 2 $flagsStatic
+    $mIsHostApproved = Get-MethodByName $mod 'IsHostApproved' 2 $flagsStatic
+    $mApproveHost = Get-MethodByName $mod 'ApproveHost' 2 $flagsStatic
+    $mRevokeHosts = Get-MethodByName $mod 'RevokeHosts' 1 $flagsStatic
+    $mListApprovedHosts = Get-MethodByName $mod 'ListApprovedHosts' 1 $flagsStatic
 
     # Bypass any system proxy for this test process only; the redirect server is loopback only.
     [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
@@ -528,9 +620,10 @@ try {
         Assert-False (Get-PathMatchResult 'config\' ($base + 'config2\x.txt')) 'config\ must not match base\config2\x.txt'
         Assert-True (Get-PathMatchResult 'versions\1.20' ($base + 'versions\1.20\x')) 'versions\1.20 matches base\versions\1.20\x'
         Assert-False (Get-PathMatchResult 'versions\1.20' ($base + 'versions\1.20.1\x')) 'versions\1.20 must not match base\versions\1.20.1\x'
-        # .NET Framework GetFullPath throws on '*' in a relative pattern; PathMatches catches it and returns False (fail-closed), so both relative wildcard rows expect False.
-        Assert-False (Get-PathMatchResult 'mods\*.jar' ($base + 'mods\a.jar')) 'mods\*.jar must not match base\mods\a.jar (relative wildcard is fail-closed)'
+        # S-06: '*' is supported as a single-segment wildcard and never crosses directory separators.
+        Assert-True (Get-PathMatchResult 'mods\*.jar' ($base + 'mods\a.jar')) 'mods\*.jar matches base\mods\a.jar'
         Assert-False (Get-PathMatchResult 'mods\*.jar' ($base + 'mods\a.zip')) 'mods\*.jar must not match base\mods\a.zip'
+        Assert-False (Get-PathMatchResult 'mods\*.jar' ($base + 'mods\sub\a.jar')) 'mods\*.jar must not match nested base\mods\sub\a.jar'
         Assert-True (Get-PathMatchResult 'mods\..\secret\file.txt' ($base + 'secret\file.txt')) 'mods\..\secret\file.txt is normalized before matching'
         Assert-False (Get-PathMatchResult '' ($base + 'mods\a.jar')) 'empty pattern must not match'
         Assert-False (Get-PathMatchResult '' 'C:\Temp\Allowed\a.txt') 'empty pattern must not match an absolute path'
@@ -540,6 +633,22 @@ try {
     Check 'D+: PathMatches golden for absolute patterns' {
         Assert-True (Get-PathMatchResult 'C:\Temp\Allowed\' 'c:\temp\allowed\a.txt') 'absolute pattern matches a different casing'
         Assert-False (Get-PathMatchResult 'C:\Temp\Allowed\' 'C:\Temp\Allowed2\a.txt') 'absolute pattern respects the directory boundary'
+    }
+
+    Check 'D2: PathMatches wildcard hardening (no VB Like metacharacters)' {
+        Assert-True (Get-PathMatchResult 'C:\Temp\[a-z]\*.jar' 'C:\Temp\[a-z]\x.jar') 'brackets are matched literally'
+        Assert-False (Get-PathMatchResult 'C:\Temp\[a-z]\*.jar' 'C:\Temp\b\x.jar') 'brackets must not act as character class'
+        Assert-True (Get-PathMatchResult 'C:\Temp\[1.20\*.jar' 'C:\Temp\[1.20\x.jar') 'unmatched bracket must not throw'
+        Assert-True (Get-PathMatchResult 'C:\Temp\dir#\*.jar' 'C:\Temp\dir#\x.jar') 'hash is matched literally'
+        Assert-False (Get-PathMatchResult 'C:\Temp\dir#\*.jar' 'C:\Temp\dir5\x.jar') 'hash must not act as digit wildcard'
+        Assert-False (Get-PathMatchResult 'mods\?.jar' ($base + 'mods\a.jar')) 'question mark wildcard is rejected fail-closed'
+        Assert-False (Get-PathMatchResult 'mods\*\..\secret.txt' ($base + 'mods\secret.txt')) 'traversal after wildcard is rejected'
+        Assert-True (Get-PathMatchResult 'C:\Temp\a\..\Allowed\*.jar' 'C:\Temp\Allowed\x.jar') 'absolute prefix with .. is normalized before matching'
+        Assert-True (Get-PathMatchResult 'versions\1.20.*\' ($base + 'versions\1.20.1\config\a.txt')) 'trailing slash wildcard matches inside directory'
+        Assert-False (Get-PathMatchResult 'versions\1.20.*\' ($base + 'versions\1.20.1')) 'trailing slash wildcard requires descendant path'
+        Assert-False (Get-PathMatchResult 'versions\1.20.*\' ($base + 'versions\1.21\a.txt')) 'trailing slash wildcard respects prefix'
+        Assert-False (Get-PathMatchResult 'C:\Temp\Allowed\*.jar' 'C:\Temp\Allowed\sub\a.jar') 'absolute single-segment wildcard must not cross separator'
+        Assert-False (Get-PathMatchResult 'C:foo\*.jar' 'C:\foo\a.jar') 'drive-relative pattern is rejected'
     }
 
     Check 'E1: EnsureHostAllowed allows listed hosts' {
@@ -673,6 +782,88 @@ try {
         Assert-Throws -ExpectedType ([System.IO.IOException]) -Message 'redirect loop beyond 5 hops must throw IOException' -Action {
             $r = $mOpenHttp.Invoke($phR, $callArgs)
             if ($null -ne $r) { $r.Dispose() }
+        }
+    }
+
+    Check 'I1: Trust state and TrustedHosts persistence round-trip and folder isolation' {
+        $trustPath = Join-Path $root 'trust.json'
+        $fTrustOverride.SetValue($null, [string]$trustPath)
+        try {
+            $null = $mLoadTrustState.Invoke($null, @())
+            $pA = New-TestInfo -Id 'demo' -Name 'DemoA' -Folder (Join-Path $root 'pA') -Permissions @('net', 'net.dynamic') -HasDetail $true -NetAny $false -Hosts @('base.test')
+            $pB = New-TestInfo -Id 'demo' -Name 'DemoB' -Folder (Join-Path $root 'pB') -Permissions @('net', 'net.dynamic') -HasDetail $true -NetAny $false -Hosts @('base.test')
+            $pHostOnly = New-TestInfo -Id 'hostonly' -Name 'HostOnly' -Folder (Join-Path $root 'pH') -Permissions @('net', 'net.dynamic') -HasDetail $true -NetAny $false
+
+            $null = $mTrustPlugin.Invoke($null, [object[]]@($pA))
+            $null = $mSetPromptSkipped.Invoke($null, [object[]]@($pA, [bool]$true))
+            $null = $mApproveHost.Invoke($null, [object[]]@($pA, [string]'api.example.com'))
+            $null = $mApproveHost.Invoke($null, [object[]]@($pHostOnly, [string]'cdn.test'))
+
+            Assert-True ($mIsTrusted.Invoke($null, [object[]]@($pA))) 'pA is trusted'
+            Assert-False ($mIsTrusted.Invoke($null, [object[]]@($pB))) 'pB with same id in different folder is not trusted'
+            Assert-True ($mIsPromptSkipped.Invoke($null, [object[]]@($pA))) 'pA skipPrompt is true'
+            Assert-True ($mIsHostApproved.Invoke($null, [object[]]@($pA, [string]'api.example.com'))) 'pA host approved before reload'
+            Assert-False ($mIsHostApproved.Invoke($null, [object[]]@($pB, [string]'api.example.com'))) 'pB host not approved before reload'
+            Assert-True ($mIsHostApproved.Invoke($null, [object[]]@($pHostOnly, [string]'cdn.test'))) 'pHostOnly host approved before reload'
+
+            $listedBefore = $mListApprovedHosts.Invoke($null, [object[]]@([string]'demo'))
+            Assert-True (($listedBefore -contains 'api.example.com')) 'ListApprovedHosts contains api.example.com before reload'
+            Assert-True (Test-Path -LiteralPath $trustPath -PathType Leaf) 'trust.json was written'
+            $null = [Newtonsoft.Json.Linq.JObject]::Parse([System.IO.File]::ReadAllText($trustPath, [System.Text.Encoding]::UTF8))
+
+            # Reload from disk to verify persistence across restarts.
+            $null = $mLoadTrustState.Invoke($null, @())
+            Assert-True ($mIsTrusted.Invoke($null, [object[]]@($pA))) 'pA stays trusted after reload'
+            Assert-False ($mIsTrusted.Invoke($null, [object[]]@($pB))) 'pB stays untrusted after reload'
+            Assert-True ($mIsPromptSkipped.Invoke($null, [object[]]@($pA))) 'pA skipPrompt persists after reload'
+            Assert-True ($mIsHostApproved.Invoke($null, [object[]]@($pA, [string]'api.example.com'))) 'pA host approval persists after reload'
+            Assert-False ($mIsHostApproved.Invoke($null, [object[]]@($pB, [string]'api.example.com'))) 'pB stays unapproved after reload'
+            Assert-True ($mIsHostApproved.Invoke($null, [object[]]@($pHostOnly, [string]'cdn.test'))) 'host-only approval persists after reload'
+
+            $listedAfter = $mListApprovedHosts.Invoke($null, [object[]]@([string]'demo'))
+            Assert-True (($listedAfter -contains 'api.example.com')) 'ListApprovedHosts contains api.example.com after reload'
+
+            $null = $mRevokeHosts.Invoke($null, [object[]]@([string]'demo'))
+            $null = $mLoadTrustState.Invoke($null, @())
+            Assert-False ($mIsHostApproved.Invoke($null, [object[]]@($pA, [string]'api.example.com'))) 'pA host removed after RevokeHosts and reload'
+            $listedRevoked = $mListApprovedHosts.Invoke($null, [object[]]@([string]'demo'))
+            Assert-Equal 0 ([int]$listedRevoked.Count) 'ListApprovedHosts empty after RevokeHosts and reload'
+        } finally {
+            $fTrustOverride.SetValue($null, $null)
+        }
+    }
+
+    Check 'I2: Trust state concurrent reads, writes and saves are thread-safe' {
+        $concPath = Join-Path $root 'trust-concurrent.json'
+        $fTrustOverride.SetValue($null, [string]$concPath)
+        try {
+            $null = $mLoadTrustState.Invoke($null, @())
+            $infos = [object[]]@(
+                (New-TestInfo -Id 'conc0' -Name 'Conc0' -Folder (Join-Path $root 'c0') -Permissions @('net', 'net.dynamic') -HasDetail $true -NetAny $false -Hosts @('a.test')),
+                (New-TestInfo -Id 'conc1' -Name 'Conc1' -Folder (Join-Path $root 'c1') -Permissions @('net', 'net.dynamic') -HasDetail $true -NetAny $false -Hosts @('b.test')),
+                (New-TestInfo -Id 'conc2' -Name 'Conc2' -Folder (Join-Path $root 'c2') -Permissions @('net', 'net.dynamic') -HasDetail $true -NetAny $false -Hosts @('c.test'))
+            )
+            $errs = [PclPluginSecurityTests.TrustConcurrencyRunner]::Run(
+                $infos,
+                $mTrustPlugin,
+                $mIsTrusted,
+                $mRevokeTrust,
+                $mSetPromptSkipped,
+                $mIsPromptSkipped,
+                $mApproveHost,
+                $mIsHostApproved,
+                $mListApprovedHosts,
+                $mRevokeHosts,
+                $mForgetTrustById,
+                6,
+                80)
+            if ($null -ne $errs -and $errs.Length -gt 0) {
+                throw ('Concurrency errors: ' + ($errs -join ' | '))
+            }
+            Assert-True (Test-Path -LiteralPath $concPath -PathType Leaf) 'concurrent trust.json was written'
+            $null = [Newtonsoft.Json.Linq.JObject]::Parse([System.IO.File]::ReadAllText($concPath, [System.Text.Encoding]::UTF8))
+        } finally {
+            $fTrustOverride.SetValue($null, $null)
         }
     }
 

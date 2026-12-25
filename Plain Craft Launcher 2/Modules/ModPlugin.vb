@@ -29,20 +29,36 @@ Public Module ModPlugin
     Private ReadOnly Property PathTrashRoot As String = Path.Combine(PathPluginRoot, ".trash")
     Private ReadOnly Property PathPublishersFile As String = Path.Combine(PathPluginRoot, "publishers.json")
 
+    ''' <summary>统一保护 TrustedIds / TrustedHosts / SkipPromptIds 与 trust.json 读写的锁。</summary>
+    Private ReadOnly TrustLock As New Object
+
+    ''' <summary>仅供测试覆盖 trust.json 路径，生产环境为 Nothing。</summary>
+    Friend TrustFilePathOverride As String = Nothing
+
+    Private Function GetTrustFilePath() As String
+        Return If(String.IsNullOrEmpty(TrustFilePathOverride), PathTrustFile, TrustFilePathOverride)
+    End Function
+
+    Private Function IsTrustKeyForId(Key As String, Id As String) As Boolean
+        If String.IsNullOrEmpty(Key) OrElse String.IsNullOrEmpty(Id) Then Return False
+        Return String.Equals(Key, Id, StringComparison.OrdinalIgnoreCase) OrElse
+               Key.StartsWith(Id & "|", StringComparison.OrdinalIgnoreCase)
+    End Function
+
     ''' <summary>
-    ''' 已确认过权限的插件：id → 权限指纹（权限变了要重新确认）。
+    ''' 已确认过权限的插件：id|文件夹名 → 权限指纹（权限变了要重新确认）。
     ''' 注意：这是权限集合的规范化字符串，**不是**密码学签名，不含任何密钥或哈希算法。
     ''' </summary>
     Private ReadOnly TrustedIds As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
 
     ''' <summary>
-    ''' net.dynamic 权限下用户逐次批准过的主机：插件 id → 主机集合。
-    ''' 和权限指纹一起存在 trust.json 的 hosts 字段里；权限变了不会清空已批准的主机（那是单独授权）。
+    ''' net.dynamic 权限下用户逐次批准过的主机：TrustKey(Info)（id|文件夹名）→ 主机集合。
+    ''' 与 TrustedIds、SkipPromptIds 及 trust.json schema v2 保持同一键口径；权限变了不会清空已批准的主机（那是单独授权）。
     ''' </summary>
     Private ReadOnly TrustedHosts As New Dictionary(Of String, HashSet(Of String))(StringComparer.OrdinalIgnoreCase)
 
     ''' <summary>
-    ''' 用户勾选过「不再提醒」的插件 id（权限指纹变化后会失效，重新弹窗）。
+    ''' 用户勾选过「不再提醒」的插件键（id|文件夹名；权限指纹变化后会失效，重新弹窗）。
     ''' 和权限指纹一起存在 trust.json 的 skipPrompt 字段里。
     ''' </summary>
     Private ReadOnly SkipPromptIds As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
@@ -93,23 +109,29 @@ Public Module ModPlugin
     Public Function IsTrusted(Info As PluginInfo) As Boolean
         If Info Is Nothing OrElse String.IsNullOrEmpty(Info.Id) Then Return False
         Dim Key = TrustKey(Info)
+        Dim Expected = PermissionFingerprint(Info)
         Dim Sig As String = Nothing
-        If Not TrustedIds.TryGetValue(Key, Sig) Then Return False
-        Return String.Equals(Sig, PermissionFingerprint(Info), StringComparison.Ordinal)
+        SyncLock TrustLock
+            If Not TrustedIds.TryGetValue(Key, Sig) Then Return False
+        End SyncLock
+        Return String.Equals(Sig, Expected, StringComparison.Ordinal)
     End Function
 
     ''' <summary>记录用户已确认某插件的当前权限。</summary>
     Public Sub TrustPlugin(Info As PluginInfo)
         If Info Is Nothing OrElse String.IsNullOrEmpty(Info.Id) Then Return
         Dim Key = TrustKey(Info)
+        If String.IsNullOrEmpty(Key) Then Return
         Dim NewSig = PermissionFingerprint(Info)
-        Dim OldSig As String = Nothing
-        'v7.4（安全审计 V5）：权限真的变了才清掉「不再提醒」，避免和「不再提醒并启用」的点击顺序打架
-        If TrustedIds.TryGetValue(Key, OldSig) AndAlso Not String.Equals(OldSig, NewSig, StringComparison.Ordinal) Then
-            SkipPromptIds.Remove(Key)
-        End If
-        TrustedIds(Key) = NewSig
-        SaveTrustState()
+        SyncLock TrustLock
+            Dim OldSig As String = Nothing
+            'v7.4（安全审计 V5）：权限真的变了才清掉「不再提醒」，避免和「不再提醒并启用」的点击顺序打架
+            If TrustedIds.TryGetValue(Key, OldSig) AndAlso Not String.Equals(OldSig, NewSig, StringComparison.Ordinal) Then
+                SkipPromptIds.Remove(Key)
+            End If
+            TrustedIds(Key) = NewSig
+            SaveTrustStateLocked()
+        End SyncLock
     End Sub
 
     ''' <summary>清除某个插件的权限确认记录（v7.5，安全审计 3.8 R5），下次启用会重新询问。</summary>
@@ -117,13 +139,11 @@ Public Module ModPlugin
         If Info Is Nothing OrElse String.IsNullOrEmpty(Info.Id) Then Return
         Dim Key = TrustKey(Info)
         If String.IsNullOrEmpty(Key) Then Return
-        SyncLock TrustedIds
+        SyncLock TrustLock
             TrustedIds.Remove(Key)
-        End SyncLock
-        SyncLock SkipPromptIds
             SkipPromptIds.Remove(Key)
+            SaveTrustStateLocked()
         End SyncLock
-        SaveTrustState()
     End Sub
     ''' <summary>
     ''' 彻底忘掉某个插件的权限记录（v7.6.3）：卸载后重新装回来会被当成全新插件，重新弹确认框。
@@ -137,31 +157,29 @@ Public Module ModPlugin
     ''' <summary>按插件 id 忘掉权限记录（卸载/删除目录时用）。</summary>
     Public Sub ForgetTrustById(Id As String)
         If String.IsNullOrEmpty(Id) Then Return
-        Dim Prefix As String = Id & "|"
         Dim Removed As Boolean = False
-        SyncLock TrustedIds
+        SyncLock TrustLock
             For Each Name In TrustedIds.Keys.ToList()
-                If String.Equals(Name, Id, StringComparison.OrdinalIgnoreCase) OrElse
-                   Name.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase) Then
+                If IsTrustKeyForId(Name, Id) Then
                     TrustedIds.Remove(Name)
                     Removed = True
                 End If
             Next
-        End SyncLock
-        SyncLock SkipPromptIds
             For Each Name In SkipPromptIds.ToList()
-                If String.Equals(Name, Id, StringComparison.OrdinalIgnoreCase) OrElse
-                   Name.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase) Then
+                If IsTrustKeyForId(Name, Id) Then
                     SkipPromptIds.Remove(Name)
                     Removed = True
                 End If
             Next
-        End SyncLock
-        SyncLock TrustedHosts
-            If TrustedHosts.Remove(Id) Then Removed = True
+            For Each Name In TrustedHosts.Keys.ToList()
+                If IsTrustKeyForId(Name, Id) Then
+                    TrustedHosts.Remove(Name)
+                    Removed = True
+                End If
+            Next
+            If Removed Then SaveTrustStateLocked()
         End SyncLock
         If Removed Then
-            SaveTrustState()
             Logger.Info($"已清除插件 {Id} 的权限记录：重新安装后需要重新确认权限。")
         End If
     End Sub
@@ -173,8 +191,8 @@ Public Module ModPlugin
                 If Item IsNot Nothing AndAlso Not String.IsNullOrEmpty(Item.Id) Then Alive.Add(Item.Id)
             Next
         End SyncLock
-        Dim Removed As Boolean = False
-        SyncLock TrustedIds
+        SyncLock TrustLock
+            Dim Removed As Boolean = False
             For Each Name In TrustedIds.Keys.ToList()
                 Dim Sep As Integer = Name.IndexOf("|"c)
                 Dim Owner As String = If(Sep > 0, Name.Substring(0, Sep), Name)
@@ -183,8 +201,6 @@ Public Module ModPlugin
                     Removed = True
                 End If
             Next
-        End SyncLock
-        SyncLock SkipPromptIds
             For Each Name In SkipPromptIds.ToList()
                 Dim Sep As Integer = Name.IndexOf("|"c)
                 Dim Owner As String = If(Sep > 0, Name.Substring(0, Sep), Name)
@@ -193,115 +209,151 @@ Public Module ModPlugin
                     Removed = True
                 End If
             Next
-        End SyncLock
-        SyncLock TrustedHosts
             For Each Name In TrustedHosts.Keys.ToList()
-                If Not Alive.Contains(Name) Then
+                Dim Sep As Integer = Name.IndexOf("|"c)
+                Dim Owner As String = If(Sep > 0, Name.Substring(0, Sep), Name)
+                If Not Alive.Contains(Owner) Then
                     TrustedHosts.Remove(Name)
                     Removed = True
                 End If
             Next
+            If Removed Then SaveTrustStateLocked()
         End SyncLock
-        If Removed Then SaveTrustState()
     End Sub
     ''' <summary>某个主机是否已被用户单独批准给这个插件（net.dynamic）。</summary>
     Public Function IsHostApproved(Info As PluginInfo, Host As String) As Boolean
-        If Info Is Nothing OrElse String.IsNullOrEmpty(Info.Id) OrElse String.IsNullOrEmpty(Host) Then Return False
-        Dim Approved As HashSet(Of String) = Nothing
-        If Not TrustedHosts.TryGetValue(Info.Id, Approved) OrElse Approved Is Nothing Then Return False
-        Return Approved.Contains(Host)
+        If Info Is Nothing OrElse String.IsNullOrEmpty(Info.Id) OrElse String.IsNullOrWhiteSpace(Host) Then Return False
+        Dim Key = TrustKey(Info)
+        Dim CleanHost = Host.Trim()
+        SyncLock TrustLock
+            Dim Approved As HashSet(Of String) = Nothing
+            If Not TrustedHosts.TryGetValue(Key, Approved) OrElse Approved Is Nothing Then Return False
+            Return Approved.Contains(CleanHost)
+        End SyncLock
     End Function
 
     ''' <summary>为插件的 net.dynamic 权限批准一个主机（写进 trust.json）。</summary>
     Public Sub ApproveHost(Info As PluginInfo, Host As String)
-        If Info Is Nothing OrElse String.IsNullOrEmpty(Info.Id) OrElse String.IsNullOrEmpty(Host) Then Return
-        If Not TrustedHosts.ContainsKey(Info.Id) Then
-            TrustedHosts(Info.Id) = New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
-        End If
-        TrustedHosts(Info.Id).Add(Host)
-        SaveTrustState()
-        Info.AddEvent($"已授权访问主机：{Host}")
+        If Info Is Nothing OrElse String.IsNullOrEmpty(Info.Id) OrElse String.IsNullOrWhiteSpace(Host) Then Return
+        Dim Key = TrustKey(Info)
+        If String.IsNullOrEmpty(Key) Then Return
+        Dim CleanHost = Host.Trim()
+        SyncLock TrustLock
+            Dim Approved As HashSet(Of String) = Nothing
+            If Not TrustedHosts.TryGetValue(Key, Approved) OrElse Approved Is Nothing Then
+                Approved = New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+                TrustedHosts(Key) = Approved
+            End If
+            Approved.Add(CleanHost)
+            SaveTrustStateLocked()
+        End SyncLock
+        Info.AddEvent($"已授权访问主机：{CleanHost}")
     End Sub
 
     ''' <summary>撤销某个插件通过 net.dynamic 拿到的全部主机。</summary>
     Public Sub RevokeHosts(Id As String)
         If String.IsNullOrEmpty(Id) Then Return
-        If TrustedHosts.Remove(Id) Then SaveTrustState()
+        SyncLock TrustLock
+            Dim Removed As Boolean = False
+            For Each Name In TrustedHosts.Keys.ToList()
+                If IsTrustKeyForId(Name, Id) Then
+                    TrustedHosts.Remove(Name)
+                    Removed = True
+                End If
+            Next
+            If Removed Then SaveTrustStateLocked()
+        End SyncLock
     End Sub
 
     ''' <summary>列出某个插件已批准的主机（插件设置页展示用）。</summary>
     Public Function ListApprovedHosts(Id As String) As List(Of String)
-        Dim Result As New List(Of String)
-        Dim Approved As HashSet(Of String) = Nothing
-        If Not String.IsNullOrEmpty(Id) AndAlso TrustedHosts.TryGetValue(Id, Approved) AndAlso Approved IsNot Nothing Then
-            Result.AddRange(Approved.OrderBy(Function(S) S, StringComparer.OrdinalIgnoreCase))
-        End If
-        Return Result
+        If String.IsNullOrEmpty(Id) Then Return New List(Of String)
+        Dim Merged As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+        SyncLock TrustLock
+            For Each Pair In TrustedHosts
+                If IsTrustKeyForId(Pair.Key, Id) AndAlso Pair.Value IsNot Nothing Then
+                    For Each One In Pair.Value
+                        Merged.Add(One)
+                    Next
+                End If
+            Next
+        End SyncLock
+        Return Merged.OrderBy(Function(S) S, StringComparer.OrdinalIgnoreCase).ToList()
     End Function
 
     Private Sub LoadTrustState()
-        TrustedIds.Clear()
-        SyncLock SkipPromptIds
+        Dim TargetPath = GetTrustFilePath()
+        SyncLock TrustLock
+            TrustedIds.Clear()
+            TrustedHosts.Clear()
             SkipPromptIds.Clear()
-        End SyncLock
-        Try
-            If Not IO.File.Exists(PathTrustFile) Then Return
-            Dim Json = JObject.Parse(IO.File.ReadAllText(PathTrustFile, Encoding.UTF8))
-            ' 新格式：{"schema":2,"plugins":{"id":{"permissionsHash":"ui,events"}}}
-            Dim PluginsNode = TryCast(Json("plugins"), JObject)
-            If PluginsNode IsNot Nothing Then
-                Dim Dropped As Boolean = False
-                For Each P In PluginsNode.Properties()
-                    'v7.5（3.8.2 收尾）：信任键已改为「id|文件夹名」，3.8.1 之前的裸 id 键一律丢弃
-                    If Not P.Name.Contains("|") Then
-                        Dropped = True
-                        Continue For
-                    End If
-                    Dim Obj = TryCast(P.Value, JObject)
-                    Dim Hash As String = Nothing
-                    If Obj IsNot Nothing Then Hash = Obj.Value(Of String)("permissionsHash")
-                    If Hash Is Nothing AndAlso Obj IsNot Nothing Then Hash = Obj.Value(Of String)("signature")
-                    TrustedIds(P.Name) = If(Hash, "")
-                    ' net.dynamic 逐主机授权：{"id":{"permissionsHash":"…","hosts":["a.com"]}}
-                    If Obj IsNot Nothing Then
-                        Dim HostsNode = TryCast(Obj("hosts"), JArray)
-                        If HostsNode IsNot Nothing Then
-                            Dim Approved As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
-                            For Each H In HostsNode
-                                Dim One As String = If(H, "").ToString().Trim()
-                                If One <> "" Then Approved.Add(One)
-                            Next
-                            If Approved.Count > 0 Then TrustedHosts(P.Name) = Approved
+            Try
+                If Not IO.File.Exists(TargetPath) Then Return
+                Dim Json = JObject.Parse(IO.File.ReadAllText(TargetPath, Encoding.UTF8))
+                ' 新格式：{"schema":2,"plugins":{"id|folder":{"permissionsHash":"..."}}}
+                Dim PluginsNode = TryCast(Json("plugins"), JObject)
+                If PluginsNode IsNot Nothing Then
+                    Dim Dropped As Boolean = False
+                    For Each P In PluginsNode.Properties()
+                        'v7.5（3.8.2 收尾）：信任键已改为「id|文件夹名」，3.8.1 之前的裸 id 键一律丢弃
+                        If Not P.Name.Contains("|") Then
+                            Dropped = True
+                            Continue For
                         End If
-                        ' 「不再提醒」：{"id":{"permissionsHash":"…","skipPrompt":true}}
-                        If Obj.Value(Of Boolean?)("skipPrompt") = True Then
-                            SyncLock SkipPromptIds
+                        Dim Obj = TryCast(P.Value, JObject)
+                        Dim Hash As String = Nothing
+                        If Obj IsNot Nothing Then Hash = Obj.Value(Of String)("permissionsHash")
+                        If Hash Is Nothing AndAlso Obj IsNot Nothing Then Hash = Obj.Value(Of String)("signature")
+                        TrustedIds(P.Name) = If(Hash, "")
+                        ' net.dynamic 逐主机授权：{"id|folder":{"permissionsHash":"…","hosts":["a.com"]}}
+                        If Obj IsNot Nothing Then
+                            Dim HostsNode = TryCast(Obj("hosts"), JArray)
+                            If HostsNode IsNot Nothing Then
+                                Dim Approved As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+                                For Each H In HostsNode
+                                    Dim One As String = If(H, "").ToString().Trim()
+                                    If One <> "" Then Approved.Add(One)
+                                Next
+                                If Approved.Count > 0 Then TrustedHosts(P.Name) = Approved
+                            End If
+                            ' 「不再提醒」：{"id|folder":{"permissionsHash":"…","skipPrompt":true}}
+                            If Obj.Value(Of Boolean?)("skipPrompt") = True Then
                                 SkipPromptIds.Add(P.Name)
-                            End SyncLock
+                            End If
                         End If
-                    End If
+                    Next
+                    If Dropped Then SaveTrustStateLocked()
+                    Return
+                End If
+                ' 旧格式：{"id|folder":"ui,events"} 或 {"id|folder":{"signature":"ui,events"}}
+                For Each P In Json.Properties()
+                    If Not P.Name.Contains("|") Then Continue For
+                    Dim Sig = If(P.Value, "").ToString()
+                    Dim Obj = TryCast(P.Value, JObject)
+                    If Obj IsNot Nothing Then Sig = Obj.Value(Of String)("signature")
+                    TrustedIds(P.Name) = If(Sig, "")
                 Next
-                If Dropped Then SaveTrustState()
-                Return
-            End If
-            ' 旧格式：{"id":"ui,events"} 或 {"id":{"signature":"ui,events"}}
-            For Each P In Json.Properties()
-                If Not P.Name.Contains("|") Then Continue For
-                Dim Sig = If(P.Value, "").ToString()
-                Dim Obj = TryCast(P.Value, JObject)
-                If Obj IsNot Nothing Then Sig = Obj.Value(Of String)("signature")
-                TrustedIds(P.Name) = If(Sig, "")
-            Next
-            ' 旧格式读进来后立刻按新结构回写一次，避免一直停留在旧格式
-            SaveTrustState()
-        Catch ex As Exception
-            Logger.Error(ex, "读取插件信任记录失败", LogBehavior.None)
-        End Try
+                ' 旧格式读进来后立刻按新结构回写一次，避免一直停留在旧格式
+                SaveTrustStateLocked()
+            Catch ex As Exception
+                Logger.Error(ex, "读取插件信任记录失败", LogBehavior.None)
+            End Try
+        End SyncLock
     End Sub
 
     Private Sub SaveTrustState()
+        SyncLock TrustLock
+            SaveTrustStateLocked()
+        End SyncLock
+    End Sub
+
+    ''' <summary>调用方必须持有 TrustLock。</summary>
+    Private Sub SaveTrustStateLocked()
+        Dim TmpPath As String = Nothing
         Try
-            Directory.CreateDirectory(PathPluginRoot)
+            Dim TargetPath = GetTrustFilePath()
+            Dim ParentDir = IO.Path.GetDirectoryName(TargetPath)
+            If Not String.IsNullOrEmpty(ParentDir) Then Directory.CreateDirectory(ParentDir)
             Dim PluginsNode As New JObject
             For Each Pair In TrustedIds
                 Dim Item As New JObject
@@ -314,14 +366,13 @@ Public Module ModPlugin
                     Next
                     Item("hosts") = HostsArray
                 End If
-                SyncLock SkipPromptIds
-                    If SkipPromptIds.Contains(Pair.Key) Then Item("skipPrompt") = True
-                End SyncLock
+                If SkipPromptIds.Contains(Pair.Key) Then Item("skipPrompt") = True
                 PluginsNode(Pair.Key) = Item
             Next
-            ' 只有主机授权、没有权限记录的插件也要写进文件
+            ' 只有主机授权、没有权限记录的插件也要写进文件（键已统一为 id|文件夹名）
             For Each Pair In TrustedHosts
                 If PluginsNode(Pair.Key) IsNot Nothing Then Continue For
+                If Pair.Value Is Nothing OrElse Pair.Value.Count = 0 Then Continue For
                 Dim Item As New JObject
                 Dim HostsArray As New JArray
                 For Each One In Pair.Value.OrderBy(Function(S) S, StringComparer.OrdinalIgnoreCase)
@@ -333,9 +384,18 @@ Public Module ModPlugin
             Dim Json As New JObject
             Json("schema") = 2
             Json("plugins") = PluginsNode
-            IO.File.WriteAllText(PathTrustFile, Json.ToString(), New UTF8Encoding(False))
+            TmpPath = TargetPath & ".tmp." & Guid.NewGuid().ToString("N")
+            IO.File.WriteAllText(TmpPath, Json.ToString(), New UTF8Encoding(False))
+            IO.File.Copy(TmpPath, TargetPath, True)
         Catch ex As Exception
             Logger.Error(ex, "保存插件信任记录失败", LogBehavior.None)
+        Finally
+            If Not String.IsNullOrEmpty(TmpPath) Then
+                Try
+                    If IO.File.Exists(TmpPath) Then IO.File.Delete(TmpPath)
+                Catch
+                End Try
+            End If
         End Try
     End Sub
 
@@ -418,24 +478,28 @@ Public Module ModPlugin
         If Info Is Nothing OrElse String.IsNullOrEmpty(Info.Id) Then Return False
         'v7.5（安全审计 3.8 R4）：skipPrompt 的键必须和 trust.json 一致（id|文件夹名），否则重启后就丢失
         Dim Key = TrustKey(Info)
-        SyncLock SkipPromptIds
+        Dim Expected = PermissionFingerprint(Info)
+        SyncLock TrustLock
             If Not SkipPromptIds.Contains(Key) Then Return False
+            Dim Sig As String = Nothing
+            If Not TrustedIds.TryGetValue(Key, Sig) Then Return False
+            Return String.Equals(Sig, Expected, StringComparison.Ordinal)
         End SyncLock
-        Return IsTrusted(Info)
     End Function
 
     ''' <summary>记录或取消「不再提醒」（只有能通过权限确认时才有意义）。</summary>
     Public Sub SetPromptSkipped(Info As PluginInfo, Value As Boolean)
         If Info Is Nothing OrElse String.IsNullOrEmpty(Info.Id) Then Return
         Dim Key = TrustKey(Info)
-        SyncLock SkipPromptIds
+        If String.IsNullOrEmpty(Key) Then Return
+        SyncLock TrustLock
             If Value Then
                 SkipPromptIds.Add(Key)
             Else
                 SkipPromptIds.Remove(Key)
             End If
+            SaveTrustStateLocked()
         End SyncLock
-        SaveTrustState()
     End Sub
 
     ''' <summary>
@@ -2730,19 +2794,85 @@ Public Module ModPlugin
         Return String.Equals(H, P, StringComparison.OrdinalIgnoreCase)
     End Function
 
-    ''' <summary>路径是否匹配模式（相对路径按启动器目录解析，末尾反斜杠表示整个目录）。</summary>
+    ''' <summary>路径是否匹配模式（相对路径按启动器目录解析，末尾反斜杠表示整个目录；仅支持 * 作为段内通配符）。</summary>
     Public Function PathMatches(Pattern As String, FullPath As String) As Boolean
-        If String.IsNullOrWhiteSpace(Pattern) Then Return False
+        If String.IsNullOrWhiteSpace(Pattern) OrElse String.IsNullOrWhiteSpace(FullPath) Then Return False
         Dim P = Pattern.Trim().Replace("/", "\")
         Dim F = FullPath.Trim().Replace("/", "\")
         Try
-            If Not IO.Path.IsPathRooted(P) Then P = IO.Path.GetFullPath(IO.Path.Combine(New IO.DirectoryInfo(Paths.BaseThenName).FullName, P))
+            F = IO.Path.GetFullPath(F)
         Catch
             Return False
         End Try
-        If P.EndsWith("\") Then Return F.StartsWith(P, StringComparison.OrdinalIgnoreCase)
-        If Not P.Contains("*") Then Return String.Equals(F, P, StringComparison.OrdinalIgnoreCase) OrElse F.StartsWith(P & "\", StringComparison.OrdinalIgnoreCase)
-        Return F.ToLowerInvariant() Like P.ToLowerInvariant()
+        If P.Contains(":") AndAlso Not (P.Length >= 3 AndAlso Char.IsLetter(P(0)) AndAlso P(1) = ":"c AndAlso P(2) = "\"c) Then
+            Return False
+        End If
+        Dim IsDirPattern As Boolean = P.EndsWith("\")
+        If Not P.Contains("*") Then
+            Try
+                If Not IO.Path.IsPathRooted(P) Then
+                    P = IO.Path.GetFullPath(IO.Path.Combine(New IO.DirectoryInfo(Paths.BaseThenName).FullName, P))
+                Else
+                    P = IO.Path.GetFullPath(P)
+                End If
+            Catch
+                Return False
+            End Try
+            If IsDirPattern Then
+                If Not P.EndsWith("\") Then P &= "\"
+                Return F.StartsWith(P, StringComparison.OrdinalIgnoreCase)
+            End If
+            Return String.Equals(F, P, StringComparison.OrdinalIgnoreCase) OrElse F.StartsWith(P & "\", StringComparison.OrdinalIgnoreCase)
+        End If
+        Dim CleanP As String = If(IsDirPattern, P.TrimEnd("\"c), P)
+        If String.IsNullOrEmpty(CleanP) Then Return False
+        Dim FirstWild As Integer = CleanP.IndexOf("*"c)
+        Dim LastSepBeforeWild As Integer = CleanP.LastIndexOf("\"c, FirstWild)
+        Dim PrefixRaw As String = If(LastSepBeforeWild >= 0, CleanP.Substring(0, LastSepBeforeWild + 1), "")
+        Dim WildTail As String = If(LastSepBeforeWild >= 0, CleanP.Substring(LastSepBeforeWild + 1), CleanP)
+        Dim NormPrefix As String
+        Try
+            If IO.Path.IsPathRooted(CleanP) Then
+                If LastSepBeforeWild < 0 Then Return False
+                NormPrefix = IO.Path.GetFullPath(PrefixRaw)
+            Else
+                Dim BaseDir = New IO.DirectoryInfo(Paths.BaseThenName).FullName
+                NormPrefix = If(PrefixRaw = "", IO.Path.GetFullPath(BaseDir), IO.Path.GetFullPath(IO.Path.Combine(BaseDir, PrefixRaw)))
+            End If
+        Catch
+            Return False
+        End Try
+        If Not NormPrefix.EndsWith("\") Then NormPrefix &= "\"
+        Dim InvalidChars = IO.Path.GetInvalidFileNameChars()
+        Dim Segments = WildTail.Split("\"c)
+        Dim RegexParts As New List(Of String)(Segments.Length)
+        For Each RawSeg In Segments
+            If String.IsNullOrEmpty(RawSeg) OrElse RawSeg = "." OrElse RawSeg = ".." Then Return False
+            For Each C As Char In RawSeg
+                If C <> "*"c AndAlso Array.IndexOf(InvalidChars, C) >= 0 Then Return False
+            Next
+            Dim Seg As String = RawSeg
+            Do While Seg.Contains("**")
+                Seg = Seg.Replace("**", "*")
+            Loop
+            Dim Pieces = Seg.Split("*"c)
+            For i As Integer = 0 To Pieces.Length - 1
+                Pieces(i) = System.Text.RegularExpressions.Regex.Escape(Pieces(i))
+            Next
+            RegexParts.Add(String.Join("[^\\]*", Pieces))
+        Next
+        Dim RegexPattern As String = "^" & System.Text.RegularExpressions.Regex.Escape(NormPrefix) &
+                                     String.Join("\\", RegexParts) &
+                                     If(IsDirPattern, "\\.*$", "$")
+        Try
+            Return System.Text.RegularExpressions.Regex.IsMatch(
+                F,
+                RegexPattern,
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase Or System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+                TimeSpan.FromMilliseconds(200))
+        Catch
+            Return False
+        End Try
     End Function
 
     ''' <summary>计算一段文本的 SHA-256（小写十六进制），用于签名载荷里的清单指纹（v7.4，安全审计 V8）。</summary>
