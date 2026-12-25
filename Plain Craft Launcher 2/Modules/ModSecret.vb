@@ -240,7 +240,7 @@ Friend Module ModSecret
 #Region "更新"
 
     '=== 自编版自动更新（3.2.6）===
-    '版本信息取自 GitHub Release；加速源优先 ghfast（release 资产），API 走 gh-proxy（ghfast 不支持 api.github.com），官方源兜底。
+    '版本信息取自 GitHub Release；API 只使用官方地址（仅调试开关开启且地址为合法 http/https 时才追加 PCL_UPDATE_JSON_URL），下载源顺序为官方 → ghfast → ghproxy。
     '可用环境变量 PCL_UPDATE_JSON_URL 覆盖 API 地址（需返回与 GitHub Release 相同结构的 JSON）。
     Private Const UpdateRepo As String = "Badqf/PCL-Harness"
     Private Const UpdateAssetName As String = "PCL-Harness.exe"
@@ -252,46 +252,43 @@ Friend Module ModSecret
         Public Tag As String = ""
         Public HtmlUrl As String = ""
         Public Body As String = ""
+        Public Sha256 As String = ""
         Public ReadOnly DownloadUrls As New List(Of String)
     End Class
 
-    ''' <summary>更新信息 API 地址（加速源优先，官方兜底）。</summary>
-    Private Function UpdateApiUrls() As List(Of String)
-        Dim Result As New List(Of String)
-        '只有显式打开调试开关时才认环境变量，避免被外部脚本悄悄指向别的更新源
-        If IsDebugUpdate() Then
-            Dim EnvUrl As String = Environment.GetEnvironmentVariable("PCL_UPDATE_JSON_URL")
-            If Not String.IsNullOrWhiteSpace(EnvUrl) Then Result.Add(EnvUrl)
-        End If
-        Result.Add($"{UpdateGhproxyPrefix}https://api.github.com/repos/{UpdateRepo}/releases/latest")
-        Result.Add($"https://api.github.com/repos/{UpdateRepo}/releases/latest")
-        Return Result
+    ''' <summary>SHA256 必须恰好是 64 位 ASCII hex（可含大小写）。</summary>
+    Private Function IsValidSha256Hex(Value As String) As Boolean
+        If Value Is Nothing OrElse Value.Length <> 64 Then Return False
+        For Each C As Char In Value
+            If Not ((C >= "0"c AndAlso C <= "9"c) OrElse (C >= "a"c AndAlso C <= "f"c) OrElse (C >= "A"c AndAlso C <= "F"c)) Then Return False
+        Next
+        Return True
     End Function
 
-    ''' <summary>读取最新 Release；所有源都失败时返回 Nothing。</summary>
+
+
+    ''' <summary>读取最新 Release；所有源都失败或版本信息无效时返回 Nothing。</summary>
     Public Function FetchUpdateInfo() As UpdateInfo
-        For Each Url As String In UpdateApiUrls()
+        For Each Url As String In MeloongCore.UpdateSecurity.BuildUpdateApiUrls(IsDebugUpdate(), Environment.GetEnvironmentVariable("PCL_UPDATE_JSON_URL"))
             Try
                 Dim Raw As String = NetRequestByLoader(Url, 12000, True)
                 If String.IsNullOrWhiteSpace(Raw) Then Continue For
-                Dim Json As JObject = JObject.Parse(Raw)
+                Dim Parsed As MeloongCore.UpdateReleaseMetadata = Nothing
+                If Not MeloongCore.UpdateSecurity.TryParseRelease(Raw, UpdateAssetName, Parsed) OrElse Parsed Is Nothing Then
+                    Logger.Warn($"[Update] 更新信息格式无效或版本号非法：{Url}")
+                    Continue For
+                End If
                 Dim Info As New UpdateInfo With {
-                    .Tag = If(Json("tag_name")?.ToString(), ""),
-                    .Body = If(Json("body")?.ToString(), ""),
-                    .HtmlUrl = If(Json("html_url")?.ToString(), "")
+                    .Version = Parsed.Version,
+                    .Tag = Parsed.TagName,
+                    .HtmlUrl = Parsed.HtmlUrl,
+                    .Body = Parsed.Body,
+                    .Sha256 = Parsed.Sha256
                 }
-                Info.Version = Info.Tag.TrimStart("v"c, "V"c)
-                For Each Asset As JToken In If(Json("assets"), New JArray())
-                    If Asset("name")?.ToString() = UpdateAssetName Then
-                        Dim Download As String = Asset("browser_download_url")?.ToString()
-                        If Not String.IsNullOrWhiteSpace(Download) Then
-                            Info.DownloadUrls.Add(UpdateGhfastPrefix & Download)
-                            Info.DownloadUrls.Add(Download)
-                            Info.DownloadUrls.Add(UpdateGhproxyPrefix & Download)
-                        End If
-                    End If
-                Next
-                If String.IsNullOrWhiteSpace(Info.Version) Then Throw New Exception("JSON 缺少 tag_name")
+                Info.DownloadUrls.AddRange(MeloongCore.UpdateSecurity.BuildDownloadUrls(Parsed.DownloadUrl, UpdateGhfastPrefix, UpdateGhproxyPrefix))
+                If Not IsValidSha256Hex(Info.Sha256) OrElse Info.DownloadUrls.Count = 0 Then
+                    Logger.Warn($"[Update] 更新信息缺少有效的 SHA256 完整性校验值或安装包，仅提供手动下载入口：{Url}")
+                End If
                 LatestCheckedVersion = Info.Version
                 Logger.Info($"[Update] 已从 {Url} 获取最新版本 {Info.Version}（下载源 {Info.DownloadUrls.Count} 个）")
                 Return Info
@@ -373,6 +370,7 @@ Friend Module ModSecret
     ''' <summary>已在后台静默下载、等待退出时应用的更新包。</summary>
     Private PendingUpdateExe As String = ""
     Private PendingUpdateVersion As String = ""
+    Private PendingUpdateSha256 As String = ""
 
     ''' <summary>当前正在进行的更新下载任务；Nothing 表示没有。</summary>
     Private UpdateDownloadTask As LoaderDownload = Nothing
@@ -419,6 +417,16 @@ Friend Module ModSecret
     ''' </summary>
     Private Sub StartUpdateDownload(Info As UpdateInfo, Manual As Boolean)
         If UpdateDownloadTask IsNot Nothing AndAlso UpdateDownloadTask.State = LoadState.Loading Then Return
+        If Not IsValidSha256Hex(Info.Sha256) Then
+            Logger.Warn("[Update] 更新信息缺少有效的 SHA256 完整性校验值，拒绝自动下载")
+            Hint("更新信息缺少有效的 SHA256 完整性校验值，请到发布页手动下载", HintType.Red)
+            Return
+        End If
+        If Info.DownloadUrls.Count = 0 Then
+            Logger.Warn("[Update] 更新信息缺少可用的安装包下载地址，拒绝自动下载")
+            Hint("更新信息缺少可用的安装包，请到发布页手动下载", HintType.Red)
+            Return
+        End If
         Dim Dir As String = PathTemp & "Update\"
         IO.Directory.CreateDirectory(Dir)
         Dim Target As String = Dir & "PCL-Harness-" & Info.Version & ".exe"
@@ -426,7 +434,7 @@ Friend Module ModSecret
             IO.File.Delete(Target)
         Catch
         End Try
-        Dim Downloader As New LoaderDownload($"PCL Harness {Info.Version} 更新", New List(Of NetFile) From {New NetFile(Info.DownloadUrls, Target)})
+        Dim Downloader As New LoaderDownload($"PCL Harness {Info.Version} 更新", New List(Of NetFile) From {New NetFile(Info.DownloadUrls, Target, New FileChecker With {.Hash = Info.Sha256})})
         Downloader.Show = True
         Logger.Info($"[Update] 开始{(If(Manual, "手动", "静默"))}下载 {Info.Version}（{Info.DownloadUrls.Count} 个下载源）")
         '只在开始时提示一次；进度看右下角的圆环与任务管理，不再常驻左下角
@@ -437,18 +445,29 @@ Friend Module ModSecret
                     Select Case NewState
                         Case LoadState.Finished
                             UpdateDownloadTask = Nothing
-                            If Not IO.File.Exists(Target) Then
-                                Logger.Warn($"[Update] 下载任务已结束，但没有找到更新文件：{Target}")
+                            If Not IO.File.Exists(Target) OrElse Not MeloongCore.UpdateSecurity.FileMatchesSha256(Target, Info.Sha256) Then
+                                Logger.Warn($"[Update] 更新文件缺失或未通过 SHA256 完整性校验，已放弃自动更新：{Target}")
+                                Try
+                                    IO.File.Delete(Target)
+                                Catch
+                                End Try
+                                PendingUpdateExe = ""
+                                PendingUpdateVersion = ""
+                                PendingUpdateSha256 = ""
+                                Hint("下载的新版本未通过 SHA256 完整性校验，已删除，请到发布页手动下载", HintType.Red)
                                 Return
                             End If
                             PendingUpdateExe = Target
                             PendingUpdateVersion = Info.Version
+                            PendingUpdateSha256 = Info.Sha256
                             If CanWriteExeFolder() Then
                                 Logger.Info($"[Update] 已下载 {Target}（{New IO.FileInfo(Target).Length} 字节），退出启动器时替换，下次启动生效")
                                 Hint($"新版本 {Info.Version} 已下载完成，退出启动器时静默替换；下次打开即为新版本", HintType.Green)
                             Else
                                 '目录不可写：让 updater 在退出时启动也注定失败，直接说清楚并给手动下载的入口
                                 PendingUpdateExe = ""
+                                PendingUpdateVersion = ""
+                                PendingUpdateSha256 = ""
                                 Logger.Warn($"[Update] 已下载 {Target}，但 {PathExe} 所在目录不可写，放弃自动替换")
                                 Hint($"新版本 {Info.Version} 已下载，但启动器所在目录不可写，无法自动替换", HintType.Red)
                                 If MyMsgBox("已经下载了新版本 " & Info.Version & "，但启动器所在目录没有写入权限，退出时没法替换自己。" & vbCrLf & vbCrLf &
@@ -461,6 +480,9 @@ Friend Module ModSecret
                             End If
                         Case LoadState.Canceled
                             UpdateDownloadTask = Nothing
+                            PendingUpdateExe = ""
+                            PendingUpdateVersion = ""
+                            PendingUpdateSha256 = ""
                             Try
                                 IO.File.Delete(Target)
                             Catch
@@ -469,6 +491,9 @@ Friend Module ModSecret
                             Hint("已取消下载新版本")
                         Case LoadState.Failed
                             UpdateDownloadTask = Nothing
+                            PendingUpdateExe = ""
+                            PendingUpdateVersion = ""
+                            PendingUpdateSha256 = ""
                             Logger.Warn($"[Update] 下载新版本 {Info.Version} 失败")
                             Hint("下载新版本失败，可稍后在设置中手动重试", HintType.Red)
                     End Select
@@ -492,9 +517,29 @@ Friend Module ModSecret
     ''' <summary>退出启动器时静默应用已下载的更新（由 EndProgramForce 调用）：只替换文件，不重启进程。</summary>
     Friend Sub ApplyPendingUpdateOnExit()
         If PendingUpdateExe = "" Then Return
-        If Not IO.File.Exists(PendingUpdateExe) Then Return
+        If Not IsValidSha256Hex(PendingUpdateSha256) Then
+            Logger.Warn("[Update] 待应用的更新包缺少有效的 SHA256 校验值，已取消退出时替换")
+            PendingUpdateExe = ""
+            PendingUpdateVersion = ""
+            PendingUpdateSha256 = ""
+            Return
+        End If
+        If Not IO.File.Exists(PendingUpdateExe) Then
+            Logger.Warn($"[Update] 待应用的更新包不存在，已取消退出时替换：{PendingUpdateExe}")
+            PendingUpdateExe = ""
+            PendingUpdateVersion = ""
+            PendingUpdateSha256 = ""
+            Return
+        End If
+        If Not MeloongCore.UpdateSecurity.FileMatchesSha256(PendingUpdateExe, PendingUpdateSha256) Then
+            Logger.Warn($"[Update] 待应用的更新包未通过 SHA256 完整性校验，已取消退出时替换：{PendingUpdateExe}")
+            PendingUpdateExe = ""
+            PendingUpdateVersion = ""
+            PendingUpdateSha256 = ""
+            Return
+        End If
         Try
-            Dim Args As String = $"--update {Process.GetCurrentProcess().Id} ""{PathExe}"" ""{PendingUpdateExe}"" ""False"""
+            Dim Args As String = $"--update {Process.GetCurrentProcess().Id} ""{PathExe}"" ""{PendingUpdateExe}"" ""False"" ""{PendingUpdateSha256}"""
             Logger.Info($"[Update] 退出时应用更新 {PendingUpdateVersion}：{Args}")
             '写标记：新版本启动时据此弹一次「PCL Harness 已更新至…」
             Try
@@ -514,8 +559,8 @@ Friend Module ModSecret
         Dim Text As String = $"发现新版本 {Info.Version}（当前 {VersionBaseName}）。"
         Dim Notes As String = TrimMarkdown(Info.Body, 700)
         If Notes <> "" Then Text &= vbCrLf & vbCrLf & Notes
-        If Info.DownloadUrls.Count = 0 Then
-            If MyMsgBox(Text & vbCrLf & vbCrLf & "发布页里没有找到 PCL-Harness.exe，请手动到 Release 页下载。", "检查更新", "打开发布页", "稍后") = 1 Then
+        If Not IsValidSha256Hex(Info.Sha256) OrElse Info.DownloadUrls.Count = 0 Then
+            If MyMsgBox(Text & vbCrLf & vbCrLf & "更新信息缺少有效的 SHA256 完整性校验值或安装包，无法自动下载更新，请到发布页手动下载。", "检查更新", "打开发布页", "稍后") = 1 Then
                 OpenWebsite(If(Info.HtmlUrl = "", $"https://github.com/{UpdateRepo}/releases/latest", Info.HtmlUrl))
             End If
             Return
@@ -589,8 +634,12 @@ Friend Module ModSecret
     ''' <summary>
     ''' 由新版本 exe 以 --update 参数启动时调用：等待旧进程退出、用自己的文件覆盖旧文件，可选重启。
     ''' </summary>
-    Public Sub UpdateReplace(ProcessId As Integer, OldFileName As String, NewFileName As String, TriggerRestart As Boolean)
+    Public Sub UpdateReplace(ProcessId As Integer, OldFileName As String, NewFileName As String, TriggerRestart As Boolean, Optional ExpectedSha256 As String = "")
         Try
+            If Not String.IsNullOrEmpty(ExpectedSha256) Then
+                If Not IsValidSha256Hex(ExpectedSha256) Then Throw New Exception("更新包的 SHA256 校验值格式无效")
+                If Not MeloongCore.UpdateSecurity.FileMatchesSha256(NewFileName, ExpectedSha256) Then Throw New Exception("更新包的 SHA256 完整性校验失败")
+            End If
             Logger.Info($"[Update] 等待旧进程 {ProcessId} 退出，然后替换 {OldFileName}")
             For i As Integer = 1 To 600
                 Try
@@ -635,17 +684,23 @@ Friend Module ModSecret
             End Try
         Finally
             ' 删除更新器自身副本（稍等本进程退出后再删）；全程隐藏窗口，避免闪出黑框
+            ' 路径通过 UTF-16LE Base64 的 PowerShell -EncodedCommand 传递
             Try
-                Dim CmdPath As String = IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe")
-                Dim CmdInfo As New ProcessStartInfo With {
-                    .FileName = CmdPath,
-                    .Arguments = $"/c ping -n 3 127.0.0.1 >nul & del /f /q ""{NewFileName}""",
-                    .UseShellExecute = False,
-                    .CreateNoWindow = True,
-                    .WindowStyle = ProcessWindowStyle.Hidden
-                }
-                Process.Start(CmdInfo)
-            Catch
+                Dim PowerShellPath As String = IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell\v1.0\powershell.exe")
+                If Not IO.File.Exists(PowerShellPath) Then
+                    Logger.Warn($"[Update] 未找到 Windows PowerShell，未能安排删除更新器副本：{PowerShellPath}")
+                Else
+                    Dim CleanupInfo As New ProcessStartInfo With {
+                        .FileName = PowerShellPath,
+                        .Arguments = MeloongCore.UpdateSecurity.BuildSelfDeletePowerShellArguments(NewFileName),
+                        .UseShellExecute = False,
+                        .CreateNoWindow = True,
+                        .WindowStyle = ProcessWindowStyle.Hidden
+                    }
+                    Process.Start(CleanupInfo)
+                End If
+            Catch exCleanup As Exception
+                Logger.Warn(exCleanup, "[Update] 安排删除更新器副本失败")
             End Try
         End Try
     End Sub

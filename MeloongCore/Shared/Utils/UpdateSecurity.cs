@@ -1,0 +1,265 @@
+#nullable enable
+
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+
+namespace MeloongCore
+{
+    /// <summary>
+    /// Update release metadata parsed from the GitHub "latest release" JSON.
+    /// </summary>
+    public sealed class UpdateReleaseMetadata
+    {
+        public string TagName { get; set; } = "";
+        public string Version { get; set; } = "";
+        public string HtmlUrl { get; set; } = "";
+        public string Body { get; set; } = "";
+        public string DownloadUrl { get; set; } = "";
+        public string Sha256 { get; set; } = "";
+    }
+
+    /// <summary>
+    /// F-01 / F-02 update-chain security helpers (pure functions: no network, no UI, no process launch).
+    /// </summary>
+    public static class UpdateSecurity
+    {
+        public const string Repository = "Badqf/PCL-Harness";
+        public const string AssetName = "PCL-Harness.exe";
+        public const string OfficialLatestReleaseApiUrl = "https://api.github.com/repos/Badqf/PCL-Harness/releases/latest";
+
+        private const string OfficialReleaseHost = "github.com";
+        private const string OfficialReleaseDownloadPathPrefix = "/Badqf/PCL-Harness/releases/download/";
+        private const string Sha256DigestPrefix = "sha256:";
+        private const int Sha256HexLength = 64;
+
+        private static readonly Regex VersionTagPattern = new Regex(
+            @"\A[vV]?[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(?:\.[0-9]{1,5})?\z",
+            RegexOptions.CultureInvariant);
+
+        private static readonly Regex Sha256DigestPattern = new Regex(
+            @"\Asha256:[0-9a-fA-F]{64}\z",
+            RegexOptions.CultureInvariant);
+
+        /// <summary>
+        /// Accepts strictly "x.y.z" or "x.y.z.w" with an optional single leading v/V (ASCII digits only, 1-5 digits per part).
+        /// </summary>
+        public static bool TryParseVersionTag(string? tag, out string version)
+        {
+            version = "";
+            if (tag == null || !VersionTagPattern.IsMatch(tag)) return false;
+            version = (tag[0] == 'v' || tag[0] == 'V') ? tag.Substring(1) : tag;
+            return true;
+        }
+
+        /// <summary>
+        /// Accepts exactly "sha256:" + 64 hex chars (lowercase prefix only) and returns lowercase hex.
+        /// </summary>
+        public static bool TryParseSha256Digest(string? digest, out string sha256)
+        {
+            sha256 = "";
+            if (digest == null || !Sha256DigestPattern.IsMatch(digest)) return false;
+            sha256 = digest.Substring(Sha256DigestPrefix.Length).ToLowerInvariant();
+            return true;
+        }
+
+        /// <summary>
+        /// Parses the latest-release JSON. All parse/type errors yield false and info = null.
+        /// A missing/invalid asset digest is not a failure: Sha256 stays "".
+        /// </summary>
+        public static bool TryParseRelease(string? json, string assetName, out UpdateReleaseMetadata? info)
+        {
+            info = null;
+            if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(assetName)) return false;
+            try
+            {
+                JToken? token;
+                using (var reader = new JsonTextReader(new StringReader(json!)))
+                {
+                    token = JToken.Load(reader);
+                    while (reader.Read())
+                    {
+                        if (reader.TokenType != JsonToken.Comment) return false;
+                    }
+                }
+                if (token == null || token.Type != JTokenType.Object) return false;
+                var obj = (JObject)token;
+
+                string? tagName = ReadString(obj["tag_name"]);
+                string version = "";
+                if (tagName == null || !TryParseVersionTag(tagName, out version)) return false;
+
+                var metadata = new UpdateReleaseMetadata
+                {
+                    TagName = tagName,
+                    Version = version,
+                    HtmlUrl = ReadString(obj["html_url"]) ?? "",
+                    Body = ReadString(obj["body"]) ?? ""
+                };
+
+                if (obj["assets"] is JArray assets)
+                {
+                    foreach (JToken assetToken in assets)
+                    {
+                        if (!(assetToken is JObject asset)) continue;
+                        string? name = ReadString(asset["name"]);
+                        if (!string.Equals(name, assetName, StringComparison.Ordinal)) continue;
+                        string? downloadUrl = ReadString(asset["browser_download_url"]);
+                        if (!IsOfficialReleaseAssetUrl(downloadUrl)) continue;
+                        metadata.DownloadUrl = downloadUrl!;
+                        string sha256 = "";
+                        string? digest = ReadString(asset["digest"]);
+                        if (TryParseSha256Digest(digest, out sha256)) metadata.Sha256 = sha256;
+                        break;
+                    }
+                }
+
+                info = metadata;
+                return true;
+            }
+            catch
+            {
+                info = null;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Only when debug is explicitly enabled and debugUrl is an absolute http/https URI does it come first.
+        /// The official API URL is always last. No proxy/mirror API URL is ever added.
+        /// </summary>
+        public static IReadOnlyList<string> BuildUpdateApiUrls(bool debugEnabled, string? debugUrl)
+        {
+            var urls = new List<string>();
+            if (debugEnabled && !string.IsNullOrWhiteSpace(debugUrl))
+            {
+                string candidate = debugUrl!.Trim();
+                if (IsHttpOrHttpsAbsoluteUrl(candidate) &&
+                    !string.Equals(candidate, OfficialLatestReleaseApiUrl, StringComparison.Ordinal))
+                {
+                    urls.Add(candidate);
+                }
+            }
+            urls.Add(OfficialLatestReleaseApiUrl);
+            return urls;
+        }
+
+        /// <summary>
+        /// Official URL first, then ghfast, then ghproxy (verbatim prefix concatenation).
+        /// Returns an empty list when downloadUrl is not a safe official release asset URL.
+        /// </summary>
+        public static IReadOnlyList<string> BuildDownloadUrls(string? downloadUrl, string? ghfastPrefix, string? ghproxyPrefix)
+        {
+            var urls = new List<string>();
+            if (!IsOfficialReleaseAssetUrl(downloadUrl)) return urls;
+            string official = downloadUrl!;
+            urls.Add(official);
+            if (!string.IsNullOrWhiteSpace(ghfastPrefix)) urls.Add(ghfastPrefix + official);
+            if (!string.IsNullOrWhiteSpace(ghproxyPrefix)) urls.Add(ghproxyPrefix + official);
+            return urls;
+        }
+
+        /// <summary>
+        /// True only when path is an existing file whose SHA-256 equals expectedSha256Hex (exactly 64 hex chars, no prefix).
+        /// </summary>
+        public static bool FileMatchesSha256(string? path, string? expectedSha256Hex)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(expectedSha256Hex)) return false;
+                if (!IsSha256Hex(expectedSha256Hex!)) return false;
+                if (!File.Exists(path)) return false;
+
+                string actual;
+                using (var sha = SHA256.Create())
+                using (var stream = new FileStream(path!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    byte[] hash = sha.ComputeHash(stream);
+                    var builder = new StringBuilder(hash.Length * 2);
+                    foreach (byte b in hash) builder.Append(b.ToString("x2", CultureInfo.InvariantCulture));
+                    actual = builder.ToString();
+                }
+                return string.Equals(actual, expectedSha256Hex, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Builds the exact hidden PowerShell self-delete argument string (UTF-16LE Base64 -EncodedCommand).
+        /// </summary>
+        public static string BuildSelfDeletePowerShellArguments(string newFilePath)
+        {
+            if (string.IsNullOrWhiteSpace(newFilePath))
+            {
+                throw new ArgumentException("newFilePath must not be null or whitespace.", nameof(newFilePath));
+            }
+            string escaped = newFilePath.Replace("'", "''");
+            string script = "Start-Sleep -Milliseconds 1500; Remove-Item -LiteralPath '" + escaped +
+                            "' -Force -ErrorAction SilentlyContinue";
+            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+            return "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encoded;
+        }
+
+        private static string? ReadString(JToken? token)
+        {
+            if (token is JValue value && value.Type == JTokenType.String)
+            {
+                return value.Value as string ?? "";
+            }
+            return null;
+        }
+
+        private static bool IsHttpOrHttpsAbsoluteUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return false;
+            if (url.IndexOfAny(new[] { ' ', '\t', '\r', '\n' }) >= 0) return false;
+            Uri? parsed;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out parsed) || parsed == null) return false;
+            return string.Equals(parsed.Scheme, Uri.UriSchemeHttp, StringComparison.Ordinal) ||
+                   string.Equals(parsed.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// A safe release asset URL: https, host github.com, no userinfo/query/fragment, default port,
+        /// and path starting with /Badqf/PCL-Harness/releases/download/.
+        /// </summary>
+        private static bool IsOfficialReleaseAssetUrl(string? url)
+        {
+            if (string.IsNullOrEmpty(url)) return false;
+            string value = url!;
+            if (!string.Equals(value, value.Trim(), StringComparison.Ordinal)) return false;
+            if (value.IndexOf('?') >= 0 || value.IndexOf('#') >= 0) return false;
+
+            Uri? parsed;
+            if (!Uri.TryCreate(value, UriKind.Absolute, out parsed) || parsed == null) return false;
+            if (!string.Equals(parsed.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal)) return false;
+            if (!string.Equals(parsed.Host, OfficialReleaseHost, StringComparison.OrdinalIgnoreCase)) return false;
+            if (parsed.UserInfo.Length != 0) return false;
+            if (!parsed.IsDefaultPort || parsed.Port != 443) return false;
+
+            string path = parsed.AbsolutePath;
+            return path.StartsWith(OfficialReleaseDownloadPathPrefix, StringComparison.Ordinal);
+        }
+
+        private static bool IsSha256Hex(string value)
+        {
+            if (value.Length != Sha256HexLength) return false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!hex) return false;
+            }
+            return true;
+        }
+    }
+}

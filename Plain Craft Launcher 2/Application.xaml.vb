@@ -54,7 +54,10 @@ Public Class Application
             If e.Args.Length > 0 Then
                 If e.Args(0) = "--update" AndAlso e.Args.Length >= 5 Then
                     '自动更新
-                    UpdateReplace(e.Args(1), e.Args(2).Trim(""""), e.Args(3).Trim(""""), e.Args(4) = "True")
+                                        Dim Pid As Integer
+                    If Not Integer.TryParse(e.Args(1), Pid) Then Environment.Exit(ProcessReturnValues.Fail)
+                    Dim Expected As String = If(e.Args.Length >= 6, e.Args(5).Trim(""""), "")
+                    UpdateReplace(Pid, e.Args(2).Trim(""""), e.Args(3).Trim(""""), e.Args(4) = "True", Expected)
                     Environment.Exit(ProcessReturnValues.TaskDone)
                 ElseIf e.Args(0) = "--gpu" Then
                     '调整显卡设置
