@@ -46,8 +46,21 @@ Public Class PageLinkMain
 
     Private Sub UpdatePanelVisibility() Handles Me.PageEnter
         If FrmLinkMain Is Nothing Then Return
+        FrmLinkMain.UpdateLoadCancelTheme()
         FrmLinkMain.PanSelect.Visibility = If(LinkState = LinkStates.Waiting, Visibility.Visible, Visibility.Collapsed)
         FrmLinkMain.PanFinish.Visibility = If(LinkState = LinkStates.Finished, Visibility.Visible, Visibility.Collapsed)
+    End Sub
+
+    Private Sub UpdateLoadCancelTheme()
+        If BtnLoadCancel Is Nothing Then Return
+        If ModSecret.IsDarkMode Then
+            BtnLoadCancel.Theme = MyIconButton.Themes.TitleBar
+            BtnLoadCancel.Opacity = 1
+        Else
+            BtnLoadCancel.Theme = MyIconButton.Themes.Black
+            BtnLoadCancel.Opacity = 0.65
+        End If
+        BtnLoadCancel.RefreshAnim()
     End Sub
 
 #End Region
@@ -161,6 +174,7 @@ Public Class PageLinkMain
 #Region "联机大厅 (Waiting)"
 
     Private Sub OnPageLoaded() Handles Me.Loaded
+        UpdateLoadCancelTheme()
         RefreshLobby()
         If AutoJoinCode IsNot Nothing Then
             Dim Pending As String = AutoJoinCode
@@ -405,9 +419,14 @@ Public Class PageLinkMain
         Dim Name As String = MyMsgBoxInput("新建好友网络", "给这个常驻房间起个名字。", HintText:="例如：周末养老服")
         If String.IsNullOrWhiteSpace(Name) Then Return
         Dim Room = LinkRoomStore.CreateRoom(Name.Trim(), True, GetCurrentDriveMode())
-        LinkRoomStore.Upsert(Room)
+        Dim ErrMsg As String = Nothing
+        Dim Renamed As Boolean = False
+        If Not LinkRoomStore.TryUpsert(Room, ErrMsg, Renamed) Then
+            Hint(ErrMsg, HintType.Red)
+            Return
+        End If
         RenderSavedRooms()
-        Hint($"已创建「{Room.Name}」", HintType.Green)
+        Hint(If(Renamed, $"名称已存在，已自动创建为「{Room.Name}」", $"已创建「{Room.Name}」"), HintType.Green)
     End Sub
 
     Private Sub BtnRoomImport_Click() Handles BtnRoomImport.Click
@@ -418,9 +437,13 @@ Public Class PageLinkMain
             Hint(ErrMsg, HintType.Red)
             Return
         End If
-        LinkRoomStore.Upsert(Room)
+        Dim Renamed As Boolean = False
+        If Not LinkRoomStore.TryUpsert(Room, ErrMsg, Renamed) Then
+            Hint(ErrMsg, HintType.Red)
+            Return
+        End If
         RenderSavedRooms()
-        Hint($"已导入「{Room.Name}」", HintType.Green)
+        Hint(If(Renamed, $"房间重名，已自动导入为「{Room.Name}」", $"已导入「{Room.Name}」"), HintType.Green)
     End Sub
 
     Private Sub RenderSavedRooms()
@@ -491,9 +514,11 @@ Public Class PageLinkMain
             Grid.SetColumn(BtnConnect, 2)
             Grid.Children.Add(BtnConnect)
 
-            Dim BtnToken As New MyButton With {
-                .Text = "口令", .Padding = New Thickness(9, 3, 9, 3),
-                .MinWidth = 50, .Margin = New Thickness(6, 0, 0, 0),
+            Dim BtnToken As New MyIconButton With {
+                .Width = 26, .Height = 26, .VerticalAlignment = VerticalAlignment.Center,
+                .Margin = New Thickness(6, 0, 0, 0),
+                .Theme = MyIconButton.Themes.Color, .LogoScale = 0.85,
+                .Logo = "M19,21H8V7H19M19,5H8A2,2 0 0,0 6,7V21A2,2 0 0,0 8,23H19A2,2 0 0,0 21,21V7A2,2 0 0,0 19,5M16,1H4A2,2 0 0,0 2,3V17H4V3H16V1Z",
                 .ToolTip = "复制 PHR1 分享口令"
             }
             AddHandler BtnToken.Click, Sub()
@@ -504,10 +529,12 @@ Public Class PageLinkMain
             Grid.SetColumn(BtnToken, 3)
             Grid.Children.Add(BtnToken)
 
-            Dim BtnRole As New MyButton With {
-                .Text = If(Room.PreferHost, "切成员", "切房主"),
-                .Padding = New Thickness(8, 3, 8, 3), .MinWidth = 54, .Margin = New Thickness(6, 0, 0, 0),
-                .ToolTip = "切换本机在此房间中的默认角色"
+            Dim BtnRole As New MyIconButton With {
+                .Width = 26, .Height = 26, .VerticalAlignment = VerticalAlignment.Center,
+                .Margin = New Thickness(4, 0, 0, 0),
+                .Theme = MyIconButton.Themes.Color, .LogoScale = 0.9,
+                .Logo = "M21,9L17,5V8H10V10H17V13M7,11L3,15L7,19V16H14V14H7V11Z",
+                .ToolTip = If(Room.PreferHost, "切换为成员（当前默认房主）", "切换为房主（当前默认成员）")
             }
             AddHandler BtnRole.Click, Sub()
                                           Room.PreferHost = Not Room.PreferHost
@@ -517,9 +544,11 @@ Public Class PageLinkMain
             Grid.SetColumn(BtnRole, 4)
             Grid.Children.Add(BtnRole)
 
-            Dim BtnDel As New MyButton With {
-                .Text = "删", .ColorType = MyButton.ColorState.Red,
-                .Padding = New Thickness(8, 3, 8, 3), .MinWidth = 36, .Margin = New Thickness(6, 0, 0, 0),
+            Dim BtnDel As New MyIconButton With {
+                .Width = 26, .Height = 26, .VerticalAlignment = VerticalAlignment.Center,
+                .Margin = New Thickness(4, 0, 0, 0),
+                .Theme = MyIconButton.Themes.Red, .LogoScale = 0.95,
+                .Logo = Logo.IconButtonDelete,
                 .ToolTip = "删除好友网络"
             }
             AddHandler BtnDel.Click, Sub()
@@ -559,6 +588,7 @@ Public Class PageLinkMain
 #Region "加载与失败 (Loading | Failed)"
 
     Private Sub SwitchToLoading(OldState As LinkStates)
+        UpdateLoadCancelTheme()
         LinkEngine.ClearLogs()
         NatProbeStarted = False
         TunProbeCounter = 0
@@ -571,6 +601,7 @@ Public Class PageLinkMain
     End Sub
 
     Private Sub SwitchToFailed(OldState As LinkStates)
+        UpdateLoadCancelTheme()
         LinkLoader.Cancel()
         CleanupSessionResources()
         UpdateProgressBar(1)
@@ -1246,11 +1277,16 @@ Public Class PageLinkMain
             .ManualPort = Session.ManualPort,
             .LastUsedUtc = DateTime.UtcNow.ToString("O")
         }
-        LinkRoomStore.Upsert(Saved)
+        Dim ErrMsg As String = Nothing
+        Dim Renamed As Boolean = False
+        If Not LinkRoomStore.TryUpsert(Saved, ErrMsg, Renamed) Then
+            Hint(ErrMsg, HintType.Red)
+            Return
+        End If
         Session.RoomId = Saved.Id
         Session.RoomName = Saved.Name
         RefreshConsoleUi()
-        Hint("已保存至好友网络", HintType.Green)
+        Hint(If(Renamed, $"房间重名，已保存为「{Saved.Name}」", "已保存至好友网络"), HintType.Green)
     End Sub
 
     Private Sub BtnMcChannelAction_Click() Handles BtnMcChannelAction.Click

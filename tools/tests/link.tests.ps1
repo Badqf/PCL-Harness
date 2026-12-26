@@ -278,6 +278,48 @@ try {
     $corrupt = $linkRoomStoreType.GetMethod('LoadAll').Invoke($null, @())
     Check 'LinkRoomStore recovers gracefully from corrupt JSON' ($corrupt.Count -eq 0)
 
+    $tryUpsert = $linkRoomStoreType.GetMethod('TryUpsert')
+    $maxRooms = [int]$linkRoomStoreType.GetField('MaxSavedRooms', [Reflection.BindingFlags]'Public,Static').GetRawConstantValue()
+    $mcDrive = [Enum]::Parse($linkDriveModeEnum, 'McNoTun')
+    $createRoom = $linkRoomStoreType.GetMethod('CreateRoom')
+
+    $alpha1 = $createRoom.Invoke($null, @('Alpha', $true, $mcDrive, 0))
+    $u1 = [object[]]@($alpha1, '', $false)
+    $okU1 = [bool]$tryUpsert.Invoke($null, $u1)
+    $alpha2 = $createRoom.Invoke($null, @('Alpha', $true, $mcDrive, 0))
+    $u2 = [object[]]@($alpha2, '', $false)
+    $okU2 = [bool]$tryUpsert.Invoke($null, $u2)
+    $alpha3 = $createRoom.Invoke($null, @('alpha (2)', $true, $mcDrive, 0))
+    $u3 = [object[]]@($alpha3, '', $false)
+    $okU3 = [bool]$tryUpsert.Invoke($null, $u3)
+    Check 'LinkRoomStore auto-numbers duplicate room names case-insensitively' ($okU1 -and (-not $u1[2]) -and $okU2 -and $u2[2] -and $alpha2.Name -eq 'Alpha (2)' -and $okU3 -and $u3[2] -and $alpha3.Name -eq 'Alpha (3)')
+
+    $dupCred = [Activator]::CreateInstance($linkSavedRoomType)
+    $dupCred.Name = 'Alpha'
+    $dupCred.NetworkName = $alpha1.NetworkName
+    $dupCred.NetworkSecret = $alpha1.NetworkSecret
+    $dupCred.PreferHost = $false
+    $dupCred.DriveMode = $mcDrive
+    $uDup = [object[]]@($dupCred, '', $false)
+    $okDup = [bool]$tryUpsert.Invoke($null, $uDup)
+    $afterDup = $linkRoomStoreType.GetMethod('LoadAll').Invoke($null, @())
+    $reloadedAlpha1 = $afterDup | Where-Object { $_.Id -eq $alpha1.Id } | Select-Object -First 1
+    Check 'LinkRoomStore updates same-credential room in place without duplicating' ($okDup -and (-not $uDup[2]) -and $afterDup.Count -eq 3 -and $reloadedAlpha1.Name -eq 'Alpha' -and (-not $reloadedAlpha1.PreferHost))
+
+    $fillOk = $true
+    for ($k = $afterDup.Count; $k -lt $maxRooms; $k++) {
+        $extra = $createRoom.Invoke($null, @(('Room-' + $k), $true, $mcDrive, 0))
+        $uk = [object[]]@($extra, '', $false)
+        if (-not [bool]$tryUpsert.Invoke($null, $uk)) { $fillOk = $false; break }
+    }
+    $overflow = $createRoom.Invoke($null, @('OverflowRoom', $true, $mcDrive, 0))
+    $uOver = [object[]]@($overflow, '', $false)
+    $okOver = [bool]$tryUpsert.Invoke($null, $uOver)
+    $uExistingAtCap = [object[]]@($dupCred, '', $false)
+    $dupCred.PreferHost = $true
+    $okExistingAtCap = [bool]$tryUpsert.Invoke($null, $uExistingAtCap)
+    Check 'LinkRoomStore enforces MaxSavedRooms cap while still allowing updates' ($fillOk -and (-not $okOver) -and (-not [string]::IsNullOrEmpty([string]$uOver[1])) -and $okExistingAtCap -and ($linkRoomStoreType.GetMethod('LoadAll').Invoke($null, @()).Count -eq $maxRooms))
+
     Write-Host '== 4. LinkNodeRegistry ==' -ForegroundColor Cyan
     $cachePath = Join-Path $tempRoot 'LinkNodesCache.json'
     $linkNodeRegType.GetField('CachePathOverride', [Reflection.BindingFlags]'NonPublic,Public,Static').SetValue($null, $cachePath)

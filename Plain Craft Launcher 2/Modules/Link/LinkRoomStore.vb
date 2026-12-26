@@ -1,11 +1,14 @@
 Imports System.IO
 Imports System.Text
+Imports System.Text.RegularExpressions
 Imports Newtonsoft.Json
 
 ''' <summary>
 ''' Radmin 风格常驻好友网络本地持久化存储（LinkRooms.json）。
 ''' </summary>
 Public Module LinkRoomStore
+
+    Public Const MaxSavedRooms As Integer = 50
 
     Private ReadOnly StoreLock As New Object()
 
@@ -74,8 +77,34 @@ Public Module LinkRoomStore
         }
     End Function
 
-    Public Sub Upsert(Room As LinkSavedRoom)
-        If Room Is Nothing OrElse String.IsNullOrWhiteSpace(Room.NetworkName) Then Return
+    Public Function EnsureUniqueRoomName(BaseName As String, ExistingRooms As IEnumerable(Of LinkSavedRoom), Optional ExcludeId As String = Nothing) As String
+        Dim Clean As String = If(BaseName, "").Trim()
+        If Clean.Length = 0 Then Clean = "未命名房间"
+        Dim Taken As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+        If ExistingRooms IsNot Nothing Then
+            For Each R As LinkSavedRoom In ExistingRooms
+                If R Is Nothing OrElse String.IsNullOrWhiteSpace(R.Name) Then Continue For
+                If Not String.IsNullOrEmpty(ExcludeId) AndAlso String.Equals(R.Id, ExcludeId, StringComparison.Ordinal) Then Continue For
+                Taken.Add(R.Name.Trim())
+            Next
+        End If
+        If Not Taken.Contains(Clean) Then Return Clean
+        Dim Stem As String = Regex.Replace(Clean, "\s*\(\d+\)$", "").Trim()
+        If Stem.Length = 0 Then Stem = Clean
+        Dim Seq As Integer = 2
+        While Taken.Contains($"{Stem} ({Seq})")
+            Seq += 1
+        End While
+        Return $"{Stem} ({Seq})"
+    End Function
+
+    Public Function TryUpsert(Room As LinkSavedRoom, ByRef ErrorMessage As String, Optional ByRef WasRenamed As Boolean = False) As Boolean
+        ErrorMessage = Nothing
+        WasRenamed = False
+        If Room Is Nothing OrElse String.IsNullOrWhiteSpace(Room.NetworkName) Then
+            ErrorMessage = "房间信息无效"
+            Return False
+        End If
         SyncLock StoreLock
             Dim All = LoadAll()
             If String.IsNullOrWhiteSpace(Room.Id) Then Room.Id = Guid.NewGuid().ToString("N")
@@ -85,12 +114,32 @@ Public Module LinkRoomStore
             If Idx >= 0 Then
                 Room.Id = All(Idx).Id
                 If String.IsNullOrEmpty(Room.CreatedUtc) Then Room.CreatedUtc = All(Idx).CreatedUtc
+                Dim CleanExisting As String = If(Room.Name, "").Trim()
+                If CleanExisting.Length = 0 Then CleanExisting = All(Idx).Name
+                Dim UniqueExisting As String = EnsureUniqueRoomName(CleanExisting, All, Room.Id)
+                WasRenamed = Not String.Equals(UniqueExisting, CleanExisting, StringComparison.Ordinal)
+                Room.Name = UniqueExisting
                 All(Idx) = Room
             Else
+                If All.Count >= MaxSavedRooms Then
+                    ErrorMessage = $"好友网络已达上限（最多 {MaxSavedRooms} 个），请先删除不常用的房间"
+                    Return False
+                End If
+                Dim OrigName As String = If(Room.Name, "").Trim()
+                Dim UniqueName As String = EnsureUniqueRoomName(OrigName, All, Nothing)
+                WasRenamed = Not String.Equals(UniqueName, OrigName, StringComparison.Ordinal)
+                Room.Name = UniqueName
                 All.Insert(0, Room)
             End If
             SaveAll(All)
+            Return True
         End SyncLock
+    End Function
+
+    Public Sub Upsert(Room As LinkSavedRoom)
+        Dim IgnoredErr As String = Nothing
+        Dim IgnoredRenamed As Boolean = False
+        TryUpsert(Room, IgnoredErr, IgnoredRenamed)
     End Sub
 
     Public Function Remove(Id As String) As Boolean
