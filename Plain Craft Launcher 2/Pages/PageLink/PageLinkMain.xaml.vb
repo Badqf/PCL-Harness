@@ -73,6 +73,7 @@ Public Class PageLinkMain
     Private LastInviteText As String = ""
     Private TunProbeCounter As Integer = 0
     Private NatProbeStarted As Boolean = False
+    Private CurrentHiddenNodeUrls As New List(Of String)
 
     Private WithEvents LinkLoader As New LoaderCombo(Of Integer)("联机", {
         New LoaderTask(Of Integer, Integer)("解析节点", AddressOf StepResolveNodes) With {.ProgressWeight = 12},
@@ -112,6 +113,7 @@ Public Class PageLinkMain
         End If
         LinkEngine.DeleteAddressFile()
         LinkEngine.StopAllProcesses()
+        CurrentHiddenNodeUrls = New List(Of String)
         Session = Nothing
     End Sub
 
@@ -574,10 +576,9 @@ Public Class PageLinkMain
         UpdateProgressBar(1)
         LabLoadTitle.Text = FailTitle
         Dim ExObj = LinkLoader.Error
-        Dim Msg As String = If(ExObj Is Nothing, "未知错误", ExObj.Message)
-        If Msg.StartsWith("$") Then Msg = Msg.Substring(1)
-        LabLoadDesc.Text = Msg
+        LabLoadDesc.Text = LinkEngine.ExtractUserErrorMessage(ExObj)
         PanFailActions.Visibility = Visibility.Visible
+        Dim Msg As String = LabLoadDesc.Text
         Dim IsNodeErr As Boolean = FailTitle.Contains("节点") OrElse Msg.Contains("跳板") OrElse Msg.Contains("节点")
         BtnFailDirect.Visibility = If(IsNodeErr AndAlso GetCurrentConnectionMode() <> LinkConnectionMode.DirectOnly, Visibility.Visible, Visibility.Collapsed)
         BtnFailNodes.Visibility = If(IsNodeErr, Visibility.Visible, Visibility.Collapsed)
@@ -726,6 +727,7 @@ Public Class PageLinkMain
             McListener.Start()
         End If
 
+        Dim DeviceId As String = GetOrCreateDeviceId()
         Dim IsRelayOnly As Boolean = (Session.ConnectionMode = LinkConnectionMode.ForceRelay)
         If Session.IsHost Then
             Session.SelfVirtualIp = LinkModels.LinkHostVirtualIp
@@ -743,14 +745,14 @@ Public Class PageLinkMain
                 End If
             End If
         ElseIf IsTun Then
-            Session.SelfVirtualIp = LinkEngine.ComputeStableJoinerTunIp(Identify.GetStableHashCode().ToString())
+            Session.SelfVirtualIp = LinkEngine.ComputeStableJoinerTunIp(DeviceId)
         End If
 
         Dim LatencyFirst As Boolean = (Settings.Get(Of Integer)("LinkLatencyMode") = 1)
-        Dim MachineId As String = Math.Abs(CLng(Identify.GetStableHashCode())).ToString("X").EnsureLength("0", 6)
         Dim DisplayName As String = Settings.Get(Of String)("LinkDisplayName")
-        Dim Args As String = LinkEngine.BuildEasyTierArguments(Session, LatencyFirst, MachineId, DisplayName, PreferIpv6 AndAlso Not IsRelayOnly)
+        Dim Args As String = LinkEngine.BuildEasyTierArguments(Session, LatencyFirst, DeviceId, DisplayName, PreferIpv6 AndAlso Not IsRelayOnly)
         Dim HiddenUrls = Session.SelectedNodes.Where(Function(n) n.HideAddress).Select(Function(n) n.Url).ToList()
+        CurrentHiddenNodeUrls = HiddenUrls
 
         LinkEngine.StartCoreProcess(Args, IsTun, AddressOf OnCoreLogLine, HiddenUrls)
         Task.Progress = 0.25
@@ -761,11 +763,19 @@ Public Class PageLinkMain
             Else
                 Thread.Sleep(900)
             End If
-            If Not LinkEngine.WaitPortListening(Session.DirectListenPort, 3000) Then
-                ' 自动换端口重试一次
+            If Not LinkEngine.IsProcessRunning Then
+                ' 仅在端口占用/异常退出时换端口重试一次
                 Dim OldPort = Session.DirectListenPort
                 Session.DirectListenPort = LinkEngine.PickBindablePorts(1, OldPort)(0)
-                Args = LinkEngine.BuildEasyTierArguments(Session, LatencyFirst, MachineId, DisplayName, PreferIpv6 AndAlso Not IsRelayOnly)
+                Args = LinkEngine.BuildEasyTierArguments(Session, LatencyFirst, DeviceId, DisplayName, PreferIpv6 AndAlso Not IsRelayOnly)
+                LinkEngine.StopAllProcesses()
+                Thread.Sleep(300)
+                LinkEngine.StartCoreProcess(Args, IsTun, AddressOf OnCoreLogLine, HiddenUrls)
+                If IsTun Then WaitTunReady(Session.SelfVirtualIp) Else Thread.Sleep(900)
+            ElseIf Not LinkEngine.WaitPortListening(Session.DirectListenPort, 3000) Then
+                Dim OldPort = Session.DirectListenPort
+                Session.DirectListenPort = LinkEngine.PickBindablePorts(1, OldPort)(0)
+                Args = LinkEngine.BuildEasyTierArguments(Session, LatencyFirst, DeviceId, DisplayName, PreferIpv6 AndAlso Not IsRelayOnly)
                 LinkEngine.StopAllProcesses()
                 Thread.Sleep(300)
                 LinkEngine.StartCoreProcess(Args, IsTun, AddressOf OnCoreLogLine, HiddenUrls)
@@ -795,7 +805,8 @@ Public Class PageLinkMain
             Return
         End If
 
-        ' 加入者等待连上房主
+        ' 加入者等待连上房主；常驻好友网络在跳板就绪时可直接先进控制台等待房主上线
+        Dim IsSavedRoom As Boolean = Not String.IsNullOrEmpty(Session.RoomId)
         UpdateLoadingText("4/4 正在连接房主…", "连接房主")
         Dim Waited As Integer = 0
         Do
@@ -815,9 +826,15 @@ Public Class PageLinkMain
                 Task.Progress = 1
                 Return
             End If
+            Dim RelayReady As Boolean = Session.Members.Any(Function(m) m.Role = LinkMemberRole.RelayNode AndAlso m.PingMs > 0)
+            If IsSavedRoom AndAlso RelayReady AndAlso Waited >= 10 Then
+                If IsTun Then WaitTunReady(Session.SelfVirtualIp)
+                Task.Progress = 1
+                Return
+            End If
             Task.Progress = Math.Min(0.95, 0.25 + Waited * 0.025)
             If Waited >= 50 Then
-                Throw New Exception("$连接房主超时。请检查邀请码、网络环境或尝试配置跳板节点。")
+                Throw New Exception("$连接房主超时：房主尚未进入该房间或已关闭。")
             End If
         Loop
     End Sub
@@ -835,9 +852,10 @@ Public Class PageLinkMain
     End Sub
 
     Private Sub OnCoreLogLine(Line As String)
-        LinkEngine.AppendLog(Line)
-        If Line.ContainsIgnoreCase("new peer connection added") OrElse Line.ContainsIgnoreCase("peer connection removed") Then
-            Logger.Info($"[Link] {Line}")
+        Dim SafeLine As String = LinkEngine.RedactArgumentsForLog(Line, CurrentHiddenNodeUrls)
+        LinkEngine.AppendLog(SafeLine)
+        If SafeLine.ContainsIgnoreCase("new peer connection added") OrElse SafeLine.ContainsIgnoreCase("peer connection removed") Then
+            Logger.Info($"[Link] {SafeLine}")
         End If
     End Sub
 
@@ -978,6 +996,11 @@ Public Class PageLinkMain
             LabBadgePath.Foreground = MakeBrush("#D97706")
             LabBadgePath.Text = If(RelayNode IsNot Nothing, "中继就绪", "连接中继")
             LabFinishPing.Text = If(RelayNode IsNot Nothing, If(RelayNode.PingMs >= 10, $"{RelayNode.PingMs:0} ms", $"{RelayNode.PingMs:0.0} ms"), "--")
+        ElseIf Not Session.IsHost AndAlso HostPeer Is Nothing Then
+            BadgeLinkPath.Background = MakeBrush("#1F3B82F6")
+            LabBadgePath.Foreground = MakeBrush("#2563EB")
+            LabBadgePath.Text = "等待房主"
+            LabFinishPing.Text = "--"
         Else
             BadgeLinkPath.Background = MakeBrush("#1F3B82F6")
             LabBadgePath.Foreground = MakeBrush("#2563EB")
@@ -1017,10 +1040,16 @@ Public Class PageLinkMain
             BtnFinishIp.Visibility = Visibility.Collapsed
         Else
             Dim JoinAddr As String = If(IsTun, $"{Session.HostVirtualIp}:{EffectivePort}", $"127.0.0.1:{Session.ClientPort}")
-            DotMcChannel.Fill = MakeBrush("#22C55E")
-            LabFinishDesc.Text = If(IsTun, $"虚拟地址：{JoinAddr}", $"已广播至多人游戏 · {JoinAddr}")
-            BtnMcChannelAction.Text = "复制"
-            BtnMcChannelAction.Visibility = Visibility.Visible
+            If HostPeer Is Nothing Then
+                DotMcChannel.Fill = MakeBrush("#3B82F6")
+                LabFinishDesc.Text = "等待房主上线"
+                BtnMcChannelAction.Visibility = Visibility.Collapsed
+            Else
+                DotMcChannel.Fill = MakeBrush("#22C55E")
+                LabFinishDesc.Text = If(IsTun, $"虚拟地址：{JoinAddr}", $"已广播至多人游戏 · {JoinAddr}")
+                BtnMcChannelAction.Text = "复制"
+                BtnMcChannelAction.Visibility = Visibility.Visible
+            End If
             LabFinishIp.Text = JoinAddr
             BtnFinishIp.Visibility = Visibility.Visible
             BtnFinishPort.Visibility = Visibility.Collapsed
@@ -1319,6 +1348,14 @@ Public Class PageLinkMain
 #End Region
 
 #Region "辅助方法"
+
+    Private Shared Function GetOrCreateDeviceId() As String
+        Dim Existing As String = If(Settings.Get(Of String)("LinkDeviceId"), "").Trim().ToUpperInvariant()
+        If Existing.Length = 6 Then Return Existing
+        Dim Generated As String = Guid.NewGuid().ToString("N").Substring(0, 6).ToUpperInvariant()
+        Settings.Set("LinkDeviceId", Generated)
+        Return Generated
+    End Function
 
     Private Shared Function GetCurrentConnectionMode() As LinkConnectionMode
         Dim Raw As Integer = Settings.Get(Of Integer)("LinkConnectionMode")

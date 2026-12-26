@@ -117,6 +117,7 @@ Public Class Settings
         New Setting("LinkPreferIpv6", True),
         New Setting("LinkClipboardAutoJoin", True),
         New Setting("LinkDisplayName", ""),
+        New Setting("LinkDeviceId", "", Source:=Sources.Registry),
         New Setting("LinkCustomPeer", ""),
         New Setting("LinkDirectMode", True),
         New Setting("LinkTunMode", False),

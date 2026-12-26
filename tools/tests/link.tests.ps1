@@ -397,6 +397,14 @@ try {
     $redacted = [string]$linkEngineType.GetMethod('RedactArgumentsForLog').Invoke($null, @($relayStr, $hiddenUrls))
     Check 'RedactArgumentsForLog removes hidden relay address' ((-not $redacted.Contains($hiddenHost)) -and (-not $redacted.Contains($relayRes.Nodes[0].Url)))
 
+    $tomlLine = 'uri = "tcp://' + $hiddenHost + ':11010" dst=tcp://' + $hiddenHost + ':11010'
+    $redactedToml = [string]$linkEngineType.GetMethod('RedactArgumentsForLog').Invoke($null, @($tomlLine, $hiddenUrls))
+    Check 'RedactArgumentsForLog removes relay IP from EasyTier stdout/TOML lines' (-not $redactedToml.Contains($hiddenHost))
+
+    $nestedEx = [Exception]::new('outer step failed', [Exception]::new('$inner user reason'))
+    $extracted = [string]$linkEngineType.GetMethod('ExtractUserErrorMessage').Invoke($null, @($nestedEx))
+    Check 'ExtractUserErrorMessage unwraps nested dollar-prefixed message' ($extracted -eq 'inner user reason')
+
     Write-Host '== 8. PageLinkMain Public Contract ==' -ForegroundColor Cyan
     $hasState = $null -ne $pageLinkMainType.GetField('LinkState', [Reflection.BindingFlags]'Public,Static')
     $hasJoin0 = $null -ne $pageLinkMainType.GetMethod('Join', [Reflection.BindingFlags]'Public,Static', $null, @(), $null)

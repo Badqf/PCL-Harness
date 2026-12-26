@@ -367,6 +367,29 @@ Public Module LinkEngine
         Return Safe
     End Function
 
+    ''' <summary>
+    ''' 提取异常链中最适合展示给用户的错误原因（优先提取带 `$` 前缀的业务错误，去掉外层“启动通道失败”等包装）。
+    ''' </summary>
+    Public Function ExtractUserErrorMessage(Ex As Exception) As String
+        If Ex Is Nothing Then Return "未知错误"
+        Dim Cur As Exception = Ex
+        Dim DollarMsg As String = Nothing
+        Dim LastMsg As String = Nothing
+        While Cur IsNot Nothing
+            Dim M As String = Cur.Message
+            If Not String.IsNullOrWhiteSpace(M) Then
+                If M.StartsWith("$", StringComparison.Ordinal) Then
+                    DollarMsg = M.Substring(1).Trim()
+                End If
+                LastMsg = M.Trim()
+            End If
+            Cur = Cur.InnerException
+        End While
+        If Not String.IsNullOrEmpty(DollarMsg) Then Return DollarMsg
+        If Not String.IsNullOrEmpty(LastMsg) Then Return LastMsg
+        Return "未知错误"
+    End Function
+
     ''' <summary>启动 EasyTier 内核（非管理员 TUN 时走提权脚本兜底）。</summary>
     Public Sub StartCoreProcess(Arguments As String, IsTun As Boolean, OnLogLine As Action(Of String), Optional HiddenUrls As IEnumerable(Of String) = Nothing)
         Dim Dir As String = GetEasyTierDir()
