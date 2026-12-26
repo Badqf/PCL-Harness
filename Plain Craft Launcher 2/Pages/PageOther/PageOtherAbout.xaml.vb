@@ -11,7 +11,6 @@
         IsLoaded = True
 
         ItemAboutPcl.Info = ItemAboutPcl.Info.Replace("%VERSION%", VersionDisplay).Replace("%VERSIONCODE%", VersionCode).Replace("%BRANCH%", CInt(BuildType))
-        ItemAboutPcl.Info &= "（PCL Harness 自编修改版，非官方发布）"
 
     End Sub
 
