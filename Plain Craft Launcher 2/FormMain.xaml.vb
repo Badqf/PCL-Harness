@@ -23,10 +23,6 @@ Public Class FormMain
         Dim FeatureList As New List(Of KeyValuePair(Of Integer, String))
         '统计更新日志条目
         If BuildType = BuildTypes.Release Then
-            If LastVersion < 476 Then 'PCL Harness 3.9.12
-                FeatureCount += 1
-                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
-            End If
             If LastVersion < 505 Then 'PCL Harness 3.13.6
                 FeatureCount += 4
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 社区资源列表（Mod、整合包、资源包、光影、数据包）加载提速：官方与镜像源自动对冲竞速并记住较快线路，默认首页支持本地缓存秒开与切页预加载。"))
@@ -203,6 +199,10 @@ Public Class FormMain
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(1, "新增: 插件能查询当前下载源，并把官方地址换算成镜像地址，不必自己维护镜像表。"))
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(1, "安全: 没有 files 权限的插件不再能往实例目录写文件；需要写入的插件要声明 instance.write，导出整合包要声明 modpack.export。"))
+            End If
+            If LastVersion < 476 Then 'PCL Harness 3.9.12
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 没有 files 权限的插件此前能往游戏实例目录里写任意文件（包括改版本 json、覆盖 mods 里的 jar），现在实例目录只能读，写文件必须声明新增的 instance.write 权限。"))
             End If
             If LastVersion < 475 Then 'PCL Harness 3.9.11
                 FeatureCount += 1
@@ -599,6 +599,11 @@ Public Class FormMain
                 FeatureCount += 1
                 BugCount += 3
             End If
+            ' PCL Harness 3.2.5+ 的版本块把已写入 FeatureList 的条目也计入了 FeatureCount/BugCount，
+            ' 这里扣除已入列表条数，只保留未列出的额外改动数，避免单版本全量展示仍多出汇总或跨版本双倍计数。
+            Dim HarnessExtra As Integer = Math.Max(0, FeatureCount + BugCount - FeatureList.Count)
+            BugCount = Math.Min(BugCount, HarnessExtra)
+            FeatureCount = Math.Max(0, HarnessExtra - BugCount)
             If LastVersion < 414 Then 'PCL Harness 3.2.4
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(5, "新增：插件 API v5（事件总线、强类型设置、权限白名单、DLL 校验）"))
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(4, "新增：微软正版登录（设备代码流）"))
@@ -846,28 +851,78 @@ Public Class FormMain
             End If
         End If
         '整理更新日志文本
-        Dim ContentList As New List(Of String)
-        Dim SortedFeatures = FeatureList.OrderByDescending(Function(f) f.Key).ToList
-        If Not SortedFeatures.Any() AndAlso FeatureCount = 0 AndAlso BugCount = 0 Then ContentList.Add("没有更新日志……")
-        For i = 0 To Math.Min(9, SortedFeatures.Count - 1) '最多取 10 项
-            ContentList.Add(SortedFeatures(i).Value)
-        Next
-        If SortedFeatures.Count > 10 Then FeatureCount += SortedFeatures.Count - 10
-        If FeatureCount > 0 OrElse BugCount > 0 Then
-            ContentList.Add(If(FeatureCount > 0, FeatureCount & " 项小调整与修改", "") &
-                If(FeatureCount > 0 AndAlso BugCount > 0, "，", "") &
-                If(BugCount > 0, "修复了 " & BugCount & " 个 Bug", "") &
-                "，详见完整更新日志")
-        End If
-        Dim Content As String = "· " & ContentList.Join(vbCrLf & "· ")
+        Dim IsSingleVersion As Boolean = (LastVersion >= VersionCode - 1)
+        Dim Content As String = FormatUpdateLogContent(FeatureList, FeatureCount, BugCount, IsSingleVersion)
+        Dim ChangelogUrl As String = GetUpdateLogUrl(LastVersion, VersionCode)
         '输出更新日志
         RunInNewThread(
         Sub()
             If MyMsgBox(Content, "PCL Harness 已更新至 " & VersionBaseName, "确定", "完整更新日志") = 2 Then
-                OpenWebsite("https://github.com/Badqf/PCL-Harness/releases/latest")
+                OpenWebsite(ChangelogUrl)
             End If
         End Sub, "UpdateLog Output")
     End Sub
+
+    ''' <summary>
+    ''' 将更新日志候选列表整理为弹窗正文：最多保留 MaxItems 条（默认 5 条），
+    ''' 若累计字数超过 SoftCharBudget（默认 300 字）则在不少于 MinItems 条（默认 3 条）处提前收口，
+    ''' 剩余条目与额外改动/修复统一汇总至末行。
+    ''' </summary>
+    Friend Shared Function FormatUpdateLogContent(
+        Entries As IList(Of KeyValuePair(Of Integer, String)),
+        ExtraFeatureCount As Integer,
+        BugCount As Integer,
+        IsSingleVersionUpgrade As Boolean,
+        Optional MaxItems As Integer = 5,
+        Optional MinItems As Integer = 3,
+        Optional SoftCharBudget As Integer = 300
+    ) As String
+        Dim Ordered As List(Of KeyValuePair(Of Integer, String))
+        If Entries Is Nothing Then
+            Ordered = New List(Of KeyValuePair(Of Integer, String))
+        ElseIf IsSingleVersionUpgrade Then
+            Ordered = Entries.OrderByDescending(Function(f) f.Key).ToList()
+        Else
+            ' 跨多版本升级时保持最新版本在前的顺序，避免旧版本高权重条目把最新更新挤下去
+            Ordered = Entries.ToList()
+        End If
+
+        Dim ContentList As New List(Of String)
+        Dim TotalChars As Integer = 0
+        Dim Limit As Integer = Math.Min(Math.Max(1, MaxItems), Ordered.Count)
+        For i As Integer = 0 To Limit - 1
+            Dim Text As String = If(Ordered(i).Value, "").Trim()
+            If Text.Length = 0 Then Continue For
+            If ContentList.Count >= MinItems AndAlso TotalChars + Text.Length > SoftCharBudget Then
+                Exit For
+            End If
+            ContentList.Add(Text)
+            TotalChars += Text.Length
+        Next
+
+        Dim HiddenCount As Integer = Math.Max(0, Ordered.Count - ContentList.Count)
+        Dim SummaryFeatures As Integer = Math.Max(0, ExtraFeatureCount) + HiddenCount
+        Dim SummaryBugs As Integer = Math.Max(0, BugCount)
+
+        If ContentList.Count = 0 AndAlso SummaryFeatures = 0 AndAlso SummaryBugs = 0 Then
+            ContentList.Add("没有更新日志……")
+        ElseIf SummaryFeatures > 0 OrElse SummaryBugs > 0 Then
+            Dim Prefix As String = If(ContentList.Count > 0, "另有 ", "")
+            Dim FeaturePart As String = If(SummaryFeatures > 0, $"{SummaryFeatures} 项更新与修改", "")
+            Dim BugPart As String = If(SummaryBugs > 0, $"修复了 {SummaryBugs} 个 Bug", "")
+            Dim Sep As String = If(FeaturePart.Length > 0 AndAlso BugPart.Length > 0, "，", "")
+            ContentList.Add($"{Prefix}{FeaturePart}{Sep}{BugPart}，详见完整更新日志")
+        End If
+
+        Return "· " & String.Join(vbCrLf & "· ", ContentList)
+    End Function
+
+    Friend Shared Function GetUpdateLogUrl(LastVersion As Integer, CurrentVersion As Integer) As String
+        If LastVersion >= CurrentVersion - 1 Then
+            Return "https://github.com/Badqf/PCL-Harness/releases/latest"
+        End If
+        Return "https://github.com/Badqf/PCL-Harness/releases"
+    End Function
 
     '窗口加载
     Private IsWindowLoadFinished As Boolean = False
