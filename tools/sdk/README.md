@@ -1,10 +1,12 @@
 # PCL Harness 插件开发包（SDK）{{VERSION}}
 
-对应启动器版本：**PCL Harness {{VERSION}}**（插件 API v11）。
+对应启动器版本：**PCL Harness {{VERSION}}**（插件 API v13）。
 
 ## 包里有什么
 
 - `PLUGIN-DEV.md`：完整开发指南（接口、权限、宿主 API、内嵌 UI、热重载、FAQ）
+- API v13：实例只读快照与详情（`Host.Instances`）、游玩会话与崩溃报告事件、结构化页面切换（`Host.CurrentPage` 及侧栏子页面事件）
+- API v12：HTTP 响应层、下载任务表与进度事件、后台有序事件投递与时间戳
 - API v11：任务完成回调（只订阅自己这次任务）、整合包可选文件清单与选择、装进已有实例并报告覆盖冲突、直接传 http(s) 整合包地址、安装 Quilt 整合包
 - API v10：内置功能页（下载 / 联机）默认关闭，插件用 `EnableBuiltInPage(1|2)` 重新启用，详见 `PLUGIN-DEV.md` 的「API v10」一节
 - API v6 / v7：事件总线（13 类事件、优先级、一次性、异常隔离）、插件间服务注册、后台任务与进度、`PclPluginBase` 便捷基类、依赖版本约束（`其它id@>=1.2`）、插件页「开发模式」实时日志与命令回显；v7 起权限必须在 `plugin.json` 里显式声明

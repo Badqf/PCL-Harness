@@ -23,6 +23,14 @@ Public Class FormMain
         Dim FeatureList As New List(Of KeyValuePair(Of Integer, String))
         '统计更新日志条目
         If BuildType = BuildTypes.Release Then
+            If LastVersion < 506 Then 'PCL Harness 3.14.0
+                FeatureCount += 5
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "新增: 重写联机模块，支持常驻好友网络与口令分享、MC 局域网免管理员自动桥接，内置官方跳板兜底与强制中继模式切换。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "新增: 联机成员自动套用 MC 账号昵称并标记正版 / 离线 / 外置与重名撞名，辅助操作改为图标按钮并优化暗色取消键。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "新增: 插件框架升级至 API v13，新增实例只读查询、游玩会话与崩溃报告事件及结构化页面切换，同步更新插件 SDK。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 重写「关于与鸣谢」页面文案与版权许可声明，更新开发者信息并补全 EasyTier 许可条目。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 限制跨版本更新提示弹窗的展示条数与长度，多余改动归入末行汇总，并修复跨版本排序倒挂与重复计数问题。"))
+            End If
             If LastVersion < 505 Then 'PCL Harness 3.13.6
                 FeatureCount += 4
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 社区资源列表（Mod、整合包、资源包、光影、数据包）加载提速：官方与镜像源自动对冲竞速并记住较快线路，默认首页支持本地缓存秒开与切页预加载。"))
