@@ -341,7 +341,7 @@ try {
     $ctxDirect.RpcPort = 21001
     $ctxDirect.DirectListenPort = 11011
     $directStr = [string]$buildArgs.Invoke($null, @($ctxDirect, $true, 'abc123', 'Steve', $true))
-    Check 'BuildEasyTierArguments DirectOnly TUN enables broadcast relay & IPv6 listener' ((-not $directStr.Contains('--no-tun')) -and $directStr.Contains('--enable-udp-broadcast-relay true') -and $directStr.Contains('--p2p-only true') -and $directStr.Contains('tcp://[::]:11011') -and $directStr.Contains('--latency-first'))
+    Check 'BuildEasyTierArguments DirectOnly TUN enables broadcast relay & avoids duplicate IPv6 listener' ((-not $directStr.Contains('--no-tun')) -and $directStr.Contains('--enable-udp-broadcast-relay true') -and $directStr.Contains('--p2p-only true') -and $directStr.Contains('tcp://0.0.0.0:11011') -and $directStr.Contains('udp://0.0.0.0:11011') -and (-not $directStr.Contains('tcp://[::]:11011')) -and (-not $directStr.Contains('udp://[::]:11011')) -and $directStr.Contains('--latency-first'))
 
     # Regression test for historical Bug #2: TUN host 10.114.114.1/24 must classify as Host (not Misc/RelayNode)!
     $cliJson = '[{"hostname":"M-XYZ123-Alex","cost":"Local","ipv4":"10.114.114.12/24","lat_ms":"0","nat_type":"FullCone"},{"hostname":"H-639C-ABC123-Steve","cost":"p2p","ipv4":"10.114.114.1/24","lat_ms":"18.5","nat_type":"PortRestricted","tunnel_proto":"udp"},{"hostname":"relay-cn","cost":"relay(1)","ipv4":"","lat_ms":"64.0","nat_type":"OpenInternet"}]'

@@ -332,7 +332,8 @@ Public Module LinkMcLanService
     End Class
 
     ''' <summary>
-    ''' 加入者侧 MC 局域网广播器：同时发往 127.0.0.1:4445 与多播 224.0.2.60:4445。
+    ''' 加入者侧 MC 局域网广播器：仅发往 127.0.0.1:4445（与 --port-forward 回环监听一致），
+    ''' 避免多播报文从非回环网卡（如 Radmin VPN）被 MC 重复识别出第二条不可达记录。
     ''' </summary>
     Public Class McLanBroadcaster
         Implements IDisposable
@@ -340,7 +341,6 @@ Public Module LinkMcLanService
         Private BroadcastTimer As Timer
         Private Socket As Socket
         Private ReadOnly LoopbackEp As New IPEndPoint(IPAddress.Loopback, McLanPort)
-        Private ReadOnly MulticastEp As New IPEndPoint(IPAddress.Parse(McMulticastGroup), McLanPort)
         Private Disposed As Boolean = False
 
         Public Property Motd As String = "PCL 联机房间"
@@ -364,10 +364,6 @@ Public Module LinkMcLanService
             Dim Bytes As Byte() = Encoding.UTF8.GetBytes(BuildLanBroadcastPayload(Motd, LocalPort))
             Try
                 Socket.SendTo(Bytes, SocketFlags.None, LoopbackEp)
-            Catch
-            End Try
-            Try
-                Socket.SendTo(Bytes, SocketFlags.None, MulticastEp)
             Catch
             End Try
         End Sub

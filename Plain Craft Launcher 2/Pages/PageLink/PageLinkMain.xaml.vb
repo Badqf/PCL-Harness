@@ -383,12 +383,6 @@ Public Class PageLinkMain
         End If
         If Not EnsureAdminForTunIfNeeded() Then Return
         Dim EffectiveMode = GetCurrentConnectionMode()
-        ' 若邀请里自带直连地址且未配置节点，自动走直连端点
-        If Parsed.DirectEndpoints.Count > 0 AndAlso EffectiveMode = LinkConnectionMode.Auto AndAlso
-           LinkNodeRegistry.ParseCustomPeers(Settings.Get(Of String)("LinkCustomPeer")).Count = 0 AndAlso
-           String.IsNullOrWhiteSpace(Settings.Get(Of String)("LinkNodeIndexUrl")) Then
-            EffectiveMode = LinkConnectionMode.DirectOnly
-        End If
         Session = New LinkSessionContext With {
             .RoomName = If(String.IsNullOrWhiteSpace(Parsed.RoomName), Parsed.NetworkName, Parsed.RoomName),
             .IsHost = False,
@@ -776,6 +770,9 @@ Public Class PageLinkMain
                 Thread.Sleep(300)
                 LinkEngine.StartCoreProcess(Args, IsTun, AddressOf OnCoreLogLine, HiddenUrls)
                 If IsTun Then WaitTunReady(Session.SelfVirtualIp) Else Thread.Sleep(900)
+            End If
+            If Not LinkEngine.IsProcessRunning Then
+                Throw New Exception("$联机内核启动失败。" & vbCrLf & String.Join(vbCrLf, LinkEngine.GetRecentLogs(8)))
             End If
             If IsRelayOnly Then
                 UpdateLoadingText("4/4 连接跳板节点…", "连接跳板")

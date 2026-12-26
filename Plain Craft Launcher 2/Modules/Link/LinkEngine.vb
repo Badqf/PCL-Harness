@@ -137,11 +137,10 @@ Public Module LinkEngine
         Args.Append($" --hostname={HostName}")
 
         If Ctx.ConnectionMode = LinkConnectionMode.DirectOnly Then
+            ' EasyTier v2.6.4 在 Windows 上会自动将 0.0.0.0 扩展监听为 IPv4 + IPv6 双栈；
+            ' 显式重复传 [::] 会触发 os error 10022 (WSAEINVAL) 导致内核立即退出。
             Dim ListenPort As Integer = If(Ctx.DirectListenPort > 0, Ctx.DirectListenPort, 11010)
             Args.Append($" --listeners tcp://0.0.0.0:{ListenPort} udp://0.0.0.0:{ListenPort}")
-            If EnableIpv6Listener Then
-                Args.Append($" tcp://[::]:{ListenPort} udp://[::]:{ListenPort}")
-            End If
             Args.Append(" --p2p-only true --stun-servers """"")
         ElseIf Ctx.ConnectionMode = LinkConnectionMode.ForceRelay Then
             ' 强制跳板中继：禁用 P2P 打洞且仅监听回环，确保不走局域网/IPv6/UPnP 旁路直连
@@ -151,9 +150,6 @@ Public Module LinkEngine
             Dim ListenPort As Integer = If(Ctx.DirectListenPort > 0, Ctx.DirectListenPort, 0)
             If ListenPort > 0 Then
                 Args.Append($" --listeners tcp://0.0.0.0:{ListenPort} udp://0.0.0.0:{ListenPort}")
-                If EnableIpv6Listener Then
-                    Args.Append($" tcp://[::]:{ListenPort} udp://[::]:{ListenPort}")
-                End If
             End If
         End If
 

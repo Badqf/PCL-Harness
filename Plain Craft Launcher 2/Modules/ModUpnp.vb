@@ -51,6 +51,13 @@ Public Module ModUpnp
                 FailReason = "无法读取路由器公网 IP"
                 Return False
             End If
+            If Not IsPublicIPv4(ExtIp) Then
+                LastIgd = Igd
+                LastMappedPort = InternalPort
+                TryDeletePortMapping(InternalPort)
+                FailReason = "路由器外网为内网地址（双层 NAT）"
+                Return False
+            End If
             LastIgd = Igd
             LastMappedPort = InternalPort
             PublicEndpoint = $"{ExtIp}:{InternalPort}"
