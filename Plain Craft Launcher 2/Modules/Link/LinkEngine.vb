@@ -143,6 +143,10 @@ Public Module LinkEngine
                 Args.Append($" tcp://[::]:{ListenPort} udp://[::]:{ListenPort}")
             End If
             Args.Append(" --p2p-only true --stun-servers """"")
+        ElseIf Ctx.ConnectionMode = LinkConnectionMode.ForceRelay Then
+            ' 强制跳板中继：禁用 P2P 打洞且仅监听回环，确保不走局域网/IPv6/UPnP 旁路直连
+            Dim ListenPort As Integer = If(Ctx.DirectListenPort > 0, Ctx.DirectListenPort, 11010)
+            Args.Append($" --listeners tcp://127.0.0.1:{ListenPort} --disable-p2p")
         Else
             Dim ListenPort As Integer = If(Ctx.DirectListenPort > 0, Ctx.DirectListenPort, 0)
             If ListenPort > 0 Then
@@ -180,8 +184,8 @@ Public Module LinkEngine
             End If
         End If
 
-        ' 加入者直连地址（DirectOnly 或口令携带了直连地址时优先尝试）
-        If Not Ctx.IsHost AndAlso Ctx.DirectPeerEndpoints.Count > 0 Then
+        ' 加入者直连地址（ForceRelay 模式下禁止添加直连端点，确保流量经跳板）
+        If Not Ctx.IsHost AndAlso Ctx.ConnectionMode <> LinkConnectionMode.ForceRelay AndAlso Ctx.DirectPeerEndpoints.Count > 0 Then
             For Each Ep As String In Ctx.DirectPeerEndpoints.Distinct(StringComparer.OrdinalIgnoreCase)
                 Dim Scheme As String = Nothing, Host As String = Nothing, Port As Integer = 0, IsIpv6 As Boolean = False
                 If LinkEndpoint.TryParse(Ep, Scheme, Host, Port, IsIpv6) Then
@@ -351,11 +355,27 @@ Public Module LinkEngine
         End Get
     End Property
 
+    ''' <summary>对命令行日志脱敏，将默认/隐藏节点的明文地址替换为「[默认节点]」。</summary>
+    Public Function RedactArgumentsForLog(Arguments As String, HiddenUrls As IEnumerable(Of String)) As String
+        If String.IsNullOrEmpty(Arguments) OrElse HiddenUrls Is Nothing Then Return Arguments
+        Dim Safe As String = Arguments
+        For Each Url As String In HiddenUrls
+            If String.IsNullOrWhiteSpace(Url) Then Continue For
+            Safe = Safe.Replace(Url, "[默认节点]")
+            Dim Scheme As String = Nothing, Host As String = Nothing, Port As Integer = 0, IsIpv6 As Boolean = False
+            If LinkEndpoint.TryParse(Url, Scheme, Host, Port, IsIpv6) Then
+                Safe = Safe.Replace(LinkEndpoint.FormatEndpoint(Host, Port), "[默认节点]")
+                If Not String.IsNullOrEmpty(Host) Then Safe = Safe.Replace(Host, "[默认节点]")
+            End If
+        Next
+        Return Safe
+    End Function
+
     ''' <summary>启动 EasyTier 内核（非管理员 TUN 时走提权脚本兜底）。</summary>
-    Public Sub StartCoreProcess(Arguments As String, IsTun As Boolean, OnLogLine As Action(Of String))
+    Public Sub StartCoreProcess(Arguments As String, IsTun As Boolean, OnLogLine As Action(Of String), Optional HiddenUrls As IEnumerable(Of String) = Nothing)
         Dim Dir As String = GetEasyTierDir()
         If IsTun AndAlso Not IsCurrentProcessAdmin() Then
-            StartProcessElevated(Dir, Arguments, OnLogLine)
+            StartProcessElevated(Dir, Arguments, OnLogLine, HiddenUrls)
             Return
         End If
         Dim Info As New ProcessStartInfo With {
@@ -368,7 +388,7 @@ Public Module LinkEngine
             .StandardOutputEncoding = Encoding.UTF8,
             .StandardErrorEncoding = Encoding.UTF8
         }
-        Logger.Info($"启动 EasyTier：{Arguments}")
+        Logger.Info($"启动 EasyTier：{RedactArgumentsForLog(Arguments, HiddenUrls)}")
         ProcessCore = New Process With {.StartInfo = Info}
         ProcessOutputHandle = New AutoResetEvent(False)
         ProcessErrorHandle = New AutoResetEvent(False)
@@ -397,7 +417,7 @@ Public Module LinkEngine
         ProcessCore.BeginErrorReadLine()
     End Sub
 
-    Private Sub StartProcessElevated(Dir As String, Arguments As String, OnLogLine As Action(Of String))
+    Private Sub StartProcessElevated(Dir As String, Arguments As String, OnLogLine As Action(Of String), Optional HiddenUrls As IEnumerable(Of String) = Nothing)
         Dim ExePath As String = Path.Combine(Dir, "联机模块.exe")
         TunLogFile = Path.Combine(Dir, "link-console.log")
         TunLogOffset = 0
@@ -419,7 +439,7 @@ Public Module LinkEngine
             .WindowStyle = ProcessWindowStyle.Hidden,
             .WorkingDirectory = Dir
         }
-        Logger.Info($"以管理员权限启动 EasyTier：{Arguments}")
+        Logger.Info($"以管理员权限启动 EasyTier：{RedactArgumentsForLog(Arguments, HiddenUrls)}")
         ProcessCore = Process.Start(Info)
         StartTunLogPump(OnLogLine)
     End Sub
@@ -700,6 +720,10 @@ Public Module LinkEngine
         Sb.AppendLine($"管理员权限：{If(IsCurrentProcessAdmin(), "是", "否")}")
         Sb.AppendLine($"NAT：{If(Ctx.SelfNatType <> LinkNatType.Unknown AndAlso Ctx.SelfNatType <> LinkNatType.Pending, LinkModels.DescribeNat(Ctx.SelfNatType), If(String.IsNullOrEmpty(Ctx.StunNatSummary), ProbeNatByStun(), Ctx.StunNatSummary))}")
         Sb.AppendLine($"节点源：{Ctx.NodeSourceLabel} ({Ctx.SelectedNodes.Count} 个)")
+        For Each N As LinkNodeEntry In Ctx.SelectedNodes.Take(3)
+            Dim LatText As String = If(N.LatencyMs >= 0, $"{N.LatencyMs} ms", "未测")
+            Sb.AppendLine($"  · {If(String.IsNullOrWhiteSpace(N.Name), "官方节点", N.Name)} ({LatText})")
+        Next
         If Not String.IsNullOrEmpty(Ctx.GlobalIpv6Endpoint) Then Sb.AppendLine($"IPv6 端点：已就绪（{ModUpnp.MaskIp(ExtractHostOnly(Ctx.GlobalIpv6Endpoint))}）")
         If Not String.IsNullOrEmpty(Ctx.UpnpPublicEndpoint) Then Sb.AppendLine($"UPnP 映射：已就绪（{ModUpnp.MaskIp(ExtractHostOnly(Ctx.UpnpPublicEndpoint))}）")
         Sb.AppendLine()

@@ -35,6 +35,29 @@ Public Module LinkModels
         "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-{arch}-v2.6.4.zip"
     }
 
+    ''' <summary>默认官方节点清单地址（按优先级回退）。</summary>
+    Public ReadOnly LinkDefaultNodeIndexUrls As String() = {
+        "https://badqf.github.io/PCL-Harness/link-nodes.json",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/Badqf/PCL-Harness/main/site/link-nodes.json",
+        "https://raw.githubusercontent.com/Badqf/PCL-Harness/main/site/link-nodes.json"
+    }
+
+    ''' <summary>内置默认兜底节点（远程清单与缓存均不可达时使用；对用户隐藏地址）。</summary>
+    Public Function CreateBuiltinFallbackNodes() As List(Of LinkNodeEntry)
+        Return New List(Of LinkNodeEntry) From {
+            New LinkNodeEntry With {
+                .Id = "cn-hz-builtin",
+                .Name = "官方默认节点（杭州）",
+                .Url = "tcp://47.114.49.61:11010",
+                .Region = "CN-HZ",
+                .AllowRelay = True,
+                .Enabled = True,
+                .HideAddress = True,
+                .LatencyMs = -1
+            }
+        }
+    End Function
+
     Public Enum LinkConnectionMode
         ''' <summary>自动：自定义节点优先，否则使用远程节点并发测速，STUN 打洞 + 必要时中继。</summary>
         Auto = 0
@@ -42,6 +65,8 @@ Public Module LinkModels
         DirectOnly = 1
         ''' <summary>仅使用用户自定义节点。</summary>
         CustomNodeOnly = 2
+        ''' <summary>强制跳板中继：禁用 P2P，适合网络调试与强 NAT 兜底。</summary>
+        ForceRelay = 3
     End Enum
 
     Public Enum LinkDriveMode
@@ -93,6 +118,8 @@ Public Module LinkModels
         Public Property Region As String = ""
         Public Property AllowRelay As Boolean = True
         Public Property Enabled As Boolean = True
+        ''' <summary>是否在界面、诊断与日志中隐藏明文地址（官方默认节点为 True）。</summary>
+        Public Property HideAddress As Boolean = False
         ''' <summary>TCP 握手延迟（毫秒）；-1 表示未测试或不可达。</summary>
         Public Property LatencyMs As Integer = -1
     End Class

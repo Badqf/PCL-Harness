@@ -73,10 +73,16 @@
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <Ellipse x:Name="DotLobbyStatus" Width="8" Height="8" Fill="#9CA3AF" VerticalAlignment="Center" Margin="0,0,9,0" />
-                            <TextBlock x:Name="LabLobbyMode" Grid.Column="1" Text="自动打洞" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource ColorBrush2}" VerticalAlignment="Center" />
+                            <Ellipse x:Name="DotLobbyStatus" Width="8" Height="8" Fill="#22C55E" VerticalAlignment="Center" Margin="0,0,9,0" />
+                            <local:MyComboBox x:Name="ComboLobbyMode" Grid.Column="1" MinWidth="102" Height="26" VerticalAlignment="Center"
+                                              ToolTip="切换连接模式">
+                                <local:MyComboBoxItem Content="自动打洞" />
+                                <local:MyComboBoxItem Content="纯直连" />
+                                <local:MyComboBoxItem Content="仅自定义" />
+                                <local:MyComboBoxItem Content="跳板中继" />
+                            </local:MyComboBox>
                             <Border x:Name="BadgeLobbyNode" Grid.Column="2" Margin="10,0,0,0" CornerRadius="8" Padding="8,2" Background="{DynamicResource ColorBrush7}" VerticalAlignment="Center">
-                                <TextBlock x:Name="LabLobbyNode" Text="节点待配置" FontSize="11.5" Foreground="{DynamicResource ColorBrush2}" />
+                                <TextBlock x:Name="LabLobbyNode" Text="官方节点" FontSize="11.5" Foreground="{DynamicResource ColorBrush2}" />
                             </Border>
                             <Border x:Name="BadgeLobbyIpv6" Grid.Column="3" HorizontalAlignment="Left" Margin="8,0,0,0" CornerRadius="8" Padding="8,2" Background="#1F22C55E" VerticalAlignment="Center" Visibility="Collapsed">
                                 <TextBlock x:Name="LabLobbyIpv6" Text="IPv6" FontSize="11.5" Foreground="#16A34A" FontWeight="SemiBold" />

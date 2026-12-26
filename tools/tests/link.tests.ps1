@@ -364,7 +364,40 @@ try {
     $hasTunReady = [bool]$linkEngineType.GetMethod('HasRequiredBinaries').Invoke($null, @($coreDir, $true))
     Check 'HasRequiredBinaries skips Packet.dll and checks wintun.dll only for TUN' ($hasNoTun -and (-not $hasTunMissing) -and $hasTunReady)
 
-    Write-Host '== 7. PageLinkMain Public Contract ==' -ForegroundColor Cyan
+    Write-Host '== 7. Default Relay Manifest, ForceRelay & Log Redaction ==' -ForegroundColor Cyan
+    [string]$siteManifestPath = Join-Path $repo 'site\link-nodes.json'
+    $siteManifestRaw = [IO.File]::ReadAllText($siteManifestPath, [Text.Encoding]::UTF8)
+    $siteParsed = $linkNodeRegType.GetMethod('ParseRemoteManifestJson').Invoke($null, @($siteManifestRaw))
+    Check 'site/link-nodes.json parses cleanly with HideAddress=True' ($siteParsed.Nodes.Count -ge 1 -and $siteParsed.Nodes[0].HideAddress -and $siteParsed.Nodes[0].AllowRelay)
+
+    $linkNodeRegType.GetField('HttpFetchOverride', [Reflection.BindingFlags]'NonPublic,Public,Static').SetValue($null, [PclLinkTests.Probes]::MakeThrowingFetcher())
+    $linkNodeRegType.GetField('EnableBuiltinFallback', [Reflection.BindingFlags]'NonPublic,Public,Static').SetValue($null, $true)
+    $emptyCachePath = Join-Path $tempRoot 'empty-cache.json'
+    $linkNodeRegType.GetField('CachePathOverride', [Reflection.BindingFlags]'NonPublic,Public,Static').SetValue($null, $emptyCachePath)
+    $relayRes = $linkNodeRegType.GetMethod('ResolveNodes').Invoke($null, @([Enum]::Parse($linkConnModeEnum, 'ForceRelay'), '', '', $true, 500))
+    Check 'ForceRelay falls back to builtin hidden node when remote unavailable' ($relayRes.Nodes.Count -eq 1 -and $relayRes.Nodes[0].HideAddress)
+
+    $ctxRelay = [Activator]::CreateInstance($linkSessionType)
+    $ctxRelay.IsHost = $false
+    $ctxRelay.ConnectionMode = [Enum]::Parse($linkConnModeEnum, 'ForceRelay')
+    $ctxRelay.DriveMode = [Enum]::Parse($linkDriveModeEnum, 'McNoTun')
+    $ctxRelay.NetworkName = 'PH-RELAY1'
+    $ctxRelay.NetworkSecret = 'SECRET'
+    $ctxRelay.RpcPort = 21002
+    $ctxRelay.ClientPort = 28000
+    $ctxRelay.BridgePort = 25500
+    $ctxRelay.DirectListenPort = 11012
+    $ctxRelay.DirectPeerEndpoints.Add('203.0.113.5:11010')
+    $ctxRelay.SelectedNodes.Add($relayRes.Nodes[0])
+    $relayStr = [string]$buildArgs.Invoke($null, @($ctxRelay, $false, 'abc123', 'Alex', $true))
+    Check 'BuildEasyTierArguments ForceRelay disables P2P, uses loopback listener, and omits direct peers' ($relayStr.Contains('--disable-p2p') -and $relayStr.Contains('tcp://127.0.0.1:11012') -and (-not $relayStr.Contains('[::]:11012')) -and (-not $relayStr.Contains('203.0.113.5')))
+
+    $hiddenUrls = [string[]]@($relayRes.Nodes[0].Url)
+    $hiddenHost = ([Uri]$relayRes.Nodes[0].Url).Host
+    $redacted = [string]$linkEngineType.GetMethod('RedactArgumentsForLog').Invoke($null, @($relayStr, $hiddenUrls))
+    Check 'RedactArgumentsForLog removes hidden relay address' ((-not $redacted.Contains($hiddenHost)) -and (-not $redacted.Contains($relayRes.Nodes[0].Url)))
+
+    Write-Host '== 8. PageLinkMain Public Contract ==' -ForegroundColor Cyan
     $hasState = $null -ne $pageLinkMainType.GetField('LinkState', [Reflection.BindingFlags]'Public,Static')
     $hasJoin0 = $null -ne $pageLinkMainType.GetMethod('Join', [Reflection.BindingFlags]'Public,Static', $null, @(), $null)
     $hasJoin1 = $null -ne $pageLinkMainType.GetMethod('Join', [Reflection.BindingFlags]'Public,Static', $null, @([string]), $null)

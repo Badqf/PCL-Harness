@@ -34,6 +34,9 @@ Public Module LinkNodeRegistry
     ''' <summary>供单元测试注入 HTTP 拉取委托 (url) -&gt; jsonText。</summary>
     Friend HttpFetchOverride As Func(Of String, String) = Nothing
 
+    ''' <summary>是否允许在远程清单与缓存均为空时回退至内置官方节点。</summary>
+    Friend EnableBuiltinFallback As Boolean = True
+
     Public Function GetCachePath() As String
         If Not String.IsNullOrEmpty(CachePathOverride) Then Return CachePathOverride
         Return Path.Combine(Paths.AppDataThenName, "LinkNodesCache.json")
@@ -96,11 +99,12 @@ Public Module LinkNodeRegistry
                 If Not Seen.Add(Normalized) Then Continue For
                 Res.Nodes.Add(New LinkNodeEntry With {
                     .Id = If(Obj("id")?.ToString(), Normalized),
-                    .Name = If(Obj("name")?.ToString(), Normalized),
+                    .Name = If(Obj("name")?.ToString(), "官方节点"),
                     .Url = Normalized,
                     .Region = If(Obj("region")?.ToString(), ""),
                     .AllowRelay = If(Obj("relay") IsNot Nothing, Obj("relay").Value(Of Boolean)(), True),
                     .Enabled = True,
+                    .HideAddress = True,
                     .LatencyMs = -1
                 })
             Next
@@ -133,7 +137,7 @@ Public Module LinkNodeRegistry
             Return Res
         End If
 
-        ' Auto 模式：自定义节点优先，再合并远程清单（有配置地址时才拉取）
+        ' Auto / ForceRelay 模式：自定义节点优先，再拉取远程清单（留空时走官方默认多源），最后回退内置默认节点
         Dim Merged As New List(Of LinkNodeEntry)
         Dim Seen As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
         For Each C In CustomNodes
@@ -141,20 +145,27 @@ Public Module LinkNodeRegistry
         Next
 
         Dim CleanIndexUrl As String = If(RemoteIndexUrl, "").Trim()
-        If CleanIndexUrl.Length > 0 Then
-            Dim RemoteRes = FetchRemoteManifest(CleanIndexUrl)
-            If RemoteRes IsNot Nothing Then
-                Res.EasyTierVersion = RemoteRes.EasyTierVersion
-                Res.DownloadUrls = RemoteRes.DownloadUrls
-                Res.FromCache = RemoteRes.FromCache
-                For Each N In RemoteRes.Nodes
-                    If Seen.Add(N.Url) Then Merged.Add(N)
-                Next
-                Res.SourceLabel = If(CustomNodes.Count > 0, "自定义 + 远程", If(RemoteRes.FromCache, "本地缓存", "远程清单"))
-            Else
-                Res.SourceLabel = If(CustomNodes.Count > 0, "自定义节点", "待配置节点")
-            End If
-        Else
+        Dim IndexUrls As List(Of String) = If(CleanIndexUrl.Length > 0,
+            New List(Of String) From {CleanIndexUrl},
+            LinkModels.LinkDefaultNodeIndexUrls.ToList())
+
+        Dim RemoteRes = FetchRemoteManifest(IndexUrls)
+        If RemoteRes IsNot Nothing Then
+            Res.EasyTierVersion = RemoteRes.EasyTierVersion
+            Res.DownloadUrls = RemoteRes.DownloadUrls
+            Res.FromCache = RemoteRes.FromCache
+            For Each N In RemoteRes.Nodes
+                If Seen.Add(N.Url) Then Merged.Add(N)
+            Next
+            Res.SourceLabel = If(CustomNodes.Count > 0, "自定义 + 官方节点", If(RemoteRes.FromCache, "官方节点（缓存）", "官方节点"))
+        End If
+
+        If Merged.Count = 0 AndAlso EnableBuiltinFallback Then
+            For Each B In LinkModels.CreateBuiltinFallbackNodes()
+                If Seen.Add(B.Url) Then Merged.Add(B)
+            Next
+            Res.SourceLabel = "内置默认节点"
+        ElseIf String.IsNullOrEmpty(Res.SourceLabel) OrElse Res.SourceLabel = "内置默认" Then
             Res.SourceLabel = If(CustomNodes.Count > 0, "自定义节点", "待配置节点")
         End If
 
@@ -163,16 +174,22 @@ Public Module LinkNodeRegistry
         Return Res
     End Function
 
-    Private Function FetchRemoteManifest(Url As String) As LinkNodeRegistryResult
-        Dim Candidates As New List(Of String) From {Url}
-        If Url.StartsWith("https://raw.githubusercontent.com/", StringComparison.OrdinalIgnoreCase) OrElse
-           Url.StartsWith("https://github.com/", StringComparison.OrdinalIgnoreCase) Then
-            Candidates.Insert(0, "https://gh-proxy.com/" & Url)
-        End If
+    Private Function FetchRemoteManifest(Urls As IEnumerable(Of String)) As LinkNodeRegistryResult
+        Dim Candidates As New List(Of String)
+        For Each Url As String In Urls
+            If String.IsNullOrWhiteSpace(Url) Then Continue For
+            Dim Trimmed As String = Url.Trim()
+            If (Trimmed.StartsWith("https://raw.githubusercontent.com/", StringComparison.OrdinalIgnoreCase) OrElse
+                Trimmed.StartsWith("https://github.com/", StringComparison.OrdinalIgnoreCase)) AndAlso
+                Not Candidates.Contains("https://gh-proxy.com/" & Trimmed) Then
+                Candidates.Add("https://gh-proxy.com/" & Trimmed)
+            End If
+            If Not Candidates.Contains(Trimmed) Then Candidates.Add(Trimmed)
+        Next
 
         For Each Candidate As String In Candidates
             Try
-                Dim Text As String = FetchUrlText(Candidate, 5000)
+                Dim Text As String = FetchUrlText(Candidate, 4500)
                 Dim Parsed = ParseRemoteManifestJson(Text)
                 SaveCache(Text)
                 Return Parsed

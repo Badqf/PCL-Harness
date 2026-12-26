@@ -50,13 +50,15 @@ Public Class PageSetupLink
         Dim CustomCount = LinkNodeRegistry.ParseCustomPeers(Settings.Get(Of String)("LinkCustomPeer")).Count
         Dim IndexUrl = Settings.Get(Of String)("LinkNodeIndexUrl").Trim()
         If Mode = LinkConnectionMode.DirectOnly Then
-            SetNodeStatus("#3B82F6", "纯直连模式 · 跳过跳板")
+            SetNodeStatus("#3B82F6", "纯直连 · 跳过跳板")
         ElseIf CustomCount > 0 Then
             SetNodeStatus("#22C55E", $"自定义节点：{CustomCount} 个")
         ElseIf IndexUrl.Length > 0 Then
-            SetNodeStatus("#F59E0B", "远程清单已配置")
+            SetNodeStatus("#F59E0B", "自定义清单已配置")
+        ElseIf Mode = LinkConnectionMode.ForceRelay Then
+            SetNodeStatus("#22C55E", "官方默认节点（杭州）· 中继测试")
         Else
-            SetNodeStatus("#9CA3AF", "未配置跳板 · 可用纯直连")
+            SetNodeStatus("#22C55E", "官方默认节点（杭州）· 就绪")
         End If
     End Sub
 

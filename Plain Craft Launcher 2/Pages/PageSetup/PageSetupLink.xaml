@@ -20,10 +20,11 @@
                         </Grid.RowDefinitions>
                         <TextBlock Grid.Row="0" VerticalAlignment="Center" Text="连接模式" Margin="0,0,22,0" />
                         <local:MyComboBox x:Name="ComboConnectionMode" local:SettingService.Key="LinkConnectionMode" Grid.Row="0" Grid.Column="1"
-                                          ToolTip="自动：优先自定义节点，否则拉取远程节点打洞并按需中继。&#xa;纯直连：不连外部跳板，仅用局域网 / IPv6 / UPnP。&#xa;仅自定义：只使用下方填写的自建节点。">
+                                          ToolTip="自动：优先自定义节点，否则使用官方节点打洞并按需中继。&#xa;纯直连：不连外部跳板，仅用局域网 / IPv6 / UPnP。&#xa;仅自定义：只使用下方填写的自建节点。&#xa;强制跳板中继：禁用 P2P，强制经跳板转发（适合调试）。">
                             <local:MyComboBoxItem Content="自动（P2P 打洞优先）" />
                             <local:MyComboBoxItem Content="纯直连（IPv6 / UPnP / 局域网）" />
                             <local:MyComboBoxItem Content="仅自定义节点" />
+                            <local:MyComboBoxItem Content="强制跳板中继（禁用 P2P）" />
                         </local:MyComboBox>
                         <TextBlock Grid.Row="2" VerticalAlignment="Center" Text="路由策略" Margin="0,0,22,0" />
                         <local:MyComboBox x:Name="ComboLatencyMode" local:SettingService.Key="LinkLatencyMode" Grid.Row="2" Grid.Column="1"
@@ -59,8 +60,8 @@
                                         ToolTip="并发 TCP 握手测速" />
                         <TextBlock Grid.Row="2" VerticalAlignment="Center" Text="远程清单" Margin="0,0,22,0" />
                         <local:MyTextBox x:Name="TextNodeIndex" local:SettingService.Key="LinkNodeIndexUrl" Grid.Row="2" Grid.Column="1" MaxHeight="28"
-                                         HintText="link-nodes.json URL"
-                                         ToolTip="支持热更新节点清单与 EasyTier 下载源；留空则不发请求。" />
+                                         HintText="留空自动使用官方节点"
+                                         ToolTip="留空使用官方热更新节点清单；也可填写自定义 JSON 地址。" />
                         <local:MyButton x:Name="BtnRefreshIndex" Grid.Row="2" Grid.Column="2" Text="刷新" MinWidth="62" Margin="8,0,0,0" Padding="10,3"
                                         ToolTip="拉取远程节点清单并测速" />
                     </Grid>

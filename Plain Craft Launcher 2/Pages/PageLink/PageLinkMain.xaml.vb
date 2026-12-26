@@ -68,6 +68,7 @@ Public Class PageLinkMain
     Private Shared LastIpv6Address As String = Nothing
 
     Private IsUpdatingDriveUi As Boolean = False
+    Private IsUpdatingLobbyMode As Boolean = False
     Private FailTitle As String = "准备失败"
     Private LastInviteText As String = ""
     Private TunProbeCounter As Integer = 0
@@ -179,32 +180,31 @@ Public Class PageLinkMain
 
     Public Sub RefreshLobby()
         Dim Mode = GetCurrentConnectionMode()
+        IsUpdatingLobbyMode = True
+        ComboLobbyMode.SelectedIndex = CInt(Mode)
+        IsUpdatingLobbyMode = False
         Select Case Mode
             Case LinkConnectionMode.DirectOnly
-                LabLobbyMode.Text = "纯直连"
                 DotLobbyStatus.Fill = MakeBrush("#3B82F6")
                 LabLobbyNode.Text = "无外部跳板"
             Case LinkConnectionMode.CustomNodeOnly
                 Dim Count = LinkNodeRegistry.ParseCustomPeers(Settings.Get(Of String)("LinkCustomPeer")).Count
-                LabLobbyMode.Text = "自定义节点"
                 DotLobbyStatus.Fill = MakeBrush(If(Count > 0, "#22C55E", "#F59E0B"))
                 LabLobbyNode.Text = If(Not String.IsNullOrEmpty(LastNodeProbeSummary), LastNodeProbeSummary, If(Count > 0, $"{Count} 个节点", "未填写节点"))
+            Case LinkConnectionMode.ForceRelay
+                DotLobbyStatus.Fill = MakeBrush(If(Not String.IsNullOrEmpty(LastNodeProbeSummary) AndAlso LastNodeProbeSummary.Contains("0/"), "#EF4444", "#F59E0B"))
+                LabLobbyNode.Text = If(Not String.IsNullOrEmpty(LastNodeProbeSummary), LastNodeProbeSummary, "官方节点 · 强制中继")
             Case Else
                 Dim CustomCount = LinkNodeRegistry.ParseCustomPeers(Settings.Get(Of String)("LinkCustomPeer")).Count
-                Dim HasIndex = Not String.IsNullOrWhiteSpace(Settings.Get(Of String)("LinkNodeIndexUrl"))
-                LabLobbyMode.Text = "自动打洞"
                 If Not String.IsNullOrEmpty(LastNodeProbeSummary) Then
                     LabLobbyNode.Text = LastNodeProbeSummary
                     DotLobbyStatus.Fill = MakeBrush(If(LastNodeProbeSummary.Contains("0/"), "#EF4444", "#22C55E"))
                 ElseIf CustomCount > 0 Then
                     LabLobbyNode.Text = $"自定义 {CustomCount}"
                     DotLobbyStatus.Fill = MakeBrush("#22C55E")
-                ElseIf HasIndex Then
-                    LabLobbyNode.Text = "待测速"
-                    DotLobbyStatus.Fill = MakeBrush("#F59E0B")
                 Else
-                    LabLobbyNode.Text = "待配置 · 可直连"
-                    DotLobbyStatus.Fill = MakeBrush("#9CA3AF")
+                    LabLobbyNode.Text = "官方节点"
+                    DotLobbyStatus.Fill = MakeBrush("#22C55E")
                 End If
         End Select
 
@@ -212,6 +212,13 @@ Public Class PageLinkMain
         RefreshDriveRadios()
         RefreshLastPortButton()
         RenderSavedRooms()
+    End Sub
+
+    Private Sub ComboLobbyMode_SelectionChanged(sender As Object, e As SelectionChangedEventArgs) Handles ComboLobbyMode.SelectionChanged
+        If IsUpdatingLobbyMode OrElse ComboLobbyMode.SelectedIndex < 0 Then Return
+        Settings.Set("LinkConnectionMode", ComboLobbyMode.SelectedIndex)
+        LastNodeProbeSummary = Nothing
+        RefreshLobby()
     End Sub
 
     Private Sub RefreshIpv6BadgeAsync()
@@ -289,9 +296,10 @@ Public Class PageLinkMain
                 If Mode = LinkConnectionMode.DirectOnly Then
                     LastNodeProbeSummary = "纯直连"
                 ElseIf Res.Nodes.Count = 0 Then
-                    LastNodeProbeSummary = "待配置 · 可直连"
+                    LastNodeProbeSummary = "待配置"
                 ElseIf Alive.Count > 0 Then
-                    LastNodeProbeSummary = $"{Alive.Count}/{Res.Nodes.Count} · {Alive(0).LatencyMs}ms"
+                    Dim Label As String = If(Alive(0).HideAddress, "官方节点", $"{Alive.Count}/{Res.Nodes.Count}")
+                    LastNodeProbeSummary = $"{Label} · {Alive(0).LatencyMs}ms"
                 Else
                     LastNodeProbeSummary = $"0/{Res.Nodes.Count} 可用"
                 End If
@@ -652,7 +660,10 @@ Public Class PageLinkMain
         If Session.ConnectionMode = LinkConnectionMode.CustomNodeOnly AndAlso Session.SelectedNodes.Count = 0 Then
             Throw New Exception("$未填写有效的自定义节点，请在「设置 → 联机」中添加节点。")
         End If
-        ' 若 Auto 模式没有可用跳板且加入者没有直连地址，自动降级为纯直连提示
+        If Session.ConnectionMode = LinkConnectionMode.ForceRelay AndAlso Session.SelectedNodes.Count = 0 Then
+            Throw New Exception("$当前无可用跳板节点，请检查网络或配置自定义节点。")
+        End If
+        ' 若 Auto 模式没有可用跳板，自动降级为纯直连
         If Session.ConnectionMode = LinkConnectionMode.Auto AndAlso Session.SelectedNodes.Count = 0 Then
             Session.ConnectionMode = LinkConnectionMode.DirectOnly
             Session.NodeSourceLabel = "无跳板 · 已切直连"
@@ -721,17 +732,20 @@ Public Class PageLinkMain
             McListener.Start()
         End If
 
+        Dim IsRelayOnly As Boolean = (Session.ConnectionMode = LinkConnectionMode.ForceRelay)
         If Session.IsHost Then
             Session.SelfVirtualIp = LinkModels.LinkHostVirtualIp
-            Dim Reason As String = ""
-            Dim WanEp As String = Nothing
-            If ModUpnp.TryMapPort(Session.DirectListenPort, WanEp, Reason) Then
-                Session.UpnpPublicEndpoint = WanEp
-            End If
-            If PreferIpv6 Then
-                Dim V6 As String = ModUpnp.GetGlobalIPv6()
-                If Not String.IsNullOrEmpty(V6) Then
-                    Session.GlobalIpv6Endpoint = LinkEndpoint.FormatEndpoint(V6, Session.DirectListenPort)
+            If Not IsRelayOnly Then
+                Dim Reason As String = ""
+                Dim WanEp As String = Nothing
+                If ModUpnp.TryMapPort(Session.DirectListenPort, WanEp, Reason) Then
+                    Session.UpnpPublicEndpoint = WanEp
+                End If
+                If PreferIpv6 Then
+                    Dim V6 As String = ModUpnp.GetGlobalIPv6()
+                    If Not String.IsNullOrEmpty(V6) Then
+                        Session.GlobalIpv6Endpoint = LinkEndpoint.FormatEndpoint(V6, Session.DirectListenPort)
+                    End If
                 End If
             End If
         ElseIf IsTun Then
@@ -741,9 +755,10 @@ Public Class PageLinkMain
         Dim LatencyFirst As Boolean = (Settings.Get(Of Integer)("LinkLatencyMode") = 1)
         Dim MachineId As String = Math.Abs(CLng(Identify.GetStableHashCode())).ToString("X").EnsureLength("0", 6)
         Dim DisplayName As String = Settings.Get(Of String)("LinkDisplayName")
-        Dim Args As String = LinkEngine.BuildEasyTierArguments(Session, LatencyFirst, MachineId, DisplayName, PreferIpv6)
+        Dim Args As String = LinkEngine.BuildEasyTierArguments(Session, LatencyFirst, MachineId, DisplayName, PreferIpv6 AndAlso Not IsRelayOnly)
+        Dim HiddenUrls = Session.SelectedNodes.Where(Function(n) n.HideAddress).Select(Function(n) n.Url).ToList()
 
-        LinkEngine.StartCoreProcess(Args, IsTun, AddressOf OnCoreLogLine)
+        LinkEngine.StartCoreProcess(Args, IsTun, AddressOf OnCoreLogLine, HiddenUrls)
         Task.Progress = 0.25
 
         If Session.IsHost Then
@@ -756,11 +771,28 @@ Public Class PageLinkMain
                 ' 自动换端口重试一次
                 Dim OldPort = Session.DirectListenPort
                 Session.DirectListenPort = LinkEngine.PickBindablePorts(1, OldPort)(0)
-                Args = LinkEngine.BuildEasyTierArguments(Session, LatencyFirst, MachineId, DisplayName, PreferIpv6)
+                Args = LinkEngine.BuildEasyTierArguments(Session, LatencyFirst, MachineId, DisplayName, PreferIpv6 AndAlso Not IsRelayOnly)
                 LinkEngine.StopAllProcesses()
                 Thread.Sleep(300)
-                LinkEngine.StartCoreProcess(Args, IsTun, AddressOf OnCoreLogLine)
+                LinkEngine.StartCoreProcess(Args, IsTun, AddressOf OnCoreLogLine, HiddenUrls)
                 If IsTun Then WaitTunReady(Session.SelfVirtualIp) Else Thread.Sleep(900)
+            End If
+            If IsRelayOnly Then
+                UpdateLoadingText("4/4 连接跳板节点…", "连接跳板")
+                Dim RelayWaited As Integer = 0
+                While RelayWaited < 24
+                    If Task.IsCanceled Then Throw New OperationCanceledException()
+                    If Not LinkEngine.IsProcessRunning Then
+                        Throw New Exception("$联机内核意外退出。" & vbCrLf & String.Join(vbCrLf, LinkEngine.GetRecentLogs(8)))
+                    End If
+                    RefreshMembersCore(True)
+                    If Session.Members.Any(Function(m) m.Role = LinkMemberRole.RelayNode AndAlso m.PingMs > 0) Then
+                        Exit While
+                    End If
+                    RelayWaited += 1
+                    Task.Progress = Math.Min(0.95, 0.4 + RelayWaited * 0.02)
+                    Thread.Sleep(500)
+                End While
             End If
             Task.Progress = 1
             Return
@@ -936,11 +968,19 @@ Public Class PageLinkMain
         Dim HostPeer = Session.Members.FirstOrDefault(Function(m) m.Role = LinkMemberRole.Host)
         Dim RefPeer As LinkMemberInfo = If(Session.IsHost, Others.FirstOrDefault(), HostPeer)
 
+        Dim IsRelayMode As Boolean = (Session.ConnectionMode = LinkConnectionMode.ForceRelay)
         If RefPeer IsNot Nothing Then
-            BadgeLinkPath.Background = MakeBrush(If(RefPeer.IsRelay, "#22F59E0B", "#1F22C55E"))
-            LabBadgePath.Foreground = MakeBrush(If(RefPeer.IsRelay, "#D97706", "#16A34A"))
-            LabBadgePath.Text = If(RefPeer.IsRelay, "中继", "P2P")
+            Dim UseRelayBadge As Boolean = RefPeer.IsRelay OrElse IsRelayMode
+            BadgeLinkPath.Background = MakeBrush(If(UseRelayBadge, "#22F59E0B", "#1F22C55E"))
+            LabBadgePath.Foreground = MakeBrush(If(UseRelayBadge, "#D97706", "#16A34A"))
+            LabBadgePath.Text = If(UseRelayBadge, "中继", "P2P")
             LabFinishPing.Text = If(RefPeer.PingMs >= 10, $"{RefPeer.PingMs:0} ms", $"{RefPeer.PingMs:0.0} ms")
+        ElseIf IsRelayMode Then
+            Dim RelayNode = Session.Members.FirstOrDefault(Function(m) m.Role = LinkMemberRole.RelayNode AndAlso m.PingMs > 0)
+            BadgeLinkPath.Background = MakeBrush("#22F59E0B")
+            LabBadgePath.Foreground = MakeBrush("#D97706")
+            LabBadgePath.Text = If(RelayNode IsNot Nothing, "中继就绪", "连接中继")
+            LabFinishPing.Text = If(RelayNode IsNot Nothing, If(RelayNode.PingMs >= 10, $"{RelayNode.PingMs:0} ms", $"{RelayNode.PingMs:0.0} ms"), "--")
         Else
             BadgeLinkPath.Background = MakeBrush("#1F3B82F6")
             LabBadgePath.Foreground = MakeBrush("#2563EB")
@@ -1015,8 +1055,8 @@ Public Class PageLinkMain
         ' 在线成员列表
         RenderMembersList()
 
-        ' 房主地址卡
-        If Session.IsHost Then
+        ' 房主地址卡（强制跳板中继模式下隐藏直连地址）
+        If Session.IsHost AndAlso Session.ConnectionMode <> LinkConnectionMode.ForceRelay Then
             CardAddresses.Visibility = Visibility.Visible
             Dim LanIp = ModUpnp.GetLanIPv4()
             If String.IsNullOrEmpty(LanIp) Then LanIp = "127.0.0.1"
@@ -1116,7 +1156,7 @@ Public Class PageLinkMain
     Private Function BuildCurrentInvite() As String
         If Session Is Nothing Then Return ""
         Dim Endpoints As New List(Of String)
-        If Session.IsHost Then
+        If Session.IsHost AndAlso Session.ConnectionMode <> LinkConnectionMode.ForceRelay Then
             If Not String.IsNullOrEmpty(Session.GlobalIpv6Endpoint) Then Endpoints.Add(Session.GlobalIpv6Endpoint)
             If Not String.IsNullOrEmpty(Session.UpnpPublicEndpoint) Then Endpoints.Add(Session.UpnpPublicEndpoint)
             Dim LanIp = ModUpnp.GetLanIPv4()
@@ -1285,7 +1325,7 @@ Public Class PageLinkMain
 
     Private Shared Function GetCurrentConnectionMode() As LinkConnectionMode
         Dim Raw As Integer = Settings.Get(Of Integer)("LinkConnectionMode")
-        If Raw < 0 OrElse Raw > 2 Then Return LinkConnectionMode.Auto
+        If Raw < 0 OrElse Raw > 3 Then Return LinkConnectionMode.Auto
         Return CType(Raw, LinkConnectionMode)
     End Function
 
