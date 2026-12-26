@@ -749,8 +749,21 @@ Public Class PageLinkMain
         End If
 
         Dim LatencyFirst As Boolean = (Settings.Get(Of Integer)("LinkLatencyMode") = 1)
-        Dim DisplayName As String = Settings.Get(Of String)("LinkDisplayName")
-        Dim Args As String = LinkEngine.BuildEasyTierArguments(Session, LatencyFirst, DeviceId, DisplayName, PreferIpv6 AndAlso Not IsRelayOnly)
+        Dim ResolvedName As String = ""
+        Dim ResolvedKind As LinkAccountKind = LinkAccountKind.Unknown
+        LinkEngine.ResolvePlayerIdentity(
+            Settings.Get(Of String)("LinkDisplayName"),
+            Settings.Get(Of McLoginType)("LoginType"),
+            Settings.Get(Of String)("CacheMsV2Name"),
+            Settings.Get(Of String)("LoginLegacyName"),
+            Settings.Get(Of String)("CacheAuthName"),
+            Settings.Get(Of String)("CacheNideName"),
+            ResolvedName,
+            ResolvedKind)
+        Session.SelfDeviceId = DeviceId
+        Session.SelfDisplayName = ResolvedName
+        Session.SelfAccountKind = ResolvedKind
+        Dim Args As String = LinkEngine.BuildEasyTierArguments(Session, LatencyFirst, DeviceId, ResolvedName, PreferIpv6 AndAlso Not IsRelayOnly, ResolvedKind)
         Dim HiddenUrls = Session.SelectedNodes.Where(Function(n) n.HideAddress).Select(Function(n) n.Url).ToList()
         CurrentHiddenNodeUrls = HiddenUrls
 
@@ -767,7 +780,7 @@ Public Class PageLinkMain
                 ' 仅在端口占用/异常退出时换端口重试一次
                 Dim OldPort = Session.DirectListenPort
                 Session.DirectListenPort = LinkEngine.PickBindablePorts(1, OldPort)(0)
-                Args = LinkEngine.BuildEasyTierArguments(Session, LatencyFirst, DeviceId, DisplayName, PreferIpv6 AndAlso Not IsRelayOnly)
+                Args = LinkEngine.BuildEasyTierArguments(Session, LatencyFirst, DeviceId, ResolvedName, PreferIpv6 AndAlso Not IsRelayOnly, ResolvedKind)
                 LinkEngine.StopAllProcesses()
                 Thread.Sleep(300)
                 LinkEngine.StartCoreProcess(Args, IsTun, AddressOf OnCoreLogLine, HiddenUrls)
@@ -775,7 +788,7 @@ Public Class PageLinkMain
             ElseIf Not LinkEngine.WaitPortListening(Session.DirectListenPort, 3000) Then
                 Dim OldPort = Session.DirectListenPort
                 Session.DirectListenPort = LinkEngine.PickBindablePorts(1, OldPort)(0)
-                Args = LinkEngine.BuildEasyTierArguments(Session, LatencyFirst, DeviceId, DisplayName, PreferIpv6 AndAlso Not IsRelayOnly)
+                Args = LinkEngine.BuildEasyTierArguments(Session, LatencyFirst, DeviceId, ResolvedName, PreferIpv6 AndAlso Not IsRelayOnly, ResolvedKind)
                 LinkEngine.StopAllProcesses()
                 Thread.Sleep(300)
                 LinkEngine.StartCoreProcess(Args, IsTun, AddressOf OnCoreLogLine, HiddenUrls)
@@ -1010,8 +1023,13 @@ Public Class PageLinkMain
 
         LabFinishPlayer.Text = (Others.Count + 1).ToString()
 
-        ' 顶部 Hint 仅在中继/异常时精简展示
-        If RefPeer IsNot Nothing AndAlso RefPeer.IsRelay Then
+        ' 顶部 Hint 仅在撞名/中继时精简展示
+        Dim HasDuplicateName As Boolean = Session.Members.Any(Function(m) m.Role <> LinkMemberRole.RelayNode AndAlso m.IsNameDuplicate)
+        If HasDuplicateName Then
+            HintFinish.Theme = MyHint.Themes.Yellow
+            HintFinish.Text = "房间内存在重名玩家，进服可能冲突"
+            HintFinish.Visibility = Visibility.Visible
+        ElseIf RefPeer IsNot Nothing AndAlso RefPeer.IsRelay Then
             HintFinish.Theme = MyHint.Themes.Yellow
             HintFinish.Text = "当前经跳板中继"
             HintFinish.Visibility = Visibility.Visible
@@ -1105,14 +1123,17 @@ Public Class PageLinkMain
         Dim SelfItem = Session.Members.FirstOrDefault(Function(m) m.Role = LinkMemberRole.Self)
         If SelfItem Is Nothing Then
             SelfItem = New LinkMemberInfo With {
-                .DisplayName = If(String.IsNullOrWhiteSpace(Settings.Get(Of String)("LinkDisplayName")), "我", Settings.Get(Of String)("LinkDisplayName")),
+                .DisplayName = If(Not String.IsNullOrWhiteSpace(Session.SelfDisplayName), Session.SelfDisplayName, If(Session.IsHost, $"房主-{Session.SelfDeviceId}", $"玩家-{Session.SelfDeviceId}")),
                 .VirtualIpv4 = If(String.IsNullOrEmpty(Session.SelfVirtualIp), "-", Session.SelfVirtualIp),
                 .Role = LinkMemberRole.Self,
-                .NatType = Session.SelfNatType
+                .NatType = Session.SelfNatType,
+                .AccountKind = Session.SelfAccountKind,
+                .DeviceId = Session.SelfDeviceId
             }
         End If
         DisplayMembers.Add(SelfItem)
         DisplayMembers.AddRange(Session.Members.Where(Function(m) m.Role = LinkMemberRole.Host OrElse m.Role = LinkMemberRole.Member))
+        LinkEngine.ApplyDuplicateNameFlags(DisplayMembers)
 
         For i As Integer = 0 To DisplayMembers.Count - 1
             Dim M As LinkMemberInfo = DisplayMembers(i)
@@ -1134,11 +1155,20 @@ Public Class PageLinkMain
             Grid.Children.Add(New Ellipse With {.Width = 7, .Height = 7, .Fill = MakeBrush(DotColor), .VerticalAlignment = VerticalAlignment.Center, .Margin = New Thickness(0, 0, 9, 0)})
 
             Dim NameStack As New StackPanel With {.Orientation = Orientation.Horizontal, .VerticalAlignment = VerticalAlignment.Center}
+            Dim ShortTag As String = If(M.IsNameDuplicate AndAlso M.DeviceId.Length >= 4, $" #{M.DeviceId.Substring(0, 4)}", "")
             NameStack.Children.Add(New TextBlock With {
-                .Text = If(M.Role = LinkMemberRole.Self, $"{M.DisplayName} (我)", M.DisplayName),
+                .Text = If(M.Role = LinkMemberRole.Self, $"{M.DisplayName}{ShortTag} (我)", $"{M.DisplayName}{ShortTag}"),
                 .FontSize = 13, .Margin = New Thickness(0, 0, 7, 0), .VerticalAlignment = VerticalAlignment.Center
             })
-            If M.Role = LinkMemberRole.Host Then NameStack.Children.Add(MakePill("房主"))
+            If M.AccountKind <> LinkAccountKind.Unknown Then
+                NameStack.Children.Add(MakeAccountPill(M.AccountKind))
+            End If
+            If M.Role = LinkMemberRole.Host OrElse (M.Role = LinkMemberRole.Self AndAlso Session.IsHost) Then
+                NameStack.Children.Add(MakePill("房主"))
+            End If
+            If M.IsNameDuplicate Then
+                NameStack.Children.Add(MakeColorPill("撞名", "#22EF4444", "#DC2626", "房间内存在重名玩家，进入游戏可能会互相踢出"))
+            End If
             Grid.SetColumn(NameStack, 1)
             Grid.Children.Add(NameStack)
 
@@ -1413,6 +1443,36 @@ Public Class PageLinkMain
                 .Foreground = TryCast(Application.Current.FindResource("ColorBrush2"), Brush)
             }
         }
+    End Function
+
+    Private Shared Function MakeColorPill(Text As String, BgHex As String, FgHex As String, Optional Tip As String = Nothing) As Border
+        Return New Border With {
+            .CornerRadius = New CornerRadius(6),
+            .Padding = New Thickness(6, 1, 6, 1),
+            .Margin = New Thickness(0, 0, 5, 0),
+            .VerticalAlignment = VerticalAlignment.Center,
+            .Background = MakeBrush(BgHex),
+            .ToolTip = Tip,
+            .Child = New TextBlock With {
+                .Text = Text,
+                .FontSize = 10.5,
+                .FontWeight = FontWeights.SemiBold,
+                .Foreground = MakeBrush(FgHex)
+            }
+        }
+    End Function
+
+    Private Shared Function MakeAccountPill(Kind As LinkAccountKind) As Border
+        Select Case Kind
+            Case LinkAccountKind.Microsoft
+                Return MakeColorPill("正版", "#1F22C55E", "#16A34A", "Microsoft 正版账号")
+            Case LinkAccountKind.Offline
+                Return MakeColorPill("离线", "#229CA3AF", "#6B7280", "离线账号")
+            Case LinkAccountKind.ThirdParty
+                Return MakeColorPill("外置", "#1F3B82F6", "#2563EB", "外置登录账号")
+            Case Else
+                Return MakePill("")
+        End Select
     End Function
 
 #End Region

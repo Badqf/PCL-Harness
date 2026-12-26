@@ -98,8 +98,8 @@
                         </Grid.RowDefinitions>
                         <TextBlock VerticalAlignment="Center" Text="联机昵称" Margin="0,0,22,0" />
                         <local:MyTextBox x:Name="TextDisplayName" local:SettingService.Key="LinkDisplayName" Grid.Column="1" MaxHeight="28"
-                                         MaxLength="16" HintText="默认自动生成"
-                                         ToolTip="在好友的在线成员列表中显示（仅保留字母/数字/下划线/中文）。" />
+                                         MaxLength="16" HintText="留空使用当前 MC 账号 ID"
+                                         ToolTip="在成员列表中显示的昵称；留空自动读取当前登录账号 ID（正版/离线/外置）。" />
                     </Grid>
                     <StackPanel Orientation="Horizontal" Margin="0,14,0,0" VerticalAlignment="Center">
                         <TextBlock x:Name="LabCoreVersion" FontSize="12.5" Foreground="{StaticResource ColorBrushGray2}" VerticalAlignment="Center" Text="EasyTier：未下载" />

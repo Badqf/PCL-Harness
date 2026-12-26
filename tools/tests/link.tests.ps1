@@ -245,9 +245,11 @@ try {
     $ceErr = $linkInviteType.GetMethod('ValidateFormat').Invoke($null, @('1234567890'))
     Check 'ValidateFormat rejects 10-char PCL CE code' (-not [string]::IsNullOrEmpty($ceErr))
 
-    $hostName = $linkInviteType.GetMethod('BuildHostName').Invoke($null, @($true, 25500, 'Steve', 'abc123'))
+    $acctEnumInit = $asm.GetType('PCL.LinkModels+LinkAccountKind', $true)
+    $hostName = $linkInviteType.GetMethod('BuildHostName').Invoke($null, @($true, 25500, 'Steve', 'abc123', [Enum]::Parse($acctEnumInit, 'Unknown')))
+    $meta4 = $linkInviteType.GetMethod('TryParseHostNameMeta', [Reflection.BindingFlags]'Public,Static', $null, @([string], [bool].MakeByRefType(), [int].MakeByRefType(), [string].MakeByRefType()), $null)
     $metaArgs = [object[]]@($hostName, $false, 0, '')
-    $metaOk = [bool]$linkInviteType.GetMethod('TryParseHostNameMeta').Invoke($null, $metaArgs)
+    $metaOk = [bool]$meta4.Invoke($null, $metaArgs)
     Check 'BuildHostName / TryParseHostNameMeta round-trips host & bridge port' ($metaOk -and $metaArgs[1] -and $metaArgs[2] -eq 25500 -and $metaArgs[3] -eq 'Steve')
 
     Write-Host '== 3. LinkRoomStore ==' -ForegroundColor Cyan
@@ -329,7 +331,7 @@ try {
     $ctxAuto.BridgePort = 25500
     $ctxAuto.DirectListenPort = 11010
     $ctxAuto.SelectedNodes.Add($resolved.Nodes[0])
-    $autoStr = [string]$buildArgs.Invoke($null, @($ctxAuto, $false, 'abc123', 'Steve', $true))
+    $autoStr = [string]$buildArgs.Invoke($null, @($ctxAuto, $false, 'abc123', 'Steve', $true, [Enum]::Parse($acctEnumInit, 'Unknown')))
     Check 'BuildEasyTierArguments Auto keeps STUN and uses unified host IP 10.114.114.1' ($autoStr.Contains('--no-tun') -and $autoStr.Contains('-i 10.114.114.1/24') -and (-not $autoStr.Contains('--stun-servers ""')) -and $autoStr.Contains('-p="tcp://fast.example.com:11010"'))
 
     $ctxDirect = [Activator]::CreateInstance($linkSessionType)
@@ -340,7 +342,7 @@ try {
     $ctxDirect.NetworkSecret = 'SECRET'
     $ctxDirect.RpcPort = 21001
     $ctxDirect.DirectListenPort = 11011
-    $directStr = [string]$buildArgs.Invoke($null, @($ctxDirect, $true, 'abc123', 'Steve', $true))
+    $directStr = [string]$buildArgs.Invoke($null, @($ctxDirect, $true, 'abc123', 'Steve', $true, [Enum]::Parse($acctEnumInit, 'Unknown')))
     Check 'BuildEasyTierArguments DirectOnly TUN enables broadcast relay & avoids duplicate IPv6 listener' ((-not $directStr.Contains('--no-tun')) -and $directStr.Contains('--enable-udp-broadcast-relay true') -and $directStr.Contains('--p2p-only true') -and $directStr.Contains('tcp://0.0.0.0:11011') -and $directStr.Contains('udp://0.0.0.0:11011') -and (-not $directStr.Contains('tcp://[::]:11011')) -and (-not $directStr.Contains('udp://[::]:11011')) -and $directStr.Contains('--latency-first'))
 
     # Regression test for historical Bug #2: TUN host 10.114.114.1/24 must classify as Host (not Misc/RelayNode)!
@@ -389,7 +391,7 @@ try {
     $ctxRelay.DirectListenPort = 11012
     $ctxRelay.DirectPeerEndpoints.Add('203.0.113.5:11010')
     $ctxRelay.SelectedNodes.Add($relayRes.Nodes[0])
-    $relayStr = [string]$buildArgs.Invoke($null, @($ctxRelay, $false, 'abc123', 'Alex', $true))
+    $relayStr = [string]$buildArgs.Invoke($null, @($ctxRelay, $false, 'abc123', 'Alex', $true, [Enum]::Parse($acctEnumInit, 'Unknown')))
     Check 'BuildEasyTierArguments ForceRelay disables P2P, uses loopback listener, and omits direct peers' ($relayStr.Contains('--disable-p2p') -and $relayStr.Contains('tcp://127.0.0.1:11012') -and (-not $relayStr.Contains('[::]:11012')) -and (-not $relayStr.Contains('203.0.113.5')))
 
     $hiddenUrls = [string[]]@($relayRes.Nodes[0].Url)
@@ -405,7 +407,37 @@ try {
     $extracted = [string]$linkEngineType.GetMethod('ExtractUserErrorMessage').Invoke($null, @($nestedEx))
     Check 'ExtractUserErrorMessage unwraps nested dollar-prefixed message' ($extracted -eq 'inner user reason')
 
-    Write-Host '== 8. PageLinkMain Public Contract ==' -ForegroundColor Cyan
+    Write-Host '== 8. Account Identity, Tags & Duplicate Name Detection ==' -ForegroundColor Cyan
+    $acctEnum = $asm.GetType('PCL.LinkModels+LinkAccountKind', $true)
+    $loginEnum = $asm.GetType('PCL.ModLaunch+McLoginType', $true)
+    $msTagName = [string]$linkInviteType.GetMethod('BuildHostName').Invoke($null, @($true, 25500, 'Steve', 'AB12CD', [Enum]::Parse($acctEnum, 'Microsoft')))
+    $meta6 = $linkInviteType.GetMethod('TryParseHostNameMeta', [Reflection.BindingFlags]'Public,Static', $null, @([string], [bool].MakeByRefType(), [int].MakeByRefType(), [string].MakeByRefType(), $acctEnum.MakeByRefType(), [string].MakeByRefType()), $null)
+    $mArgs = [object[]]@($msTagName, $false, 0, '', [Enum]::Parse($acctEnum, 'Unknown'), '')
+    $mOk = [bool]$meta6.Invoke($null, $mArgs)
+    Check 'BuildHostName/TryParseHostNameMeta round-trips Microsoft tag & DeviceId' ($mOk -and $mArgs[1] -and $mArgs[2] -eq 25500 -and $mArgs[3] -eq 'Steve' -and $mArgs[4].ToString() -eq 'Microsoft' -and $mArgs[5] -eq 'AB12CD')
+
+    $legArgs = [object[]]@('H-639C-XYZ999-OldHost', $false, 0, '', [Enum]::Parse($acctEnum, 'Unknown'), '')
+    $legOk = [bool]$meta6.Invoke($null, $legArgs)
+    Check 'TryParseHostNameMeta stays backward-compatible with untagged legacy hostname' ($legOk -and $legArgs[1] -and $legArgs[3] -eq 'OldHost' -and $legArgs[4].ToString() -eq 'Unknown' -and $legArgs[5] -eq 'XYZ999')
+
+    $resolveId = $linkEngineType.GetMethod('ResolvePlayerIdentity')
+    $sepChar = [string][char]0x00A8
+    $rMs = [object[]]@('', [Enum]::Parse($loginEnum, 'Ms'), 'RealSteve', ('OffOne' + $sepChar + 'OffTwo'), '', '', '', [Enum]::Parse($acctEnum, 'Unknown'))
+    $null = $resolveId.Invoke($null, $rMs)
+    $rOff = [object[]]@('', [Enum]::Parse($loginEnum, 'Legacy'), 'RealSteve', ('OffOne' + $sepChar + 'OffTwo'), '', '', '', [Enum]::Parse($acctEnum, 'Unknown'))
+    $null = $resolveId.Invoke($null, $rOff)
+    $rAuth = [object[]]@('CustomNick', [Enum]::Parse($loginEnum, 'Auth'), '', '', 'AuthAlex', '', '', [Enum]::Parse($acctEnum, 'Unknown'))
+    $null = $resolveId.Invoke($null, $rAuth)
+    Check 'ResolvePlayerIdentity resolves Ms/Offline/Custom+ThirdParty accurately' ($rMs[6] -eq 'RealSteve' -and $rMs[7].ToString() -eq 'Microsoft' -and $rOff[6] -eq 'OffOne' -and $rOff[7].ToString() -eq 'Offline' -and $rAuth[6] -eq 'CustomNick' -and $rAuth[7].ToString() -eq 'ThirdParty')
+
+    $dupJson = '[{"hostname":"H-639C-111111-O-Steve","cost":"p2p","ipv4":"10.114.114.1/24","lat_ms":"20","nat_type":"FullCone"},{"hostname":"M-222222-L-steve","cost":"Local","ipv4":"10.114.114.2/24","lat_ms":"0","nat_type":"FullCone"},{"hostname":"M-333333-T-Alex","cost":"p2p","ipv4":"10.114.114.3/24","lat_ms":"30","nat_type":"FullCone"}]'
+    $dupMembers = $linkEngineType.GetMethod('ParseCliPeersJson').Invoke($null, @($dupJson, '10.114.114.1'))
+    $dHost = $dupMembers | Where-Object { $_.DeviceId -eq '111111' } | Select-Object -First 1
+    $dSelf = $dupMembers | Where-Object { $_.DeviceId -eq '222222' } | Select-Object -First 1
+    $dAlex = $dupMembers | Where-Object { $_.DeviceId -eq '333333' } | Select-Object -First 1
+    Check 'ParseCliPeersJson marks case-insensitive duplicate names & account kinds' ($dHost.AccountKind.ToString() -eq 'Microsoft' -and $dHost.IsNameDuplicate -and $dSelf.AccountKind.ToString() -eq 'Offline' -and $dSelf.IsNameDuplicate -and $dAlex.AccountKind.ToString() -eq 'ThirdParty' -and (-not $dAlex.IsNameDuplicate))
+
+    Write-Host '== 9. PageLinkMain Public Contract ==' -ForegroundColor Cyan
     $hasState = $null -ne $pageLinkMainType.GetField('LinkState', [Reflection.BindingFlags]'Public,Static')
     $hasJoin0 = $null -ne $pageLinkMainType.GetMethod('Join', [Reflection.BindingFlags]'Public,Static', $null, @(), $null)
     $hasJoin1 = $null -ne $pageLinkMainType.GetMethod('Join', [Reflection.BindingFlags]'Public,Static', $null, @([string]), $null)

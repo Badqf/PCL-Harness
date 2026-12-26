@@ -97,6 +97,22 @@ Public Module LinkModels
         Pending = 10
     End Enum
 
+    Public Enum LinkAccountKind
+        Unknown = 0
+        Microsoft = 1
+        Offline = 2
+        ThirdParty = 3
+    End Enum
+
+    Public Function DescribeAccountKind(Kind As LinkAccountKind) As String
+        Select Case Kind
+            Case LinkAccountKind.Microsoft : Return "正版"
+            Case LinkAccountKind.Offline : Return "离线"
+            Case LinkAccountKind.ThirdParty : Return "外置"
+            Case Else : Return ""
+        End Select
+    End Function
+
     ''' <summary>Radmin 风格常驻好友网络条目。</summary>
     Public Class LinkSavedRoom
         Public Property Id As String = Guid.NewGuid().ToString("N")
@@ -135,6 +151,9 @@ Public Module LinkModels
         Public Property NatType As LinkNatType = LinkNatType.Unknown
         Public Property Protocol As String = ""
         Public Property BridgePort As Integer = 0
+        Public Property DeviceId As String = ""
+        Public Property AccountKind As LinkAccountKind = LinkAccountKind.Unknown
+        Public Property IsNameDuplicate As Boolean = False
 
         Public Overrides Function ToString() As String
             Return $"{Role} - {DisplayName} ({VirtualIpv4}) - {PingMs:0.0}ms [relay={IsRelay}] - NAT {NatType}"
@@ -565,17 +584,24 @@ Public Module LinkInviteCodec
     End Function
 
     ''' <summary>
-    ''' 生成包含角色、桥接端口与显示昵称的 EasyTier 主机名。
-    ''' 格式：H-&lt;hexPort&gt;-&lt;id6&gt;-&lt;sanitizedName&gt; 或 M-&lt;id6&gt;-&lt;sanitizedName&gt;
+    ''' 生成包含角色、桥接端口、账号类型与显示昵称的 EasyTier 主机名。
+    ''' 格式：H-&lt;hexPort&gt;-&lt;id6&gt;-&lt;tag&gt;-&lt;sanitizedName&gt; 或 M-&lt;id6&gt;-&lt;tag&gt;-&lt;sanitizedName&gt;
+    ''' tag：O=正版 / L=离线 / T=外置 / U=未知
     ''' </summary>
-    Public Function BuildHostName(IsHost As Boolean, BridgePort As Integer, DisplayName As String, MachineId As String) As String
+    Public Function BuildHostName(IsHost As Boolean, BridgePort As Integer, DisplayName As String, MachineId As String, Optional AccountKind As LinkAccountKind = LinkAccountKind.Unknown) As String
         Dim SafeId As String = Regex.Replace(If(MachineId, "000000"), "[^A-Za-z0-9]", "").ToUpperInvariant()
         If SafeId.Length > 6 Then SafeId = SafeId.Substring(0, 6)
         If SafeId.Length < 6 Then SafeId = SafeId.PadLeft(6, "0"c)
+        Dim Tag As String = "U"
+        Select Case AccountKind
+            Case LinkAccountKind.Microsoft : Tag = "O"
+            Case LinkAccountKind.Offline : Tag = "L"
+            Case LinkAccountKind.ThirdParty : Tag = "T"
+        End Select
         Dim CleanName As String = SanitizeDisplayName(DisplayName)
         Dim BaseName As String = If(IsHost,
-            $"H-{Math.Max(0, Math.Min(65535, BridgePort)).ToString("X4", CultureInfo.InvariantCulture)}-{SafeId}",
-            $"M-{SafeId}")
+            $"H-{Math.Max(0, Math.Min(65535, BridgePort)).ToString("X4", CultureInfo.InvariantCulture)}-{SafeId}-{Tag}",
+            $"M-{SafeId}-{Tag}")
         If CleanName.Length > 0 Then Return $"{BaseName}-{CleanName}"
         Return BaseName
     End Function
@@ -593,10 +619,19 @@ Public Module LinkInviteCodec
         Return Sb.ToString()
     End Function
 
-    ''' <summary>解析由 BuildHostName（或旧版 Server-/Client-）生成的节点元数据。</summary>
+    ''' <summary>解析由 BuildHostName（或旧版 Server-/Client-）生成的节点元数据（兼容 4 参数调用）。</summary>
     Public Function TryParseHostNameMeta(RawHostName As String, ByRef IsHost As Boolean, ByRef BridgePort As Integer, ByRef DisplayName As String) As Boolean
+        Dim IgnoredKind As LinkAccountKind = LinkAccountKind.Unknown
+        Dim IgnoredDevId As String = ""
+        Return TryParseHostNameMeta(RawHostName, IsHost, BridgePort, DisplayName, IgnoredKind, IgnoredDevId)
+    End Function
+
+    ''' <summary>解析由 BuildHostName 生成的节点元数据，同时提取账号类型与设备短 ID。</summary>
+    Public Function TryParseHostNameMeta(RawHostName As String, ByRef IsHost As Boolean, ByRef BridgePort As Integer, ByRef DisplayName As String, ByRef AccountKind As LinkAccountKind, ByRef DeviceId As String) As Boolean
         IsHost = False
         BridgePort = 0
+        AccountKind = LinkAccountKind.Unknown
+        DeviceId = ""
         DisplayName = If(RawHostName, "").Trim()
         If DisplayName.Length = 0 Then Return False
 
@@ -607,7 +642,12 @@ Public Module LinkInviteCodec
                 If Integer.TryParse(Parts(1), NumberStyles.HexNumber, CultureInfo.InvariantCulture, ParsedPort) Then
                     IsHost = True
                     BridgePort = ParsedPort
-                    DisplayName = If(Parts.Length >= 4 AndAlso Parts(3).Length > 0, String.Join("-", Parts.Skip(3)), $"房主-{Parts(2)}")
+                    DeviceId = Parts(2)
+                    If Parts.Length >= 4 AndAlso TryParseAccountTag(Parts(3), AccountKind) Then
+                        DisplayName = If(Parts.Length >= 5 AndAlso Parts(4).Length > 0, String.Join("-", Parts.Skip(4)), $"房主-{Parts(2)}")
+                    Else
+                        DisplayName = If(Parts.Length >= 4 AndAlso Parts(3).Length > 0, String.Join("-", Parts.Skip(3)), $"房主-{Parts(2)}")
+                    End If
                     Return True
                 End If
             End If
@@ -617,7 +657,12 @@ Public Module LinkInviteCodec
             Dim Parts As String() = DisplayName.Split("-"c)
             If Parts.Length >= 2 Then
                 IsHost = False
-                DisplayName = If(Parts.Length >= 3 AndAlso Parts(2).Length > 0, String.Join("-", Parts.Skip(2)), $"玩家-{Parts(1)}")
+                DeviceId = Parts(1)
+                If Parts.Length >= 3 AndAlso TryParseAccountTag(Parts(2), AccountKind) Then
+                    DisplayName = If(Parts.Length >= 4 AndAlso Parts(3).Length > 0, String.Join("-", Parts.Skip(3)), $"玩家-{Parts(1)}")
+                Else
+                    DisplayName = If(Parts.Length >= 3 AndAlso Parts(2).Length > 0, String.Join("-", Parts.Skip(2)), $"玩家-{Parts(1)}")
+                End If
                 Return True
             End If
         End If
@@ -632,6 +677,18 @@ Public Module LinkInviteCodec
         End If
 
         Return False
+    End Function
+
+    Private Function TryParseAccountTag(Token As String, ByRef Kind As LinkAccountKind) As Boolean
+        Kind = LinkAccountKind.Unknown
+        If String.IsNullOrEmpty(Token) OrElse Token.Length <> 1 Then Return False
+        Select Case Token(0)
+            Case "O"c : Kind = LinkAccountKind.Microsoft : Return True
+            Case "L"c : Kind = LinkAccountKind.Offline : Return True
+            Case "T"c : Kind = LinkAccountKind.ThirdParty : Return True
+            Case "U"c : Kind = LinkAccountKind.Unknown : Return True
+            Case Else : Return False
+        End Select
     End Function
 
 End Module

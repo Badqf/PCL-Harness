@@ -30,6 +30,9 @@ Public Class LinkSessionContext
     Public Property RpcPort As Integer = 0
     Public Property DirectListenPort As Integer = 0
     Public Property SelfVirtualIp As String = ""
+    Public Property SelfDisplayName As String = ""
+    Public Property SelfAccountKind As LinkAccountKind = LinkAccountKind.Unknown
+    Public Property SelfDeviceId As String = ""
     Public Property HostVirtualIp As String = LinkModels.LinkHostVirtualIp
     Public Property SelectedNodes As New List(Of LinkNodeEntry)
     Public Property DirectPeerEndpoints As New List(Of String)
@@ -120,7 +123,8 @@ Public Module LinkEngine
                                            LatencyFirst As Boolean,
                                            MachineId As String,
                                            DisplayName As String,
-                                           Optional EnableIpv6Listener As Boolean = True) As String
+                                           Optional EnableIpv6Listener As Boolean = True,
+                                           Optional AccountKind As LinkAccountKind = LinkAccountKind.Unknown) As String
         Dim IsTun As Boolean = (Ctx.DriveMode = LinkDriveMode.VirtualLanTun)
         Dim Args As New StringBuilder()
 
@@ -133,7 +137,7 @@ Public Module LinkEngine
         Args.Append($" --network-name={Ctx.NetworkName} --network-secret={Ctx.NetworkSecret}")
         Args.Append($" --rpc-portal {Ctx.RpcPort} --private-mode true")
 
-        Dim HostName As String = LinkInviteCodec.BuildHostName(Ctx.IsHost, If(IsTun, Ctx.ManualPort, Ctx.BridgePort), DisplayName, MachineId)
+        Dim HostName As String = LinkInviteCodec.BuildHostName(Ctx.IsHost, If(IsTun, Ctx.ManualPort, Ctx.BridgePort), DisplayName, MachineId, AccountKind)
         Args.Append($" --hostname={HostName}")
 
         If Ctx.ConnectionMode = LinkConnectionMode.DirectOnly Then
@@ -233,7 +237,9 @@ Public Module LinkEngine
             Dim IsHostMeta As Boolean = False
             Dim BridgePort As Integer = 0
             Dim DisplayName As String = RawHost
-            Dim HasMeta As Boolean = LinkInviteCodec.TryParseHostNameMeta(RawHost, IsHostMeta, BridgePort, DisplayName)
+            Dim AccountKind As LinkAccountKind = LinkAccountKind.Unknown
+            Dim DeviceId As String = ""
+            Dim HasMeta As Boolean = LinkInviteCodec.TryParseHostNameMeta(RawHost, IsHostMeta, BridgePort, DisplayName, AccountKind, DeviceId)
 
             Dim Role As LinkMemberRole
             If String.Equals(Cost, "Local", StringComparison.OrdinalIgnoreCase) Then
@@ -261,11 +267,85 @@ Public Module LinkEngine
                 .IsRelay = Cost.IndexOf("relay", StringComparison.OrdinalIgnoreCase) >= 0,
                 .NatType = Nat,
                 .Protocol = Protocol,
-                .BridgePort = BridgePort
+                .BridgePort = BridgePort,
+                .DeviceId = DeviceId,
+                .AccountKind = AccountKind
             })
         Next
+        ApplyDuplicateNameFlags(Result)
         Return Result
     End Function
+
+    ''' <summary>检测房间内非中继成员是否重名（忽略大小写，与 Minecraft 用户名冲突规则一致）。</summary>
+    Public Sub ApplyDuplicateNameFlags(Members As IList(Of LinkMemberInfo))
+        If Members Is Nothing Then Return
+        Dim Counts As New Dictionary(Of String, Integer)(StringComparer.OrdinalIgnoreCase)
+        For Each M As LinkMemberInfo In Members
+            If M Is Nothing OrElse M.Role = LinkMemberRole.RelayNode Then Continue For
+            M.IsNameDuplicate = False
+            Dim Key As String = If(M.DisplayName, "").Trim()
+            If Key.Length = 0 Then Continue For
+            If Counts.ContainsKey(Key) Then
+                Counts(Key) += 1
+            Else
+                Counts(Key) = 1
+            End If
+        Next
+        For Each M As LinkMemberInfo In Members
+            If M Is Nothing OrElse M.Role = LinkMemberRole.RelayNode Then Continue For
+            Dim Key As String = If(M.DisplayName, "").Trim()
+            If Key.Length > 0 AndAlso Counts.ContainsKey(Key) AndAlso Counts(Key) >= 2 Then
+                M.IsNameDuplicate = True
+            End If
+        Next
+    End Sub
+
+    ''' <summary>根据启动器当前登录状态解析联机昵称与账号类型（正版/离线/外置）。</summary>
+    Public Sub ResolvePlayerIdentity(CustomDisplayName As String,
+                                     LoginType As McLoginType,
+                                     MsName As String,
+                                     LegacyRaw As String,
+                                     AuthName As String,
+                                     NideName As String,
+                                     ByRef FinalName As String,
+                                     ByRef Kind As LinkAccountKind)
+        Dim LegacyName As String = ""
+        If Not String.IsNullOrWhiteSpace(LegacyRaw) Then
+            LegacyName = LegacyRaw.Split("¨"c).Select(Function(s) s.Trim()).FirstOrDefault(Function(s) s.Length > 0)
+            If LegacyName Is Nothing Then LegacyName = ""
+        End If
+        Dim CleanMs As String = If(MsName, "").Trim()
+        Dim CleanAuth As String = If(AuthName, "").Trim()
+        Dim CleanNide As String = If(NideName, "").Trim()
+
+        Dim AccountName As String = ""
+        Kind = LinkAccountKind.Unknown
+
+        Select Case LoginType
+            Case McLoginType.Ms
+                If CleanMs.Length > 0 Then AccountName = CleanMs : Kind = LinkAccountKind.Microsoft
+            Case McLoginType.Legacy
+                If LegacyName.Length > 0 Then AccountName = LegacyName : Kind = LinkAccountKind.Offline
+            Case McLoginType.Auth
+                If CleanAuth.Length > 0 Then AccountName = CleanAuth : Kind = LinkAccountKind.ThirdParty
+            Case McLoginType.Nide
+                If CleanNide.Length > 0 Then AccountName = CleanNide : Kind = LinkAccountKind.ThirdParty
+        End Select
+
+        If AccountName.Length = 0 Then
+            If CleanMs.Length > 0 Then
+                AccountName = CleanMs : Kind = LinkAccountKind.Microsoft
+            ElseIf CleanAuth.Length > 0 Then
+                AccountName = CleanAuth : Kind = LinkAccountKind.ThirdParty
+            ElseIf CleanNide.Length > 0 Then
+                AccountName = CleanNide : Kind = LinkAccountKind.ThirdParty
+            ElseIf LegacyName.Length > 0 Then
+                AccountName = LegacyName : Kind = LinkAccountKind.Offline
+            End If
+        End If
+
+        FinalName = If(Not String.IsNullOrWhiteSpace(CustomDisplayName), CustomDisplayName.Trim(), AccountName)
+    End Sub
 
     Private Function StripCidr(IpText As String) As String
         If String.IsNullOrWhiteSpace(IpText) Then Return ""
@@ -748,7 +828,9 @@ Public Module LinkEngine
         Sb.AppendLine()
         Sb.AppendLine($"在线成员（{Ctx.Members.Where(Function(m) m.Role <> LinkMemberRole.RelayNode).Count()}）：")
         For Each M As LinkMemberInfo In Ctx.Members
-            Sb.AppendLine($"- {M.Role} | {M.DisplayName} | {M.VirtualIpv4} | {If(M.IsRelay, "中继", "P2P")} | {M.PingMs:0.0} ms | {LinkModels.DescribeNat(M.NatType)}")
+            Dim KindTag As String = LinkModels.DescribeAccountKind(M.AccountKind)
+            Dim TagText As String = If(KindTag.Length > 0, $" [{KindTag}]", "") & If(M.IsNameDuplicate, " [撞名]", "")
+            Sb.AppendLine($"- {M.Role} | {M.DisplayName}{TagText} | {M.VirtualIpv4} | {If(M.IsRelay, "中继", "P2P")} | {M.PingMs:0.0} ms | {LinkModels.DescribeNat(M.NatType)}")
         Next
         If IsTun AndAlso GamePort > 0 Then
             Sb.AppendLine()
