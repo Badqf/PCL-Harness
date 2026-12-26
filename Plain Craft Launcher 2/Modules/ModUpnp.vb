@@ -1,11 +1,12 @@
 ﻿Imports System.Net
+Imports System.Net.NetworkInformation
 Imports System.Net.Sockets
 Imports System.Text
 Imports System.Xml.Linq
 
 ''' <summary>
-''' 极简 UPnP IGD 客户端：只做「查询公网 IP」和「添加端口映射」两件事。
-''' 不依赖任何外部服务，全部在局域网内向路由器询问。
+''' 极简 UPnP IGD 与本机 IPv4/IPv6 网络探测工具。
+''' 全部在局域网内完成，退出房间时支持自动卸载已建立的端口映射。
 ''' </summary>
 Public Module ModUpnp
 
@@ -16,6 +17,9 @@ Public Module ModUpnp
         Public ControlUrl As String
         Public ServiceType As String
     End Structure
+
+    Private LastIgd As IgdService
+    Private LastMappedPort As Integer = 0
 
     ''' <summary>
     ''' 尝试在路由器上建立 TCP + UDP 端口映射，成功返回 True 并给出公网端点（IP:端口）。
@@ -47,6 +51,8 @@ Public Module ModUpnp
                 FailReason = "无法读取路由器公网 IP"
                 Return False
             End If
+            LastIgd = Igd
+            LastMappedPort = InternalPort
             PublicEndpoint = $"{ExtIp}:{InternalPort}"
             Logger.Info($"UPnP 映射成功：{LocalIp}:{InternalPort} → {MaskIp(ExtIp)}:{InternalPort}（公网 IP 已打码）")
             Return True
@@ -55,6 +61,50 @@ Public Module ModUpnp
             FailReason = ex.Message
             Return False
         End Try
+    End Function
+
+    ''' <summary>退出联机时清理先前添加的 UPnP TCP/UDP 端口映射。</summary>
+    Public Function TryDeletePortMapping(Optional InternalPort As Integer = 0) As Boolean
+        Dim Port As Integer = If(InternalPort > 0, InternalPort, LastMappedPort)
+        If Port <= 0 OrElse LastIgd.ControlUrl Is Nothing Then Return False
+        Dim AnyOk As Boolean = False
+        For Each Proto In {"TCP", "UDP"}
+            Try
+                Dim Body = $"<NewRemoteHost></NewRemoteHost><NewExternalPort>{Port}</NewExternalPort><NewProtocol>{Proto}</NewProtocol>"
+                SoapRequest(LastIgd, "DeletePortMapping", Body)
+                AnyOk = True
+            Catch
+            End Try
+        Next
+        If Port = LastMappedPort Then LastMappedPort = 0
+        Return AnyOk
+    End Function
+
+    ''' <summary>探测本机可用的全局单播 IPv6 地址（排除回环、链路本地、ULA 与 Teredo）。</summary>
+    Public Function GetGlobalIPv6() As String
+        Try
+            For Each Nic In NetworkInterface.GetAllNetworkInterfaces()
+                If Nic.OperationalStatus <> OperationalStatus.Up Then Continue For
+                If Nic.NetworkInterfaceType = NetworkInterfaceType.Loopback OrElse
+                   Nic.NetworkInterfaceType = NetworkInterfaceType.Tunnel Then Continue For
+                Dim Props = Nic.GetIPProperties()
+                If Props Is Nothing Then Continue For
+                For Each Uni In Props.UnicastAddresses
+                    Dim Addr = Uni.Address
+                    If Addr.AddressFamily <> AddressFamily.InterNetworkV6 Then Continue For
+                    If IPAddress.IPv6Loopback.Equals(Addr) OrElse IPAddress.IPv6Any.Equals(Addr) Then Continue For
+                    If Addr.IsIPv6LinkLocal OrElse Addr.IsIPv6SiteLocal OrElse Addr.IsIPv6Multicast OrElse Addr.IsIPv6Teredo Then Continue For
+                    Dim Bytes = Addr.GetAddressBytes()
+                    If (Bytes(0) And &HFE) = &HFC Then Continue For ' ULA fc00::/7
+                    If Bytes(0) = 0 Then Continue For
+                    ' 跳过已被系统标记为弃用/无效的地址
+                    If Uni.PrefixOrigin = PrefixOrigin.Manual AndAlso Uni.DuplicateAddressDetectionState <> DuplicateAddressDetectionState.Preferred Then Continue For
+                    Return Addr.ToString()
+                Next
+            Next
+        Catch
+        End Try
+        Return Nothing
     End Function
 
     ''' <summary>当前机器在局域网中的 IPv4（取默认路由网卡）。</summary>
@@ -270,11 +320,20 @@ Public Module ModUpnp
         End Using
     End Function
 
-    ''' <summary>把 IPv4 打码成 203.0.113.*.*，用于日志与界面展示，避免截图泄露。</summary>
+    ''' <summary>把 IPv4 / IPv6 打码（如 203.0.*.* / 2001:db8:*:*），用于日志与界面展示，避免截图泄露。</summary>
     Public Function MaskIp(Ip As String) As String
         If String.IsNullOrEmpty(Ip) Then Return ""
-        Dim Parts As String() = Ip.Split("."c)
-        If Parts.Length = 4 Then Return $"{Parts(0)}.{Parts(1)}.*.*"
+        Dim Clean As String = Ip.Trim().Trim("["c, "]"c)
+        Dim Addr As IPAddress = Nothing
+        If IPAddress.TryParse(Clean, Addr) Then
+            If Addr.AddressFamily = AddressFamily.InterNetwork Then
+                Dim Parts As String() = Addr.ToString().Split("."c)
+                If Parts.Length = 4 Then Return $"{Parts(0)}.{Parts(1)}.*.*"
+            ElseIf Addr.AddressFamily = AddressFamily.InterNetworkV6 Then
+                Dim Parts As String() = Addr.ToString().Split(":"c)
+                If Parts.Length >= 2 Then Return $"{Parts(0)}:{If(Parts(1) = "", "0", Parts(1))}:*:*"
+            End If
+        End If
         Return "***"
     End Function
 

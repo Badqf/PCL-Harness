@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-26T00:00:00Z",
+  "easytier": {
+    "version_code": 264,
+    "downloads": [
+      "https://gh-proxy.com/https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-{arch}-v2.6.4.zip",
+      "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-{arch}-v2.6.4.zip"
+    ]
+  },
+  "nodes": [
+    {
+      "id": "example-relay-1",
+      "name": "Example Relay",
+      "url": "tcp://example.com:11010",
+      "region": "CN",
+      "relay": true,
+      "enabled": true
+    }
+  ]
+}
