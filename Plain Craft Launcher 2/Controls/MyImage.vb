@@ -377,12 +377,45 @@ Public Class MyImage
     End Property
     Private _ActualSource As String = Nothing
 
-    Private Sub AssignImageIfCurrent(ExpectedSource As String, Img As ImageSource, ActualLabel As String)
+    Private ReadOnly Uuid As Integer = GetUuid()
+    Private FadeTargetOpacity As Double = 1.0
+    Private IsFadeActive As Boolean = False
+    Public Property FadeInOnAsyncLoad As Boolean = True
+
+    Private Sub CancelFadeRestoreOpacity()
+        AniStop("MyImage Fade " & Uuid)
+        If IsFadeActive Then
+            IsFadeActive = False
+            Me.Opacity = FadeTargetOpacity
+        End If
+    End Sub
+
+    Private Sub MyImage_Unloaded() Handles Me.Unloaded
+        CancelFadeRestoreOpacity()
+    End Sub
+
+    Private Sub AssignImageIfCurrent(ExpectedSource As String, Img As ImageSource, ActualLabel As String, Optional AllowFade As Boolean = True)
         RunInUi(
             Sub()
                 If _Source <> ExpectedSource Then Return
+                Dim WasPlaceholder As Boolean = (_ActualSource = LoadingSource)
                 _ActualSource = ActualLabel
                 MyBase.Source = Img
+                If AllowFade AndAlso FadeInOnAsyncLoad AndAlso WasPlaceholder AndAlso IsLoaded AndAlso IsVisible AndAlso AniControlEnabled = 0 AndAlso AniSpeed < 100 Then
+                    If Not IsFadeActive Then FadeTargetOpacity = Me.Opacity
+                    AniStop("MyImage Fade " & Uuid)
+                    IsFadeActive = True
+                    Me.Opacity = Math.Min(FadeTargetOpacity, 0.15)
+                    AniStart({
+                        AaOpacity(Me, FadeTargetOpacity - Me.Opacity, 140, 0, New AniEaseOutFluent(AniEasePower.Weak)),
+                        AaCode(Sub()
+                                   Me.Opacity = FadeTargetOpacity
+                                   IsFadeActive = False
+                               End Sub, , True)
+                    }, "MyImage Fade " & Uuid)
+                Else
+                    CancelFadeRestoreOpacity()
+                End If
             End Sub)
     End Sub
 
@@ -391,11 +424,13 @@ Public Class MyImage
         Dim CurrentSource As String = Source
         '空
         If CurrentSource Is Nothing Then
+            CancelFadeRestoreOpacity()
             ActualSource = Nothing
             Return
         End If
         '本地图片
         If Not CurrentSource.StartsWithF("http") Then
+            CancelFadeRestoreOpacity()
             ActualSource = CurrentSource
             Return
         End If
@@ -406,12 +441,14 @@ Public Class MyImage
         If EnableCacheLocal Then
             Dim CachedImg = TryGetMemoryCache(CurrentSource)
             If CachedImg IsNot Nothing Then
+                CancelFadeRestoreOpacity()
                 _ActualSource = CurrentSource
                 MyBase.Source = CachedImg
                 Return
             End If
         End If
         '先显示占位图
+        CancelFadeRestoreOpacity()
         ActualSource = LoadingSource
         Dim ExpiredTime As TimeSpan = Me.FileCacheExpiredTime
         Dim TempPath As String = GetImageDiskPath(CurrentSource, EnableCacheLocal)
@@ -453,7 +490,7 @@ Public Class MyImage
                     If Not String.IsNullOrEmpty(LocalFallback) Then
                         Try
                             Dim FallbackImg As ImageSource = DecodeFileToFrozenImage(LocalFallback)
-                            If FallbackImg IsNot Nothing Then AssignImageIfCurrent(CurrentSource, FallbackImg, LocalFallback)
+                            If FallbackImg IsNot Nothing Then AssignImageIfCurrent(CurrentSource, FallbackImg, LocalFallback, AllowFade:=False)
                         Catch exx As Exception
                             Logger.Warn(exx, $"加载本地备用图片失败（{LocalFallback}）")
                         End Try

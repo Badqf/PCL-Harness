@@ -184,6 +184,9 @@ Public Class PageLinkMain
     End Sub
 
     Private Sub SwitchToWaiting(OldState As LinkStates)
+        AniStop("Link FailActions")
+        PanFailActions.Opacity = 1
+        PanFailActions.RenderTransform = Nothing
         LinkLoader.Cancel()
         SyncLock LinkLoader.LockState
             LinkLoader.State = LoadState.Waiting
@@ -589,6 +592,9 @@ Public Class PageLinkMain
 
     Private Sub SwitchToLoading(OldState As LinkStates)
         UpdateLoadCancelTheme()
+        AniStop("Link FailActions")
+        PanFailActions.Opacity = 1
+        PanFailActions.RenderTransform = Nothing
         LinkEngine.ClearLogs()
         NatProbeStarted = False
         TunProbeCounter = 0
@@ -608,7 +614,20 @@ Public Class PageLinkMain
         LabLoadTitle.Text = FailTitle
         Dim ExObj = LinkLoader.Error
         LabLoadDesc.Text = LinkEngine.ExtractUserErrorMessage(ExObj)
+        AniStop("Link FailActions")
         PanFailActions.Visibility = Visibility.Visible
+        If IsLoaded AndAlso AniControlEnabled = 0 AndAlso AniSpeed < 100 Then
+            PanFailActions.Opacity = 0
+            PanFailActions.RenderTransform = New TranslateTransform(0, 6)
+            AniStart({
+                AaOpacity(PanFailActions, 1, 160, 40, New AniEaseOutFluent(AniEasePower.Weak)),
+                AaTranslateY(PanFailActions, -6, 180, 40, New AniEaseOutFluent(AniEasePower.Strong)),
+                AaCode(Sub() PanFailActions.RenderTransform = Nothing, , True)
+            }, "Link FailActions")
+        Else
+            PanFailActions.Opacity = 1
+            PanFailActions.RenderTransform = Nothing
+        End If
         Dim Msg As String = LabLoadDesc.Text
         Dim IsNodeErr As Boolean = FailTitle.Contains("节点") OrElse Msg.Contains("跳板") OrElse Msg.Contains("节点")
         BtnFailDirect.Visibility = If(IsNodeErr AndAlso GetCurrentConnectionMode() <> LinkConnectionMode.DirectOnly, Visibility.Visible, Visibility.Collapsed)
@@ -654,8 +673,8 @@ Public Class PageLinkMain
         If Cur <= Value Then
             Dim Target As Double = If(Value >= 1, 1, Cur + (Value - Cur) ^ 2 * 0.5)
             AniStart({
-                AaGridLengthWidth(ColumnProgressA, Target - Cur, 180),
-                AaGridLengthWidth(ColumnProgressB, (1 - Target) - ColumnProgressB.Width.Value, 180)
+                AaGridLengthWidth(ColumnProgressA, Target - Cur, 180, 0, New AniEaseOutFluent(AniEasePower.Weak)),
+                AaGridLengthWidth(ColumnProgressB, (1 - Target) - ColumnProgressB.Width.Value, 180, 0, New AniEaseOutFluent(AniEasePower.Weak))
             }, "Link Progress")
         Else
             ColumnProgressA.Width = New GridLength(Value, GridUnitType.Star)

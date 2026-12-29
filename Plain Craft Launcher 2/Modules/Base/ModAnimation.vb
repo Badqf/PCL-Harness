@@ -24,11 +24,24 @@ Public Module ModAnimation
         Public Data As List(Of AniData)
         Public StartTick As Long
         Public Uuid As Integer = GetUuid()
+        Friend StartFrameId As Long
     End Class
     ''' <summary>
-    ''' 上一次记刻的时间。
+    ''' 单帧允许的最大步长（毫秒），避免休眠或切后台回来后瞬间跳帧。
+    ''' </summary>
+    Friend Const MaxFrameDeltaMs As Double = 100.0
+    Private ReadOnly AniGroupsLock As New Object
+    ''' <summary>
+    ''' 上一次记刻的时间（毫秒）。
     ''' </summary>
     Private AniLastTick As Long
+    Private AniLastTimestamp As Long = 0
+    Private AniFPSTimestamp As Long = 0
+    Private AniFrameId As Long = 0
+    Private AniRenderSubscribed As Boolean = False
+    Private AniLastRenderingTime As TimeSpan = TimeSpan.MinValue
+    Private AniFallbackTimer As System.Windows.Threading.DispatcherTimer = Nothing
+    Private IsInAniTimer As Boolean = False
     ''' <summary>
     ''' 动画模块是否正在运行。
     ''' </summary>
@@ -743,7 +756,110 @@ Public Module ModAnimation
 
 #End Region
 
+#Region "非线性弹性滑块"
+
+    Friend Function ComputeSlidingPillDurationMs(FromLeft As Double, FromWidth As Double, ToLeft As Double, ToWidth As Double) As Integer
+        Dim FromCenter As Double = FromLeft + FromWidth * 0.5
+        Dim ToCenter As Double = ToLeft + ToWidth * 0.5
+        Dim Travel As Double = Math.Abs(ToCenter - FromCenter)
+        Return CInt(Math.Min(235.0, Math.Max(180.0, 175.0 + Travel * 0.14)))
+    End Function
+
+    Friend Function ComputeSlidingPillFrame(FromLeft As Double, FromWidth As Double, ToLeft As Double, ToWidth As Double, Progress As Double, Optional MinWidth As Double = 27.0) As (Left As Double, Width As Double)
+        Dim t As Double = Progress.Clamp(0.0, 1.0)
+        If t <= 0.0 Then Return (FromLeft, Math.Max(MinWidth, FromWidth))
+        If t >= 1.0 Then Return (ToLeft, Math.Max(MinWidth, ToWidth))
+        Dim FromRight As Double = FromLeft + FromWidth
+        Dim ToRight As Double = ToLeft + ToWidth
+        Dim DeltaCenter As Double = (ToLeft + ToRight - FromLeft - FromRight) * 0.5
+        Dim Travel As Double = Math.Abs(DeltaCenter)
+        Static LeadBaseEase As New AniEaseOutFluent(AniEasePower.Strong)
+        Static TrailBaseEase As New AniEaseOutFluent(AniEasePower.Weak)
+        Dim LeadBase As Double = LeadBaseEase.GetValue(t)
+        Dim TrailBase As Double = TrailBaseEase.GetValue(t)
+        If Travel < 0.5 Then
+            Dim Lw As Double = FromLeft + TrailBase * (ToLeft - FromLeft)
+            Dim Rw As Double = FromRight + TrailBase * (ToRight - FromRight)
+            Return (Lw, Math.Max(MinWidth, Rw - Lw))
+        End If
+        '前缘微回弹（C1 平滑钟形，t=0.60 达峰，上限 4.5px 且比例 <= 6%）
+        Dim Bell As Double = (t * t * t) * ((1.0 - t) * (1.0 - t)) / 0.03456
+        Dim OvershootRatio As Double = Math.Min(0.06, 4.5 / Travel)
+        Dim Lead As Double = LeadBase + OvershootRatio * Bell
+        '后缘流体拉伸（峰值差 0.25，长跳封顶约 38px 防止过分拉长）
+        Dim StretchScale As Double = Math.Min(1.0, 38.0 / Math.Max(1.0, Travel * 0.25))
+        Dim Trail As Double = LeadBase - (LeadBase - TrailBase) * StretchScale
+        If DeltaCenter >= 0 Then
+            Dim L As Double = FromLeft + Trail * (ToLeft - FromLeft)
+            Dim R As Double = FromRight + Lead * (ToRight - FromRight)
+            Return (L, Math.Max(MinWidth, R - L))
+        Else
+            Dim L As Double = FromLeft + Lead * (ToLeft - FromLeft)
+            Dim R As Double = FromRight + Trail * (ToRight - FromRight)
+            Return (L, Math.Max(MinWidth, R - L))
+        End If
+    End Function
+
+    ''' <summary>
+    ''' 以非线性流体拉伸与微回弹曲线驱动胶囊指示器滑向目标位置。
+    ''' </summary>
+    Public Sub AniSlidePill(Indicator As Border, Transform As TranslateTransform, ToLeft As Double, ToWidth As Double, GroupName As String, Optional MinWidth As Double = 27.0)
+        Dim FromLeft As Double = Transform.X
+        Dim FromWidth As Double = If(Double.IsNaN(Indicator.Width) OrElse Indicator.Width <= 0, Indicator.ActualWidth, Indicator.Width)
+        Dim DurationMs As Integer = ComputeSlidingPillDurationMs(FromLeft, FromWidth, ToLeft, ToWidth)
+        Dim Progress As Double = 0.0
+        Indicator.Opacity = 1
+        Indicator.Visibility = Visibility.Visible
+        AniStart({
+            AaDouble(
+                Sub(DeltaT As Double)
+                    Progress = (Progress + DeltaT).Clamp(0.0, 1.0)
+                    Dim Frame = ComputeSlidingPillFrame(FromLeft, FromWidth, ToLeft, ToWidth, Progress, MinWidth)
+                    Transform.X = Frame.Left
+                    Indicator.Width = Frame.Width
+                End Sub, 1.0, DurationMs, 0, New AniEaseLinear),
+            AaCode(
+                Sub()
+                    Transform.X = ToLeft
+                    Indicator.Width = ToWidth
+                    Indicator.Opacity = 1
+                End Sub, , True)
+        }, GroupName)
+    End Sub
+
+#End Region
+
 #Region "接口（开始、中断、检测）"
+
+    Private Function ShouldMarshalToUi() As Boolean
+        Return Application.Current IsNot Nothing AndAlso Application.Current.Dispatcher IsNot Nothing AndAlso Not Application.Current.Dispatcher.CheckAccess()
+    End Function
+
+    Friend ReadOnly Property IsRenderLoopActive As Boolean
+        Get
+            Return AniRenderSubscribed
+        End Get
+    End Property
+
+    Friend Function ComputeFrameDeltaMs(ElapsedMs As Double, Optional MaxDeltaMs As Double = MaxFrameDeltaMs) As Double
+        If Double.IsNaN(ElapsedMs) OrElse Double.IsInfinity(ElapsedMs) OrElse ElapsedMs <= 0 Then Return 0.0
+        Return Math.Min(ElapsedMs, MaxDeltaMs)
+    End Function
+
+    Friend Sub ResetEngineStateForTest()
+        StopRenderLoop()
+        SyncLock AniGroupsLock
+            AniGroups.Clear()
+        End SyncLock
+        AniFrameId = 0
+        AniFPS = 0
+        AniFPSCounter = 0
+        AniLastTimestamp = 0
+        AniLastTick = 0
+        AniFPSTimestamp = 0
+        AniLastRenderingTime = TimeSpan.MinValue
+        AniRunning = False
+    End Sub
 
     ''' <summary>
     ''' 开始一个动画组。
@@ -751,7 +867,6 @@ Public Module ModAnimation
     ''' <param name="AniGroup">由 Aa 开头的函数初始化的 AniData 对象集合。</param>
     ''' <param name="Name">动画组的名称。如果重复会直接停止同名动画组。</param>
     Public Sub AniStart(AniGroup As IList, Optional Name As String = "", Optional RefreshTime As Boolean = False)
-        If RefreshTime Then AniLastTick = GetTimeMs() '避免处理动画时已经造成了极大的延迟，导致动画突然结束
         '添加到正在执行的动画组
         Dim AllAnis = New List(Of AniData)
         For Each Element In AniGroup
@@ -761,13 +876,24 @@ Public Module ModAnimation
                 AllAnis.Add(Element)
             End If
         Next
-        Dim NewEntry As New AniGroupEntry With {.Data = AllAnis, .StartTick = GetTimeMs()}
-        If Name = "" Then
-            Name = NewEntry.Uuid
-        Else
-            AniStop(Name)
+        If ShouldMarshalToUi() Then
+            Application.Current.Dispatcher.BeginInvoke(New Action(Sub() AniStartCore(AllAnis, Name, RefreshTime)))
+            Return
         End If
-        AniGroups.Add(Name, NewEntry)
+        AniStartCore(AllAnis, Name, RefreshTime)
+    End Sub
+    Private Sub AniStartCore(AllAnis As List(Of AniData), Name As String, RefreshTime As Boolean)
+        If RefreshTime Then
+            AniLastTimestamp = Stopwatch.GetTimestamp()
+            AniLastTick = GetTimeMs() '避免处理动画时已经造成了极大的延迟，导致动画突然结束
+        End If
+        Dim NewEntry As New AniGroupEntry With {.Data = AllAnis, .StartTick = GetTimeMs(), .StartFrameId = AniFrameId}
+        If Name = "" Then Name = NewEntry.Uuid.ToString()
+        SyncLock AniGroupsLock
+            '直接覆盖同名项，避免单组重启时触发 StopRenderLoop/EnsureRenderLoop 抖动并打断 FPS 窗口
+            AniGroups(Name) = NewEntry
+        End SyncLock
+        If AniRunning Then EnsureRenderLoop()
     End Sub
     ''' <summary>
     ''' 开始一个动画组。
@@ -780,20 +906,33 @@ Public Module ModAnimation
     ''' </summary>
     ''' <param name="name">需要停止的动画组的名称。</param>
     Public Sub AniStop(Name As String)
-        AniGroups.Remove(Name)
+        If ShouldMarshalToUi() Then
+            Application.Current.Dispatcher.BeginInvoke(New Action(Sub() AniStopCore(Name)))
+            Return
+        End If
+        AniStopCore(Name)
+    End Sub
+    Private Sub AniStopCore(Name As String)
+        Dim IsEmpty As Boolean
+        SyncLock AniGroupsLock
+            AniGroups.Remove(Name)
+            IsEmpty = (AniGroups.Count = 0)
+        End SyncLock
+        If IsEmpty AndAlso Not IsInAniTimer Then StopRenderLoop()
     End Sub
     ''' <summary>
     ''' 获取动画是否正在进行中。
     ''' </summary>
     Public Function AniIsRun(Name As String) As Boolean
-        Return AniGroups.ContainsKey(Name)
+        SyncLock AniGroupsLock
+            Return AniGroups.ContainsKey(Name)
+        End SyncLock
     End Function
 
 #End Region
 
     Private AniCount As Integer = 0
     Private AniFPSCounter As Integer = 0
-    Private AniFPSTimer As Long = 0
     ''' <summary>
     ''' 当前的动画 FPS。
     ''' </summary>
@@ -803,66 +942,142 @@ Public Module ModAnimation
     ''' 开始动画执行。
     ''' </summary>
     Public Sub AniStart()
+        If ShouldMarshalToUi() Then
+            Application.Current.Dispatcher.Invoke(New Action(AddressOf AniStart))
+            Return
+        End If
         '初始化计时器
+        AniLastTimestamp = Stopwatch.GetTimestamp()
         AniLastTick = GetTimeMs()
-        AniFPSTimer = AniLastTick
+        AniFPSTimestamp = AniLastTimestamp
+        AniFPSCounter = 0
         AniRunning = True '标记动画执行开始
+        Logger.Info("动画引擎启动（VSync 渲染同步模式）")
+        Dim HasGroups As Boolean
+        SyncLock AniGroupsLock
+            HasGroups = (AniGroups.Count > 0)
+        End SyncLock
+        If HasGroups Then EnsureRenderLoop()
+    End Sub
 
-        RunInNewThread(
-        Sub()
-            Try
-                Logger.Info("动画线程开始")
-                Do While True
-                    '两帧之间的间隔时间
-                    Dim DeltaTime As Long = (GetTimeMs() - AniLastTick).Clamp(0, 100000)
-                    If DeltaTime < 3 Then GoTo Sleeper
-                    AniLastTick = GetTimeMs()
-                    '记录 FPS
-                    If ModeDebug Then
-                        If (AniLastTick - AniFPSTimer).Clamp(0, 100000) >= 500 Then
-                            AniFPS = AniFPSCounter
-                            AniFPSCounter = 0
-                            AniFPSTimer = AniLastTick
-                        End If
-                        AniFPSCounter += 2
-                    End If
-                    '执行动画
-                    RunInUiWait(
-                    Sub()
-                        AniCount = 0
-                        AniTimer(DeltaTime * AniSpeed)
-                        If RandomInteger(0, 64 * If(ModeDebug, 5, 30)) = 0 AndAlso ((AniFPS < 62 AndAlso AniFPS > 0) OrElse AniCount > 4 OrElse NetManager.FileRemain <> 0) Then
-                            Logger.Info($"FPS {AniFPS}, 动画 {AniCount}, 下载中 {NetManager.FileRemain}（{StringUtils.FormatByteSize(NetManager.Speed)}/s）")
-                            If NetManager.FileRemain < 5 Then
-                                For Each File In NetManager.AllFiles.Values
-                                    If File.State < NetState.Finished Then Logger.Trace($"- {File.State} {StringUtils.FormatByteSize(File.Speed)}/s {File.LocalPath}")
-                                Next
-                            End If
-                        End If
-                    End Sub)
-Sleeper:
-                    '控制 FPS
-                    Thread.Sleep(1)
-                Loop
-            Catch ex As Exception
-                Logger.Error(ex, "动画帧执行失败", LogBehavior.AlertThenCrash)
-            End Try
-        End Sub, "Animation", ThreadPriority.AboveNormal)
+    Private Sub EnsureRenderLoop()
+        If AniRenderSubscribed OrElse Not AniRunning Then Return
+        If Application.Current Is Nothing OrElse Application.Current.Dispatcher Is Nothing Then Return
+        '从空闲唤醒时重置时间戳，避免把空闲期算成单帧巨大间隔
+        AniLastTimestamp = Stopwatch.GetTimestamp()
+        AniLastTick = GetTimeMs()
+        AniFPSTimestamp = AniLastTimestamp
+        AniFPSCounter = 0
+        AniLastRenderingTime = TimeSpan.MinValue
+        AddHandler CompositionTarget.Rendering, AddressOf OnCompositionRendering
+        If AniFallbackTimer Is Nothing Then
+            AniFallbackTimer = New System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Normal, Application.Current.Dispatcher) With {
+                .Interval = TimeSpan.FromMilliseconds(50)
+            }
+            AddHandler AniFallbackTimer.Tick, AddressOf OnFallbackTimerTick
+        End If
+        AniFallbackTimer.Start()
+        AniRenderSubscribed = True
+    End Sub
+
+    Private Sub StopRenderLoop()
+        If Not AniRenderSubscribed Then Return
+        AniRenderSubscribed = False
+        RemoveHandler CompositionTarget.Rendering, AddressOf OnCompositionRendering
+        If AniFallbackTimer IsNot Nothing Then AniFallbackTimer.Stop()
+        AniLastRenderingTime = TimeSpan.MinValue
+        AniFPSCounter = 0
+        AniFPSTimestamp = 0
+    End Sub
+
+    Private Sub OnCompositionRendering(sender As Object, e As EventArgs)
+        Dim RenderArgs = TryCast(e, RenderingEventArgs)
+        If RenderArgs IsNot Nothing Then
+            If RenderArgs.RenderingTime = AniLastRenderingTime Then Return
+            AniLastRenderingTime = RenderArgs.RenderingTime
+        End If
+        TickAnimationFrame(FromFallback:=False)
+    End Sub
+
+    Private Sub OnFallbackTimerTick(sender As Object, e As EventArgs)
+        Dim HasGroups As Boolean
+        SyncLock AniGroupsLock
+            HasGroups = (AniGroups.Count > 0)
+        End SyncLock
+        If Not HasGroups Then
+            StopRenderLoop()
+            Return
+        End If
+        Dim ElapsedMs As Double = If(AniLastTimestamp <= 0, 100.0, (Stopwatch.GetTimestamp() - AniLastTimestamp) * 1000.0 / Stopwatch.Frequency)
+        If ElapsedMs >= 60.0 Then TickAnimationFrame(FromFallback:=True)
+    End Sub
+
+    Private Sub TickAnimationFrame(FromFallback As Boolean)
+        Try
+            Dim HasGroups As Boolean
+            SyncLock AniGroupsLock
+                HasGroups = (AniGroups.Count > 0)
+            End SyncLock
+            If Not HasGroups Then
+                StopRenderLoop()
+                Return
+            End If
+            Dim NowTs As Long = Stopwatch.GetTimestamp()
+            Dim RawDeltaMs As Double = If(AniLastTimestamp <= 0, 0.0, (NowTs - AniLastTimestamp) * 1000.0 / Stopwatch.Frequency)
+            If Not FromFallback AndAlso RawDeltaMs < 0.25 Then Return
+            AniLastTimestamp = NowTs
+            AniLastTick = GetTimeMs()
+            '记录 FPS（500 ms 窗口）
+            AniFPSCounter += 1
+            Dim FpsElapsedMs As Double = If(AniFPSTimestamp <= 0, 0.0, (NowTs - AniFPSTimestamp) * 1000.0 / Stopwatch.Frequency)
+            If FpsElapsedMs >= 500.0 Then
+                AniFPS = CInt(Math.Round(AniFPSCounter * 1000.0 / FpsElapsedMs))
+                AniFPSCounter = 0
+                AniFPSTimestamp = NowTs
+            End If
+            If Not FromFallback AndAlso RawDeltaMs > 100.0 Then Logger.Info($"两个动画帧间隔 {Math.Round(RawDeltaMs)} ms")
+            Dim EffectiveDeltaMs As Double = ComputeFrameDeltaMs(RawDeltaMs)
+            If EffectiveDeltaMs <= 0 Then Return
+            AniCount = 0
+            AniTimer(EffectiveDeltaMs * AniSpeed)
+            If RandomInteger(0, 64 * If(ModeDebug, 5, 30)) = 0 AndAlso ((AniFPS < 62 AndAlso AniFPS > 0) OrElse AniCount > 4 OrElse NetManager.FileRemain <> 0) Then
+                Logger.Info($"FPS {AniFPS}, 动画 {AniCount}, 下载中 {NetManager.FileRemain}（{StringUtils.FormatByteSize(NetManager.Speed)}/s）")
+                If NetManager.FileRemain < 5 Then
+                    For Each File In NetManager.AllFiles.Values
+                        If File.State < NetState.Finished Then Logger.Trace($"- {File.State} {StringUtils.FormatByteSize(File.Speed)}/s {File.LocalPath}")
+                    Next
+                End If
+            End If
+            Dim IsEmpty As Boolean
+            SyncLock AniGroupsLock
+                IsEmpty = (AniGroups.Count = 0)
+            End SyncLock
+            If IsEmpty Then StopRenderLoop()
+        Catch ex As Exception
+            Logger.Error(ex, "动画帧执行失败", LogBehavior.Toast)
+        End Try
     End Sub
 
     ''' <summary>
     ''' 动画定时器事件。
     ''' </summary>
     Public Sub AniTimer(DeltaTick As Double)
+        Dim PrevInTimer As Boolean = IsInAniTimer
+        IsInAniTimer = True
         Try
-            If DeltaTick / AniSpeed > 100 Then Logger.Info($"两个动画帧间隔 {DeltaTick} ms")
-            Dim i As Integer = -1
-            '循环每个动画组
-            Do While i + 1 < AniGroups.Count
-                i += 1
-                '初始化
-                Dim Entry As AniGroupEntry = AniGroups.Values(i)
-                If Entry.StartTick > AniLastTick Then Continue Do '跳过本刻之后开始的动画
+            AniFrameId += 1
+            Dim CurrentFrameId As Long = AniFrameId
+            Dim Snapshot As List(Of KeyValuePair(Of String, AniGroupEntry))
+            SyncLock AniGroupsLock
+                Snapshot = New List(Of KeyValuePair(Of String, AniGroupEntry))(AniGroups)
+            End SyncLock
+            '循环每个动画组快照
+            For Each Pair In Snapshot
+                Dim Entry As AniGroupEntry = Nothing
+                SyncLock AniGroupsLock
+                    If Not AniGroups.TryGetValue(Pair.Key, Entry) OrElse Entry.Uuid <> Pair.Value.Uuid Then Continue For
+                End SyncLock
+                If Entry.StartFrameId >= CurrentFrameId Then Continue For '跳过本帧内新增的动画
                 Dim CanRemoveAfter = True '是否应该去除“之后”标记
                 Dim ii = 0
 
@@ -878,6 +1093,15 @@ Sleeper:
                         If Anim.TimeFinished > 0 Then
                             Anim = AniRun(Anim)
                             AniCount += 1
+                            '如果回调（AaCode 或 AaDouble）停止或替换了本动画组，立即退出本组循环
+                            If Anim.TypeMain = AniType.Code OrElse (Anim.TypeMain = AniType.Number AndAlso Anim.TypeSub = AniTypeSub.DoubleParam) Then
+                                Dim StillLive As Boolean
+                                SyncLock AniGroupsLock
+                                    Dim LiveEntry As AniGroupEntry = Nothing
+                                    StillLive = AniGroups.TryGetValue(Pair.Key, LiveEntry) AndAlso LiveEntry.Uuid = Entry.Uuid
+                                End SyncLock
+                                If Not StillLive Then Exit Do
+                            End If
                         End If
                         '如果当前动画已执行完毕
                         If Anim.TimeFinished >= Anim.TimeTotal Then
@@ -905,22 +1129,28 @@ Sleeper:
 NextAni:
                 Loop
 
-                '如果当前动画组都执行完毕则删除
+                '如果当前动画组都执行完毕则按 Key + Uuid 安全删除
                 If Not Entry.Data.Any() Then
-                    '为了避免新添加的动画影响顺序，不能 RemoveAt(i)
-                    '为了允许动画在执行中添加同名动画组，不能按名字移除
-                    For Current = 0 To AniGroups.Count - 1
-                        If AniGroups.ElementAt(Current).Value.Uuid = Entry.Uuid Then
-                            AniGroups.Remove(AniGroups.ElementAt(Current).Key)
-                            Exit For
+                    SyncLock AniGroupsLock
+                        Dim Current As AniGroupEntry = Nothing
+                        If AniGroups.TryGetValue(Pair.Key, Current) AndAlso Current.Uuid = Entry.Uuid Then
+                            AniGroups.Remove(Pair.Key)
                         End If
-                    Next
-                    i -= 1
+                    End SyncLock
                 End If
-            Loop
+            Next
 
         Catch ex As Exception
             Logger.Error(ex, "动画刻执行失败", LogBehavior.Toast)
+        Finally
+            IsInAniTimer = PrevInTimer
+            If Not IsInAniTimer Then
+                Dim IsEmpty As Boolean
+                SyncLock AniGroupsLock
+                    IsEmpty = (AniGroups.Count = 0)
+                End SyncLock
+                If IsEmpty Then StopRenderLoop()
+            End If
         End Try
     End Sub
 

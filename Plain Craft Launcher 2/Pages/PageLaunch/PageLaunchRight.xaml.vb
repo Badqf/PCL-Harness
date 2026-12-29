@@ -147,6 +147,10 @@ Public Class PageLaunchRight
                 '缓存不可用
                 Logger.Info("主页自定义数据来源：联网全新下载")
                 Hint("正在加载主页……")
+                SyncLock LoadContentLock
+                    PendingDeferredContent = Nothing
+                    HasPendingDeferredContent = False
+                End SyncLock
                 RunInUiWait(Sub() LoadContent(Nothing)) '在加载结束前清空页面
                 Settings.Set("CacheSavedPageVersion", "")
                 OnlineLoader.Start((Url, True)) '下载完成后将会再次触发更新
@@ -154,7 +158,40 @@ Public Class PageLaunchRight
             End If
         End If
         '同步到 UI
-        RunInUi(Sub() LoadContent(Content))
+        If FrmMain IsNot Nothing AndAlso Not FrmMain.IsWindowLoadFinished AndAlso AniSpeed < 100 Then
+            Dim RegisterDeferred As Boolean = False
+            SyncLock LoadContentLock
+                PendingDeferredContent = Content
+                HasPendingDeferredContent = True
+                If Not DeferredLoadRegistered Then
+                    DeferredLoadRegistered = True
+                    RegisterDeferred = True
+                End If
+            End SyncLock
+            If RegisterDeferred Then
+                FrmMain.RunAfterWindowEntryAnimation(
+                    Sub()
+                        Dim DeferredContent As String = Nothing
+                        Dim ShouldLoad As Boolean = False
+                        SyncLock LoadContentLock
+                            If HasPendingDeferredContent Then
+                                DeferredContent = PendingDeferredContent
+                                PendingDeferredContent = Nothing
+                                HasPendingDeferredContent = False
+                                ShouldLoad = True
+                            End If
+                            DeferredLoadRegistered = False
+                        End SyncLock
+                        If ShouldLoad Then LoadContent(DeferredContent, AnimateEntrance:=True)
+                    End Sub)
+            End If
+        Else
+            SyncLock LoadContentLock
+                PendingDeferredContent = Nothing
+                HasPendingDeferredContent = False
+            End SyncLock
+            RunInUi(Sub() LoadContent(Content))
+        End If
     End Sub
     Private RefreshLock As New Object
 
@@ -222,6 +259,10 @@ Public Class PageLaunchRight
     ''' 清空主页缓存信息。
     ''' </summary>
     Private Sub ClearCache()
+        SyncLock LoadContentLock
+            PendingDeferredContent = Nothing
+            HasPendingDeferredContent = False
+        End SyncLock
         LoadedContentHash = Nothing
         OnlineLoader.Input = ("", True)
         Settings.Set("CacheSavedPageUrl", "")
@@ -233,7 +274,7 @@ Public Class PageLaunchRight
     ''' 从文本内容中加载主页。
     ''' 必须在 UI 线程调用。
     ''' </summary>
-    Private Sub LoadContent(Content As String)
+    Private Sub LoadContent(Content As String, Optional AnimateEntrance As Boolean = False)
         Try
             SyncLock LoadContentLock
                 '如果加载目标内容一致则不加载
@@ -241,6 +282,9 @@ Public Class PageLaunchRight
                 If Hash = LoadedContentHash Then Return
                 LoadedContentHash = Hash
                 '实际加载内容
+                AniStop("PageLaunchRight CustomEnter")
+                PanCustom.Opacity = 1
+                PanCustom.RenderTransform = Nothing
                 PanCustom.Children.Clear()
                 If String.IsNullOrWhiteSpace(Content) Then
                     Logger.Info($"实例化：清空主页 UI，来源为空")
@@ -258,6 +302,15 @@ Public Class PageLaunchRight
                 '加载计时
                 Dim LoadCostTime = (Date.Now - LoadStartTime).Milliseconds
                 Logger.Info($"实例化：加载主页 UI 完成，耗时 {LoadCostTime}ms")
+                If AnimateEntrance AndAlso IsLoaded AndAlso AniControlEnabled = 0 AndAlso AniSpeed < 100 Then
+                    PanCustom.Opacity = 0
+                    PanCustom.RenderTransform = New TranslateTransform(0, 8)
+                    AniStart({
+                        AaOpacity(PanCustom, 1, 180, 0, New AniEaseOutFluent(AniEasePower.Weak)),
+                        AaTranslateY(PanCustom, -8, 220, 0, New AniEaseOutFluent(AniEasePower.Strong)),
+                        AaCode(Sub() PanCustom.RenderTransform = Nothing, , True)
+                    }, "PageLaunchRight CustomEnter", True)
+                End If
                 If LoadCostTime > 3000 Then Hint($"主页加载过于缓慢（花费了 {Math.Round(LoadCostTime / 1000, 1)} 秒），请向主页作者反馈此问题，或暂时停止使用该主页")
             End SyncLock
         Catch ex As Exception
@@ -289,6 +342,9 @@ Public Class PageLaunchRight
 
     Private LoadedContentHash As ULong? = Nothing
     Private LoadContentLock As New Object
+    Private PendingDeferredContent As String = Nothing
+    Private HasPendingDeferredContent As Boolean = False
+    Private DeferredLoadRegistered As Boolean = False
 
 #End Region
 

@@ -735,6 +735,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Modules\Base\ModAnimation.vb" />
+    <Compile Include="Modules\Base\FastSplashScreen.vb" />
     <Compile Include="Modules\Base\MyBitmap.vb" />
     <Compile Include="Modules\ModMain.vb" />
     <Compile Include="Modules\Base\ModBase.vb" />

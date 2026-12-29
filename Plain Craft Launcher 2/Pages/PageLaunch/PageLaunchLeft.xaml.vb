@@ -13,6 +13,14 @@ Public Class PageLaunchLeft
 
         If IsLoad Then Return
         IsLoad = True
+        AddHandler PanType.SizeChanged, Sub(s, ev) If ev.WidthChanged Then UpdateLoginTypeIndicator(False)
+        AddHandler PanType.IsVisibleChanged, Sub(s, ev)
+                                                 If PanType.IsVisible Then
+                                                     Dispatcher.InvokeAsync(Sub() UpdateLoginTypeIndicator(False), Threading.DispatcherPriority.Loaded)
+                                                 Else
+                                                     UpdateLoginTypeIndicator(False)
+                                                 End If
+                                             End Sub
         AniControlEnabled += 1
 
         '开始按钮
@@ -365,12 +373,68 @@ UnknownType:
                 GoTo UnknownType
         End Select
         '刷新页面
-        If PageCurrent = Type Then Return
+        If PageCurrent = Type Then
+            If Not AniIsRun("PageLaunchLeft LoginTypeIndicator") Then
+                Dispatcher.InvokeAsync(Sub() UpdateLoginTypeIndicator(False), Threading.DispatcherPriority.Loaded)
+            End If
+            Return
+        End If
         PageChange(Type, Anim).Reload(KeepInput)
         Dim Control As MyRadioButton = FindName("RadioLoginType" & Settings.Get(Of McLoginType)("LoginType"))
         If Control IsNot Nothing Then Control.Checked = True
+        If Not AniIsRun("PageLaunchLeft LoginTypeIndicator") Then
+            Dispatcher.InvokeAsync(Sub() UpdateLoginTypeIndicator(Anim AndAlso LoginTypeIndicatorInitialized), Threading.DispatcherPriority.Loaded)
+        End If
     End Sub
+
+    Private LoginTypeIndicatorInitialized As Boolean = False
+    Private Sub UpdateLoginTypeIndicator(Animate As Boolean)
+        If RectLoginTypeIndicator Is Nothing OrElse LoginTypeIndicatorTransform Is Nothing OrElse PanType Is Nothing Then Return
+        If PanType.Visibility <> Visibility.Visible Then
+            AniStop("PageLaunchLeft LoginTypeIndicator")
+            RectLoginTypeIndicator.Visibility = Visibility.Collapsed
+            LoginTypeIndicatorInitialized = False
+            Return
+        End If
+        Dim ActiveBtn As MyRadioButton = Nothing
+        For Each Candidate As MyRadioButton In {RadioLoginType5, RadioLoginType0}
+            If Candidate IsNot Nothing AndAlso Candidate.Checked AndAlso Candidate.Visibility = Visibility.Visible Then
+                ActiveBtn = Candidate
+                Exit For
+            End If
+        Next
+        If ActiveBtn Is Nothing Then
+            AniStop("PageLaunchLeft LoginTypeIndicator")
+            RectLoginTypeIndicator.Visibility = Visibility.Collapsed
+            Return
+        End If
+        If Not PanType.IsLoaded OrElse ActiveBtn.ActualWidth <= 0 Then
+            Dispatcher.InvokeAsync(Sub() UpdateLoginTypeIndicator(False), Threading.DispatcherPriority.Loaded)
+            Return
+        End If
+        Dim TargetX As Double
+        Try
+            TargetX = ActiveBtn.TranslatePoint(New Point(0, 0), PanType).X
+        Catch
+            Return
+        End Try
+        Dim TargetW As Double = ActiveBtn.ActualWidth
+        If Double.IsNaN(TargetX) OrElse Double.IsInfinity(TargetX) OrElse Double.IsNaN(TargetW) OrElse Double.IsInfinity(TargetW) OrElse TargetW <= 0 Then Return
+        Dim WasVisible As Boolean = (RectLoginTypeIndicator.Visibility = Visibility.Visible)
+        AniStop("PageLaunchLeft LoginTypeIndicator")
+        If Not Animate OrElse AniControlEnabled <> 0 OrElse AniSpeed >= 100 OrElse Not IsLoaded OrElse Not LoginTypeIndicatorInitialized OrElse Not WasVisible Then
+            LoginTypeIndicatorTransform.X = TargetX
+            RectLoginTypeIndicator.Width = TargetW
+            RectLoginTypeIndicator.Opacity = 1
+            RectLoginTypeIndicator.Visibility = Visibility.Visible
+            LoginTypeIndicatorInitialized = True
+            Return
+        End If
+        AniSlidePill(RectLoginTypeIndicator, LoginTypeIndicatorTransform, TargetX, TargetW, "PageLaunchLeft LoginTypeIndicator")
+    End Sub
+
     Private Sub RadioLoginType_Change(sender As Object, raiseByMouse As Boolean) Handles RadioLoginType0.Check, RadioLoginType5.Check
+        UpdateLoginTypeIndicator(Animate:=raiseByMouse)
         If raiseByMouse Then RefreshPage(True, True)
     End Sub
 

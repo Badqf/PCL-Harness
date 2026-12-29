@@ -138,6 +138,11 @@ Public Class MyRadioButton
         End Set
     End Property '颜色类别
 
+    ''' <summary>
+    ''' 由外部容器绘制选中态白色胶囊背景（用于顶栏滑动指示器）。
+    ''' </summary>
+    Public Property ExternalCheckedBackground As Boolean = False
+
     '点击事件
 
     Public Event PreviewClick(sender As Object, e As RouteEventArgs)
@@ -178,7 +183,11 @@ Public Class MyRadioButton
                                          AaColor(ShapeLogo, Shapes.Path.FillProperty, "ColorBrush3", AnimationTimeOfCheck),
                                          AaColor(LabText, TextBlock.ForegroundProperty, "ColorBrush3", AnimationTimeOfCheck)
                                     }, "MyRadioButton Checked " & Uuid)
-                            AniStart(AaColor(Me, BackgroundProperty, New MyColor(255, 255, 255) - Background, AnimationTimeOfCheck), "MyRadioButton Color " & Uuid)
+                            If ExternalCheckedBackground Then
+                                AniStart(AaColor(Me, BackgroundProperty, ColorSemiTransparent - Background, 60), "MyRadioButton Color " & Uuid)
+                            Else
+                                AniStart(AaColor(Me, BackgroundProperty, New MyColor(255, 255, 255) - Background, AnimationTimeOfCheck), "MyRadioButton Color " & Uuid)
+                            End If
                         ElseIf IsMouseDown Then
                             '按下
                             AniStart(AaColor(Me, BackgroundProperty, New MyColor(120, Color8) - Background, 60), "MyRadioButton Color " & Uuid)
@@ -204,7 +213,11 @@ Public Class MyRadioButton
                                          AaColor(ShapeLogo, Shapes.Path.FillProperty, New MyColor(255, 255, 255) - ShapeLogo.Fill, AnimationTimeOfCheck),
                                          AaColor(LabText, TextBlock.ForegroundProperty, New MyColor(255, 255, 255) - LabText.Foreground, AnimationTimeOfCheck)
                                     }, "MyRadioButton Checked " & Uuid)
-                            AniStart(AaColor(Me, BackgroundProperty, "ColorBrush3", AnimationTimeOfCheck), "MyRadioButton Color " & Uuid)
+                            If ExternalCheckedBackground Then
+                                AniStart(AaColor(Me, BackgroundProperty, ColorSemiTransparent - Background, 60), "MyRadioButton Color " & Uuid)
+                            Else
+                                AniStart(AaColor(Me, BackgroundProperty, "ColorBrush3", AnimationTimeOfCheck), "MyRadioButton Color " & Uuid)
+                            End If
                         ElseIf IsMouseDown Then
                             '按下
                             AniStart(AaColor(Me, BackgroundProperty, "ColorBrush6", AnimationTimeOfMouseIn), "MyRadioButton Color " & Uuid)
@@ -233,7 +246,7 @@ Public Class MyRadioButton
                 Select Case ColorType
                     Case ColorState.White
                         If Checked Then
-                            Background = New MyColor(255, 255, 255)
+                            Background = If(ExternalCheckedBackground, ColorSemiTransparent, New MyColor(255, 255, 255))
                             ShapeLogo.SetResourceReference(Shapes.Path.FillProperty, "ColorBrush3")
                             LabText.SetResourceReference(TextBlock.ForegroundProperty, "ColorBrush3")
                         Else
@@ -243,7 +256,11 @@ Public Class MyRadioButton
                         End If
                     Case ColorState.Highlight
                         If Checked Then
-                            SetResourceReference(BackgroundProperty, "ColorBrush3")
+                            If ExternalCheckedBackground Then
+                                Background = ColorSemiTransparent
+                            Else
+                                SetResourceReference(BackgroundProperty, "ColorBrush3")
+                            End If
                             ShapeLogo.Fill = New MyColor(255, 255, 255)
                             LabText.Foreground = New MyColor(255, 255, 255)
                         Else

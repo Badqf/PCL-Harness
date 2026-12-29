@@ -942,7 +942,36 @@ Public Class FormMain
     End Function
 
     '窗口加载
-    Private IsWindowLoadFinished As Boolean = False
+    Public IsWindowLoadFinished As Boolean = False
+    Private ReadOnly PendingAfterEntryActions As New List(Of Action)
+
+    ''' <summary>
+    ''' 将非关键 UI 初始化推迟到窗口入场动画完成后执行，避免首帧卡顿。
+    ''' </summary>
+    Public Sub RunAfterWindowEntryAnimation(Action As Action)
+        If Action Is Nothing Then Return
+        RunInUi(
+            Sub()
+                If IsWindowLoadFinished OrElse AniSpeed >= 100 Then
+                    Action()
+                Else
+                    PendingAfterEntryActions.Add(Action)
+                End If
+            End Sub)
+    End Sub
+
+    Private Sub DrainAfterWindowEntryActions()
+        If PendingAfterEntryActions.Count = 0 Then Return
+        Dim Batch As List(Of Action) = PendingAfterEntryActions.ToList()
+        PendingAfterEntryActions.Clear()
+        For Each Act In Batch
+            Try
+                Act()
+            Catch ex As Exception
+                Logger.Warn(ex, "窗口入场后延迟回调执行失败")
+            End Try
+        Next
+    End Sub
 
     '插件全部加载完（可能晚于启动等待窗口）后只播报一次就绪
     Private Shared PluginReadyAnnounced As Integer
@@ -1027,6 +1056,7 @@ Public Class FormMain
     Private Sub FormMain_Loaded(sender As Object, e As RoutedEventArgs) Handles Me.Loaded
         ApplicationStartTick = GetTimeMs()
         AddHandler PanTitle.SizeChanged, AddressOf PanTitle_SizeChanged
+        AddHandler PanTitleSelect.SizeChanged, Sub(s, ev) If ev.WidthChanged Then UpdateTitleNavIndicator(False)
         Handle = New WindowInteropHelper(Me).Handle
         '读取设置
         UpdateBackgroundAndTitleBar()
@@ -1084,11 +1114,13 @@ Public Class FormMain
                 PanBack.RenderTransform = Nothing
                 IsWindowLoadFinished = True
                 Logger.Info($"DPI：{DPI}，系统版本：{Environment.OSVersion.VersionString}，PCL 位置：{PathExe}")
+                Dispatcher.InvokeAsync(AddressOf DrainAfterWindowEntryActions, Threading.DispatcherPriority.Background)
             End Sub, , True)
         }, "Form Show")
         'Timer 启动
         AniStart()
         TimerMainStart()
+        Dispatcher.InvokeAsync(Sub() UpdateTitleNavIndicator(False), Threading.DispatcherPriority.Loaded)
         '首次启动指引（PCLHarness 独立配置目录 + 旧 PCL 数据迁移）；上次跳过且未改设置时再给一次机会
         '关掉指引后再弹介绍页：两个弹窗不再同时冒出来（介绍页可在 设置 → 启动 里关掉）
         RunInNewThread(
@@ -2356,10 +2388,11 @@ Public Class FormMain
                     If FrmOtherLeft Is Nothing Then FrmOtherLeft = New PageOtherLeft
                     CType(FrmOtherLeft.PanItem.Children(SubType), MyListItem).SetChecked(True, True, Stack = PageCurrent)
             End Select
+            Dim WasMainPage As Boolean = (PageNameGet(PageCurrent) = "")
             PageChangeActual(Stack, SubType)
             '内置页切换不会走插件入口那条路，这里补一次同步：
             '否则从「更多」里的页面切到内置页，「更多」会一直保持点亮
-            RefreshPluginNavCheck()
+            RefreshPluginNavCheck(WasMainPage)
         Else
             '切换到次页面
             Select Case Stack.Page
@@ -2389,7 +2422,7 @@ Public Class FormMain
             If Item.Page IsNot Nothing Then
                 PageChangeActual(TagValue)
                 '从「更多」菜单进来时没有原生点击的勾选动画，这里补同步
-                RefreshPluginNavCheck()
+                RefreshPluginNavCheck(True)
             Else
                 Try
                     Item.Action.Invoke()
@@ -2397,19 +2430,86 @@ Public Class FormMain
                     Logger.Error(ex, "执行插件入口失败：" & Item.Text, LogBehavior.None)
                     Hint("插件入口执行失败：" & ex.Message, HintType.Red)
                 End Try
-                RefreshPluginNavCheck()
+                RefreshPluginNavCheck(True)
             End If
             Return
         End If
         PageChangeActual(Val(sender.Tag))
         '内置页跳转后也要同步「更多」的点亮状态
-        RefreshPluginNavCheck()
+        RefreshPluginNavCheck(True)
+    End Sub
+
+    Private TitleIndicatorInitialized As Boolean = False
+    Private Sub UpdateTitleNavIndicator(Animate As Boolean)
+        If RectTitleSelectIndicator Is Nothing OrElse TitleSelectIndicatorTransform Is Nothing OrElse PanTitleSelectHost Is Nothing OrElse PanTitleSelect Is Nothing Then Return
+        Dim ActiveBtn As MyRadioButton = Nothing
+        If PanTitleSelectHost.Visibility = Visibility.Visible AndAlso PanTitleSelect.Visibility = Visibility.Visible Then
+            For Each Child As Object In PanTitleSelect.Children
+                Dim Btn = TryCast(Child, MyRadioButton)
+                If Btn IsNot Nothing AndAlso Btn.Checked AndAlso Btn.Visibility = Visibility.Visible Then
+                    ActiveBtn = Btn
+                    Exit For
+                End If
+            Next
+        End If
+        If ActiveBtn Is Nothing Then
+            AniStop("FrmMain TitleNavIndicator")
+            If RectTitleSelectIndicator.Visibility = Visibility.Visible Then
+                If Animate AndAlso IsLoaded AndAlso AniControlEnabled = 0 AndAlso AniSpeed < 100 Then
+                    AniStart({
+                        AaOpacity(RectTitleSelectIndicator, -RectTitleSelectIndicator.Opacity, 120, 0, New AniEaseOutFluent(AniEasePower.Weak)),
+                        AaCode(Sub()
+                                   RectTitleSelectIndicator.Visibility = Visibility.Collapsed
+                                   RectTitleSelectIndicator.Opacity = 1
+                               End Sub, , True)
+                    }, "FrmMain TitleNavIndicator")
+                Else
+                    RectTitleSelectIndicator.Visibility = Visibility.Collapsed
+                    RectTitleSelectIndicator.Opacity = 1
+                End If
+            End If
+            Return
+        End If
+        If Not PanTitleSelect.IsLoaded OrElse ActiveBtn.ActualWidth <= 0 Then
+            Dispatcher.InvokeAsync(Sub() UpdateTitleNavIndicator(False), Threading.DispatcherPriority.Loaded)
+            Return
+        End If
+        Dim TargetX As Double
+        Try
+            TargetX = ActiveBtn.TranslatePoint(New Point(0, 0), PanTitleSelectHost).X
+        Catch
+            Return
+        End Try
+        Dim TargetW As Double = ActiveBtn.ActualWidth
+        If Double.IsNaN(TargetX) OrElse Double.IsInfinity(TargetX) OrElse Double.IsNaN(TargetW) OrElse Double.IsInfinity(TargetW) OrElse TargetW <= 0 Then Return
+        Dim WasVisible As Boolean = (RectTitleSelectIndicator.Visibility = Visibility.Visible)
+        AniStop("FrmMain TitleNavIndicator")
+        If Not Animate OrElse AniControlEnabled <> 0 OrElse AniSpeed >= 100 OrElse Not IsLoaded OrElse Not TitleIndicatorInitialized Then
+            TitleSelectIndicatorTransform.X = TargetX
+            RectTitleSelectIndicator.Width = TargetW
+            RectTitleSelectIndicator.Opacity = 1
+            RectTitleSelectIndicator.Visibility = Visibility.Visible
+            TitleIndicatorInitialized = True
+            Return
+        End If
+        If Not WasVisible Then
+            TitleSelectIndicatorTransform.X = TargetX
+            RectTitleSelectIndicator.Width = TargetW
+            RectTitleSelectIndicator.Opacity = 0
+            RectTitleSelectIndicator.Visibility = Visibility.Visible
+            AniStart({
+                AaOpacity(RectTitleSelectIndicator, 1, 140, 0, New AniEaseOutFluent(AniEasePower.Weak)),
+                AaCode(Sub() RectTitleSelectIndicator.Opacity = 1, , True)
+            }, "FrmMain TitleNavIndicator")
+            Return
+        End If
+        AniSlidePill(RectTitleSelectIndicator, TitleSelectIndicatorTransform, TargetX, TargetW, "FrmMain TitleNavIndicator")
     End Sub
 
     ''' <summary>
     ''' 把标题栏的勾选状态同步回当前页面（插件入口只执行动作、不切页时用）。
     ''' </summary>
-    Public Sub RefreshPluginNavCheck()
+    Public Sub RefreshPluginNavCheck(Optional AnimateIndicator As Boolean = False)
         Dim WasChanging As Boolean = IsChangingPage '可能被上层包着调用，退出时要还原
         IsChangingPage = True
         Try
@@ -2430,6 +2530,11 @@ Public Class FormMain
                 If IsActive AndAlso Btn.Visibility <> Visibility.Visible Then ActiveHidden = True
             Next
             SetOverflowActive(ActiveHidden)
+            If ActiveHidden OrElse AnimateIndicator Then
+                UpdateTitleNavIndicator(AnimateIndicator)
+            Else
+                Dispatcher.InvokeAsync(Sub() UpdateTitleNavIndicator(False), Threading.DispatcherPriority.Loaded)
+            End If
         Finally
             IsChangingPage = WasChanging
         End Try
@@ -2935,7 +3040,8 @@ Public Class FormMain
                 .Text = Item.Text,
                 .Tag = (100 + Index).ToString(),
                 .Margin = New Thickness(5, 0, 5, 0),
-                .LogoScale = 0.9
+                .LogoScale = 0.9,
+                .ExternalCheckedBackground = True
             }
             If Not String.IsNullOrWhiteSpace(Item.Icon) Then
                 Try
