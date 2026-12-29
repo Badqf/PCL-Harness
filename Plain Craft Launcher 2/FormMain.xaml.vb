@@ -23,6 +23,13 @@ Public Class FormMain
         Dim FeatureList As New List(Of KeyValuePair(Of Integer, String))
         '统计更新日志条目
         If BuildType = BuildTypes.Release Then
+            If LastVersion < 509 Then 'PCL Harness 3.14.3
+                FeatureCount += 4
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "优化: 动画引擎改为按显示器刷新率同步驱动，高刷屏幕满帧流畅且空闲零 CPU 占用；重构滚轮平滑滚动并消除启动首帧卡顿。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "新增: 顶部导航栏与首页「正版 / 离线」切换加入迅捷非线性弹性滑动胶囊动画。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 冷启动桌面图标改为独立线程快速淡入与无缝淡出，且不拖慢启动速度。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 社区资源网络图标异步加载新增柔和淡入，联机页失败操作区与进度条增加平滑过渡。"))
+            End If
             If LastVersion < 508 Then 'PCL Harness 3.14.2
                 FeatureCount += 2
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "优化: 内嵌依赖改用按需 GZip 解压加载，程序本体体积由约 6.15 MB 缩减至约 4.33 MB（减少约 30%），冷启动更轻快。"))
