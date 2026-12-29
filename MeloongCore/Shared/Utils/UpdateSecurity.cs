@@ -51,6 +51,10 @@ namespace MeloongCore
             @"\APCL-Harness-[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(?:\.[0-9]{1,5})?\.exe\z",
             RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
+        private static readonly Regex ReplaceArtifactSuffixPattern = new Regex(
+            @"\A\.update(?:\.new|\.(?:[0-9a-fA-F]{8}\.)?old)\z",
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
         /// <summary>
         /// Accepts strictly "x.y.z" or "x.y.z.w" with an optional single leading v/V (ASCII digits only, 1-5 digits per part).
         /// </summary>
@@ -263,6 +267,187 @@ namespace MeloongCore
             catch
             {
                 return 0;
+            }
+        }
+
+        /// <summary>
+        /// Replaces targetFilePath with sourceFilePath using a fast File.Copy path followed by a Windows
+        /// Rename-Swap fallback (Copy -> .update.new, Move target -> .update.old, Move .update.new -> target)
+        /// that succeeds even when targetFilePath is ReadOnly or held with FILE_SHARE_READ | FILE_SHARE_DELETE.
+        /// Always preserves the real underlying exception and HResult on failure.
+        /// </summary>
+        public static void ReplaceExecutableFile(string sourceFilePath, string targetFilePath, int maxAttempts = 40, int retryDelayMs = 250)
+        {
+            if (string.IsNullOrWhiteSpace(sourceFilePath))
+            {
+                throw new ArgumentException("sourceFilePath must not be null or whitespace.", nameof(sourceFilePath));
+            }
+            if (string.IsNullOrWhiteSpace(targetFilePath))
+            {
+                throw new ArgumentException("targetFilePath must not be null or whitespace.", nameof(targetFilePath));
+            }
+            if (!File.Exists(sourceFilePath))
+            {
+                throw new FileNotFoundException("更新包文件不存在（可能已被清理或被安全软件隔离）：" + sourceFilePath, sourceFilePath);
+            }
+
+            if (maxAttempts < 1) maxAttempts = 1;
+            if (retryDelayMs < 0) retryDelayMs = 0;
+
+            Exception? lastException = null;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                ClearReadOnlyBestEffort(targetFilePath);
+
+                try
+                {
+                    File.Copy(sourceFilePath, targetFilePath, true);
+                    CleanupStagedReplaceArtifacts(targetFilePath);
+                    return;
+                }
+                catch (Exception copyEx)
+                {
+                    lastException = copyEx;
+                }
+
+                if (File.Exists(targetFilePath))
+                {
+                    string stagingNew = targetFilePath + ".update.new";
+                    string backupOld = PickBackupOldPath(targetFilePath);
+                    try
+                    {
+                        File.Copy(sourceFilePath, stagingNew, true);
+                        ClearReadOnlyBestEffort(targetFilePath);
+                        File.Move(targetFilePath, backupOld);
+                        try
+                        {
+                            File.Move(stagingNew, targetFilePath);
+                        }
+                        catch
+                        {
+                            try
+                            {
+                                if (!File.Exists(targetFilePath) && File.Exists(backupOld))
+                                {
+                                    File.Move(backupOld, targetFilePath);
+                                }
+                            }
+                            catch
+                            {
+                            }
+                            throw;
+                        }
+
+                        try
+                        {
+                            File.Delete(backupOld);
+                        }
+                        catch
+                        {
+                            // Still mapped/locked; next normal launch cleans it via CleanupStagedReplaceArtifacts.
+                        }
+                        return;
+                    }
+                    catch (Exception swapEx)
+                    {
+                        try
+                        {
+                            if (File.Exists(stagingNew)) File.Delete(stagingNew);
+                        }
+                        catch
+                        {
+                        }
+                        lastException = swapEx;
+                    }
+                }
+
+                if (attempt < maxAttempts && retryDelayMs > 0)
+                {
+                    System.Threading.Thread.Sleep(retryDelayMs);
+                }
+            }
+
+            Exception finalEx = lastException ?? new IOException("Unknown replacement failure.");
+            string message = string.Format(
+                CultureInfo.InvariantCulture,
+                "无法写入 {0}（已重试 {1} 次，最后错误：{2}: {3} [HResult=0x{4:X8}]）",
+                targetFilePath,
+                maxAttempts,
+                finalEx.GetType().Name,
+                finalEx.Message,
+                finalEx.HResult);
+            throw new IOException(message, finalEx);
+        }
+
+        /// <summary>
+        /// Deletes leftover rename-swap staging/backup files (.update.new, .update.old, .update.&lt;8hex&gt;.old)
+        /// for targetExecutablePath in the same directory. Never throws.
+        /// </summary>
+        public static int CleanupStagedReplaceArtifacts(string? targetExecutablePath)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(targetExecutablePath)) return 0;
+                string? dir = Path.GetDirectoryName(targetExecutablePath);
+                string? exeName = Path.GetFileName(targetExecutablePath);
+                if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(exeName) || !Directory.Exists(dir)) return 0;
+
+                int deleted = 0;
+                foreach (string file in Directory.GetFiles(dir!, exeName + ".update.*", SearchOption.TopDirectoryOnly))
+                {
+                    string fileName = Path.GetFileName(file);
+                    if (fileName.Length <= exeName!.Length) continue;
+                    if (!fileName.StartsWith(exeName, StringComparison.OrdinalIgnoreCase)) continue;
+                    string suffix = fileName.Substring(exeName.Length);
+                    if (!ReplaceArtifactSuffixPattern.IsMatch(suffix)) continue;
+
+                    try
+                    {
+                        ClearReadOnlyBestEffort(file);
+                        File.Delete(file);
+                        deleted++;
+                    }
+                    catch
+                    {
+                    }
+                }
+                return deleted;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        private static string PickBackupOldPath(string targetFilePath)
+        {
+            string defaultBackup = targetFilePath + ".update.old";
+            if (!File.Exists(defaultBackup)) return defaultBackup;
+            try
+            {
+                ClearReadOnlyBestEffort(defaultBackup);
+                File.Delete(defaultBackup);
+                return defaultBackup;
+            }
+            catch
+            {
+                return targetFilePath + ".update." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".old";
+            }
+        }
+
+        private static void ClearReadOnlyBestEffort(string filePath)
+        {
+            try
+            {
+                if (!File.Exists(filePath)) return;
+                FileAttributes attrs = File.GetAttributes(filePath);
+                if ((attrs & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(filePath, attrs & ~FileAttributes.ReadOnly);
+                }
+            }
+            catch
+            {
             }
         }
 

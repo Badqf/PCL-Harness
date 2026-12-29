@@ -419,6 +419,8 @@ Friend Module ModSecret
             Dim UpdateDir As String = PathTemp & "Update"
             Dim Deleted As Integer = MeloongCore.UpdateSecurity.CleanupStagedUpdaterFiles(UpdateDir, PathExe)
             If Deleted > 0 Then Logger.Info($"[Update] 已清理 {Deleted} 个残留的更新器临时文件")
+            Dim CleanedOld As Integer = MeloongCore.UpdateSecurity.CleanupStagedReplaceArtifacts(PathExe)
+            If CleanedOld > 0 Then Logger.Info($"[Update] 已清理 {CleanedOld} 个上次更新遗留的旧版本备份文件")
         Catch ex As Exception
             Logger.Warn("[Update] 清理更新器临时文件失败：" & ex.GetBaseException().Message)
         End Try
@@ -659,18 +661,7 @@ Friend Module ModSecret
                 End Try
                 Threading.Thread.Sleep(100)
             Next
-            Dim Done As Boolean = False
-            For TryCount As Integer = 1 To 30
-                Try
-                    IO.File.Copy(NewFileName, OldFileName, True)
-                    Done = True
-                    Exit For
-                Catch ex As Exception
-                    Logger.Warn(ex, $"[Update] 第 {TryCount} 次替换失败，250ms 后重试")
-                    Threading.Thread.Sleep(250)
-                End Try
-            Next
-            If Not Done Then Throw New Exception($"无法写入 {OldFileName}")
+            MeloongCore.UpdateSecurity.ReplaceExecutableFile(NewFileName, OldFileName, 40, 250)
             StripZoneIdentifier(OldFileName) '换掉的新文件同样可能带着「网络标记」，清掉才不会每次启动都被 SmartScreen 拦截
             Logger.Info($"[Update] 已更新到 {OldFileName}")
             If TriggerRestart Then StartProcess(OldFileName)
@@ -687,7 +678,7 @@ Friend Module ModSecret
             Catch
             End Try
             Try
-                MsgBox("自动更新没能替换启动器文件：" & vbCrLf & vbCrLf & ex.GetBaseException().Message & vbCrLf & vbCrLf &
+                MsgBox("自动更新没能替换启动器文件：" & vbCrLf & vbCrLf & ex.Message & vbCrLf & vbCrLf &
                        "请手动下载新版本，或把启动器移动到有写入权限的文件夹后再更新。" & vbCrLf & OldFileName,
                        MsgBoxStyle.OkOnly, "自动更新失败")
             Catch

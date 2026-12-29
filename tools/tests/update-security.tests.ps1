@@ -586,6 +586,186 @@ namespace UpdateSecurityContractTests
                 IsTrue(typeof(UpdateSecurity).GetMethod("BuildSelfDeletePowerShellArguments") == null, "BuildSelfDeletePowerShellArguments no longer exists");
             });
 
+            Check("G1: ReplaceExecutableFile overwrites normally and leaves no staging artifacts", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "pcl-us-rep1-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    string src = Path.Combine(dir, "new.exe");
+                    string dst = Path.Combine(dir, "PCL Harness.exe");
+                    File.WriteAllText(src, "NEW-BINARY-V2");
+                    File.WriteAllText(dst, "OLD-BINARY-V1");
+
+                    UpdateSecurity.ReplaceExecutableFile(src, dst, 3, 10);
+                    Eq("NEW-BINARY-V2", File.ReadAllText(dst), "target updated to new content");
+                    IsFalse(File.Exists(dst + ".update.new"), "no .update.new left behind");
+                    IsFalse(File.Exists(dst + ".update.old"), "no .update.old left behind");
+                }
+                finally
+                {
+                    try { Directory.Delete(dir, true); } catch { }
+                }
+            });
+
+            Check("G2: ReplaceExecutableFile clears ReadOnly attribute on target and overwrites", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "pcl-us-rep2-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    string src = Path.Combine(dir, "new.exe");
+                    string dst = Path.Combine(dir, "PCL Harness.exe");
+                    File.WriteAllText(src, "NEW-CONTENT");
+                    File.WriteAllText(dst, "OLD-RO");
+                    File.SetAttributes(dst, File.GetAttributes(dst) | FileAttributes.ReadOnly);
+
+                    UpdateSecurity.ReplaceExecutableFile(src, dst, 3, 10);
+                    Eq("NEW-CONTENT", File.ReadAllText(dst), "ReadOnly target overwritten");
+                    IsFalse((File.GetAttributes(dst) & FileAttributes.ReadOnly) != 0, "ReadOnly flag cleared");
+                }
+                finally
+                {
+                    try
+                    {
+                        string dst = Path.Combine(dir, "PCL Harness.exe");
+                        if (File.Exists(dst)) File.SetAttributes(dst, FileAttributes.Normal);
+                        Directory.Delete(dir, true);
+                    }
+                    catch { }
+                }
+            });
+
+            Check("G3: ReplaceExecutableFile succeeds via Rename-Swap when target is held with FileShare.Read | FileShare.Delete", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "pcl-us-rep3-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    string src = Path.Combine(dir, "new.exe");
+                    string dst = Path.Combine(dir, "PCL Harness.exe");
+                    File.WriteAllText(src, "SWAPPED-NEW");
+                    File.WriteAllText(dst, "LOCKED-OLD");
+
+                    using (var fs = new FileStream(dst, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+                    {
+                        UpdateSecurity.ReplaceExecutableFile(src, dst, 3, 10);
+                        Eq("SWAPPED-NEW", File.ReadAllText(dst), "target replaced while old image handle stayed open");
+                        byte[] oldBuf = new byte[10];
+                        int readCount = fs.Read(oldBuf, 0, oldBuf.Length);
+                        Eq("LOCKED-OLD", Encoding.ASCII.GetString(oldBuf, 0, readCount), "old handle still points to LOCKED-OLD (proves rename-swap, not in-place copy)");
+                    }
+
+                    UpdateSecurity.CleanupStagedReplaceArtifacts(dst);
+                    IsFalse(File.Exists(dst + ".update.old"), ".update.old cleaned or already unlinked after handle release");
+                    Eq("SWAPPED-NEW", File.ReadAllText(dst), "updated target preserved after cleanup");
+                }
+                finally
+                {
+                    try { Directory.Delete(dir, true); } catch { }
+                }
+            });
+
+            Check("G4: ReplaceExecutableFile preserves InnerException and HResult when target is exclusively locked", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "pcl-us-rep4-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    string src = Path.Combine(dir, "new.exe");
+                    string dst = Path.Combine(dir, "PCL Harness.exe");
+                    File.WriteAllText(src, "NEW");
+                    File.WriteAllText(dst, "OLD");
+
+                    using (var fs = new FileStream(dst, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                    {
+                        IOException caught = null;
+                        try
+                        {
+                            UpdateSecurity.ReplaceExecutableFile(src, dst, 2, 10);
+                        }
+                        catch (IOException ex)
+                        {
+                            caught = ex;
+                        }
+                        IsTrue(caught != null, "IOException thrown on exclusive lock");
+                        IsTrue(caught.InnerException != null, "InnerException preserved");
+                        IsTrue(caught.Message.IndexOf("HResult=0x", StringComparison.Ordinal) >= 0, "Message includes HResult hex code");
+                    }
+                    Eq("OLD", File.ReadAllText(dst), "original target intact after failed replacement");
+                }
+                finally
+                {
+                    try { Directory.Delete(dir, true); } catch { }
+                }
+            });
+
+            Check("G5: ReplaceExecutableFile fails fast with FileNotFoundException when source is missing", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "pcl-us-rep5-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    string src = Path.Combine(dir, "missing.exe");
+                    string dst = Path.Combine(dir, "PCL Harness.exe");
+                    File.WriteAllText(dst, "KEEP");
+
+                    bool threwNotFound = false;
+                    try
+                    {
+                        UpdateSecurity.ReplaceExecutableFile(src, dst, 3, 10);
+                    }
+                    catch (FileNotFoundException)
+                    {
+                        threwNotFound = true;
+                    }
+                    IsTrue(threwNotFound, "FileNotFoundException thrown for missing source");
+                    Eq("KEEP", File.ReadAllText(dst), "target untouched when source missing");
+                }
+                finally
+                {
+                    try { Directory.Delete(dir, true); } catch { }
+                }
+            });
+
+            Check("G6: CleanupStagedReplaceArtifacts removes only matching staging/backup files", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "pcl-us-rep6-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    string exe = Path.Combine(dir, "PCL Harness.exe");
+                    string aNew = exe + ".update.new";
+                    string aOld = exe + ".update.old";
+                    string aGuidOld = exe + ".update.0123abcd.old";
+                    string keepLog = exe + ".update.log";
+                    string keepOther = Path.Combine(dir, "Other.exe.update.old");
+                    string keepBad = exe + ".update.notes.txt";
+
+                    File.WriteAllText(exe, "EXE");
+                    File.WriteAllText(aNew, "1");
+                    File.WriteAllText(aOld, "2");
+                    File.WriteAllText(aGuidOld, "3");
+                    File.WriteAllText(keepLog, "log");
+                    File.WriteAllText(keepOther, "other");
+                    File.WriteAllText(keepBad, "notes");
+
+                    int cleaned = UpdateSecurity.CleanupStagedReplaceArtifacts(exe);
+                    EqInt(3, cleaned, "cleaned exact 3 matching artifacts");
+                    IsFalse(File.Exists(aNew), ".update.new removed");
+                    IsFalse(File.Exists(aOld), ".update.old removed");
+                    IsFalse(File.Exists(aGuidOld), ".update.<8hex>.old removed");
+                    IsTrue(File.Exists(exe), "target exe preserved");
+                    IsTrue(File.Exists(keepLog), ".update.log preserved");
+                    IsTrue(File.Exists(keepOther), "other exe backup preserved");
+                    IsTrue(File.Exists(keepBad), "non-matching suffix preserved");
+                }
+                finally
+                {
+                    try { Directory.Delete(dir, true); } catch { }
+                }
+            });
+
             Console.WriteLine();
             Console.WriteLine("Passed: " + _passed + ", Failed: " + _failed);
             return _failed == 0 ? 0 : 1;
