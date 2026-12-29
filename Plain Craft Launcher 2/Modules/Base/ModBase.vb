@@ -1140,7 +1140,7 @@ Public Module ModBase
     Public Sub ExtractResources(FilePath As String, ResourceName As String)
         Dim Resource = My.Resources.ResourceManager.GetObject(ResourceName)
         If TypeOf Resource Is Byte() Then
-            Dim Bytes = DirectCast(Resource, Byte())
+            Dim Bytes = Application.DecompressResourceIfGzip(DirectCast(Resource, Byte()))
             If FileUtils.Exists(FilePath) AndAlso CryptographyUtils.ComputeFileHash(FilePath) = CryptographyUtils.ComputeHash(Bytes) Then Return
             Logger.Info($"将资源写入到文件：{ResourceName} → {FilePath}")
             FileUtils.Write(FilePath, Bytes)

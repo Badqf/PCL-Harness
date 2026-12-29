@@ -34,10 +34,15 @@ Write-Host "增量构建依赖工程 MeloongCore / MeloongCore.Wpf / PCLCS ($Con
 & dotnet build (Join-Path $root "PCLCS\PCLCS.csproj") -c $Configuration --nologo -v:m
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+# 压缩内嵌依赖 DLL 与文本资源到 obj\CompressedRes\*.gz（启动时由 Application.DecompressResourceIfGzip 按需解压）
+& (Join-Path $root "tools\compress-resources.ps1")
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 Write-Host "MSBuild: $msbuild"
 & $msbuild $proj /p:Configuration=$Configuration /p:Platform=$Platform `
     /p:TargetFrameworkRootPath="$refasmRoot" `
     /p:VbcToolPath="$roslyn" /p:VbcToolExe=vbc.exe `
+    /p:SkipCompressResources=true `
     /m /v:m /nologo
 
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

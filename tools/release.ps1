@@ -739,7 +739,8 @@ if (-not $DryRun -and -not $NoRelease) {
             (Join-Path $RepoRoot 'Plain Craft Launcher 2'),
             (Join-Path $RepoRoot 'MeloongCore'),
             (Join-Path $RepoRoot 'PCLCS'),
-            (Join-Path $RepoRoot 'build.ps1')) -Extensions @('.vb', '.xaml', '.vbproj', '.resx', '.config', '.cs', '.csproj', '.ps1')
+            (Join-Path $RepoRoot 'build.ps1'),
+            (Join-Path $PSScriptRoot 'compress-resources.ps1')) -Extensions @('.vb', '.xaml', '.vbproj', '.resx', '.config', '.cs', '.csproj', '.ps1', '.dll', '.zip', '.jar', '.ico')
         if ($exeSrcItem.LastWriteTime -lt $exeInputNewest) {
             throw "-SkipBuild 但 exe（$($exeSrcItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))）比源码/构建脚本（$($exeInputNewest.ToString('yyyy-MM-dd HH:mm:ss'))）旧；请去掉 -SkipBuild 走完整编译"
         }

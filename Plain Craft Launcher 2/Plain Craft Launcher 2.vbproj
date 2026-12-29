@@ -971,4 +971,7 @@
 
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.VisualBasic.targets" />
+  <Target Name="CompressEmbeddedResources" BeforeTargets="CoreResGen;BeforeBuild" Condition="'$(SkipCompressResources)' != 'true'">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\tools\compress-resources.ps1&quot;" />
+  </Target>
 </Project>

@@ -279,6 +279,22 @@ RetryCacheCheck:
         End If
     End Sub
 
+    ''' <summary>
+    ''' 若内嵌资源字节流为 GZip 压缩格式（魔数 1F 8B），则使用纯 .NET BCL 解压后返回；否则原样返回。
+    ''' 仅使用 mscorlib / System 内建类型，避免在加载 MeloongCore 前触发循环依赖。
+    ''' </summary>
+    Friend Shared Function DecompressResourceIfGzip(Raw As Byte()) As Byte()
+        If Raw Is Nothing OrElse Raw.Length < 2 OrElse Raw(0) <> &H1F OrElse Raw(1) <> &H8B Then Return Raw
+        Using Input As New IO.MemoryStream(Raw, False)
+            Using Gz As New IO.Compression.GZipStream(Input, IO.Compression.CompressionMode.Decompress)
+                Using Output As New IO.MemoryStream()
+                    Gz.CopyTo(Output)
+                    Return Output.ToArray()
+                End Using
+            End Using
+        End Using
+    End Function
+
     '动态 DLL 加载
     Private Sub New() '这里必须尽早调用，且不能使用任何库，否则加载 MeloongCore 就会导致崩溃
         Static Prefixes As String() = {"NAudio", "Newtonsoft.Json", "Ookii.Dialogs.Wpf", "Imazen.WebP", "CacheCow.Common", "CacheCow.Client.FileStore", "CacheCow.Client", "ThrottleDebounce", "System.Net.Http.Formatting", "Microsoft.Win32.Registry", "PCLCS", "MeloongCore.Wpf", "MeloongCore"}
@@ -289,7 +305,8 @@ RetryCacheCheck:
             If Prefix Is Nothing Then Return Nothing
             Dim LazyAssembly = LoadedAssemblies.GetOrAdd(Prefix, Function(p) New Lazy(Of Assembly)(
             Function()
-                Dim LoadedAssembly = Assembly.Load(DirectCast(My.Resources.ResourceManager.GetObject(p), Byte()))
+                Dim RawBytes = DirectCast(My.Resources.ResourceManager.GetObject(p), Byte())
+                Dim LoadedAssembly = Assembly.Load(DecompressResourceIfGzip(RawBytes))
                 If p = "Imazen.WebP" Then ExtractLibwebp() 'WebP 特判
                 Return LoadedAssembly
             End Function, LazyThreadSafetyMode.ExecutionAndPublication))
