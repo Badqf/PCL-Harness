@@ -23,6 +23,11 @@ Public Class FormMain
         Dim FeatureList As New List(Of KeyValuePair(Of Integer, String))
         '统计更新日志条目
         If BuildType = BuildTypes.Release Then
+            If LastVersion < 508 Then 'PCL Harness 3.14.2
+                FeatureCount += 2
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "优化: 内嵌依赖改用按需 GZip 解压加载，程序本体体积由约 6.15 MB 缩减至约 4.33 MB（减少约 30%），冷启动更轻快。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "修复: 增强自动更新文件替换逻辑，支持自动解除只读属性与重命名交换回退，并在失败时保留真实系统报错与错误码便于排查。"))
+            End If
             If LastVersion < 507 Then 'PCL Harness 3.14.1
                 FeatureCount += 1
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "修复: 自动更新退出时不再调用隐藏 PowerShell 清理临时更新包，改为下次启动时自动清理，避免触发杀毒软件拦截提示。"))
