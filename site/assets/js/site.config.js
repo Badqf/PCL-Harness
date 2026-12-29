@@ -14,7 +14,7 @@ var V = D.version || '—';
 var SIZE = D.sizeLabel || '—';
 var PERMS = D.perms || '—';
 var IFACES = D.ifaces || '—';
-var API = D.apiVersion ? 'API v' + D.apiVersion : 'API v11';
+var API = D.apiVersion ? 'API v' + D.apiVersion : 'API v13';
 
 window.SITE = {
   /* ---------- 1. 品牌 ---------- */
@@ -65,7 +65,7 @@ window.SITE = {
       '独立配置目录 PCLHarness\\，与原版 PCL 并存',
       '权限按低、中、高分级，启用时弹一次',
       '插件可回滚，卸载进 Windows 回收站',
-      '联机走 EasyTier P2P，一串房间码就够'
+      '联机走 EasyTier P2P + 内置中继兜底，支持好友网络与房间码'
     ],
 
     featuresEyebrow: '核心功能',
@@ -118,7 +118,7 @@ window.SITE = {
       icon: 'globe',
       tag: '联机',
       title: '一串房间码',
-      desc: 'EasyTier P2P 打洞，房主 10.114.114.1，加入者 .2~.254。TUN 可选，任意游戏任意端口。'
+      desc: '临时房间与持久化好友网络，EasyTier P2P 优先并内置中继兜底，MC 局域网自动广播，TUN 可选。'
     },
     {
       icon: 'palette',
@@ -167,9 +167,9 @@ window.SITE = {
       {
         id: 'link',
         label: '联机',
-        title: '不用开服，一串房间码',
-        desc: 'EasyTier 打一条点对点的隧道，启动器再把它装成一块虚拟网卡，游戏以为你们在同一个局域网里。',
-        bullets: ['房主 10.114.114.1，加入者 .2~.254', 'TUN 需要管理员权限与 wintun', '对称 NAT 与 CGNAT 仍然连不上']
+        title: '临时房间与好友网络，开箱即连',
+        desc: '基于 EasyTier P2P 打洞直连并内置中继节点兜底，打洞受限也能联机；MC 局域网世界自动广播到多人游戏列表。',
+        bullets: ['支持临时邀请码与持久化好友网络', 'P2P 优先，对称 NAT / CGNAT 自动走中继兜底', '可选 TUN 虚拟局域网模式，兼容更多联机场景']
       }
     ]
   },

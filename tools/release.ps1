@@ -761,6 +761,24 @@ if (-not $DryRun -and -not $NoRelease) {
     }
 }
 
+<#
+    ls-remote：优先按当前网络配置探测 origin（HTTPS fetch URL）；失败且 origin 的 push URL 为 SSH
+    （如 ssh://git@ssh.github.com:443/...）时自动回退到该 SSH URL，避免 S302 未启动时卡住。
+#>
+function Invoke-GitLsRemote([string[]]$LsArgs) {
+    $net = Get-GitNetArgs
+    $r = Invoke-Native 'git' @($net + @('ls-remote') + $LsArgs)
+    if ($r.ExitCode -eq 0) { return $r }
+    $pushUrlRes = Invoke-Native 'git' @('remote', 'get-url', '--push', 'origin')
+    $pushUrl = ([string](@($pushUrlRes.Output) | Select-Object -First 1)).Trim()
+    if ($pushUrlRes.ExitCode -eq 0 -and ($pushUrl -match '^ssh://' -or $pushUrl -match '^git@')) {
+        $sshArgs = @($LsArgs | ForEach-Object { if ($_ -eq 'origin') { $pushUrl } else { $_ } })
+        Warn "origin HTTPS ls-remote 失败（exit=$($r.ExitCode)），回退到 SSH push URL 探测：$pushUrl"
+        return (Invoke-Native 'git' (@('ls-remote') + $sshArgs))
+    }
+    return $r
+}
+
 # ---------------------------------------------------------------- 6. push
 Step 6 'push（临时钉 IPv4 + HTTP/1.1；hosts 不可写时走 curloptResolve）'
 if ($NoPush) {
@@ -769,8 +787,7 @@ if ($NoPush) {
     Invoke-WithGitHubPin {
         Push-Location $RepoRoot
         try {
-            $net = Get-GitNetArgs
-            $r = Invoke-Native 'git' @($net + @('ls-remote', '--heads', 'origin'))
+            $r = Invoke-GitLsRemote @('--heads', 'origin')
             if ($r.ExitCode -ne 0) {
                 throw "ls-remote 失败（exit=$($r.ExitCode)）：$((@($r.Output) | Select-Object -First 2) -join ' ')"
             }
@@ -883,8 +900,7 @@ if ($DryRun -or $NoRelease) {
             $localTag = Invoke-Native 'git' @('rev-parse', $Tag)
             if ($localTag.ExitCode -ne 0) { throw "本地 tag $Tag 不存在（exit=$($localTag.ExitCode)）" }
             $localTagSha = ([string](@($localTag.Output) | Select-Object -First 1)).Trim()
-            $net = Get-GitNetArgs
-            $remote = Invoke-Native 'git' @($net + @('ls-remote', 'origin', "refs/tags/$Tag"))
+            $remote = Invoke-GitLsRemote @('origin', "refs/tags/$Tag")
             if ($remote.ExitCode -ne 0) { throw "ls-remote refs/tags/$Tag 失败（exit=$($remote.ExitCode)）" }
             $remoteLine = @($remote.Output | Where-Object { $_ -match "\trefs/tags/$([regex]::Escape($Tag))$" } | Select-Object -First 1)
             if ($remoteLine.Count -eq 0) { throw "远端没有 tag $Tag（-NoPush 未推送，或 push 未成功）" }
@@ -898,27 +914,37 @@ if ($DryRun -or $NoRelease) {
         } finally { Pop-Location }
     }
 
-    # P1-3：ghfast 只代表分发可达性，不属于发版失败；404 也重试（刚发版时 CDN 可能短暂 404），
-    # 429/5xx/000/404 重试 3 次后：404 视为资产真的不存在（硬失败），其他只 Warn
-    $retryDelays = @(5, 15, 30)
+    # P1-3：镜像只代表分发可达性，不属于发版失败；用 Range: bytes=0-0 轻量探活（200/206 均视为可达）。
+    # 同时检查 gh-proxy.com 与 ghfast.top；仅当所有镜像在重试后均返回 404 时才视为资产不存在（硬失败）。
+    $mirrors = @(
+        @{ Name = 'gh-proxy'; Prefix = 'https://gh-proxy.com/' },
+        @{ Name = 'ghfast';   Prefix = 'https://ghfast.top/' }
+    )
+    $retryDelays = @(3, 8)
     foreach ($n in @('PCL-Harness.exe', $SdkName)) {
-        $u = "https://ghfast.top/https://github.com/$Owner/$Repo/releases/download/$Tag/$n"
-        $finalCode = ''
-        for ($i = 0; $i -le $retryDelays.Count; $i++) {
-            $r = Invoke-Native 'curl.exe' @('-s', '-o', 'NUL', '-w', '%{http_code}', '--max-time', '180', '-L', $u)
-            $finalCode = [string](@($r.Output | Where-Object { $_ -match '^\d{3}$' } | Select-Object -Last 1))
-            if ($finalCode -eq '200') { break }
-            if ($i -lt $retryDelays.Count) {
-                Warn "ghfast 第 $($i + 1) 次校验失败（code=$finalCode），$($retryDelays[$i])s 后重试：$u"
-                Start-Sleep -Seconds $retryDelays[$i]
+        $all404 = $true
+        foreach ($m in $mirrors) {
+            $u = "$($m.Prefix)https://github.com/$Owner/$Repo/releases/download/$Tag/$n"
+            $finalCode = ''
+            for ($i = 0; $i -le $retryDelays.Count; $i++) {
+                $r = Invoke-Native 'curl.exe' @('-s', '-o', 'NUL', '-w', '%{http_code}', '--max-time', '30', '-H', 'Range: bytes=0-0', '-L', $u)
+                $finalCode = [string](@($r.Output | Where-Object { $_ -match '^\d{3}$' } | Select-Object -Last 1))
+                if ($finalCode -eq '200' -or $finalCode -eq '206') { break }
+                if ($i -lt $retryDelays.Count) {
+                    Warn "$($m.Name) 第 $($i + 1) 次校验失败（code=$finalCode），$($retryDelays[$i])s 后重试：$u"
+                    Start-Sleep -Seconds $retryDelays[$i]
+                }
+            }
+            if ($finalCode -eq '200' -or $finalCode -eq '206') {
+                $all404 = $false
+                Ok "$($m.Name) $finalCode $n"
+            } else {
+                if ($finalCode -ne '404') { $all404 = $false }
+                Warn "$($m.Name) 未通过（code=$finalCode），仅影响该镜像分发可达性，不影响 Release 本身：$u"
             }
         }
-        if ($finalCode -eq '200') {
-            Ok "ghfast 200 $n"
-        } elseif ($finalCode -eq '404') {
-            throw "ghfast 404（发布资产真的不存在；已重试 $($retryDelays.Count) 次）：$u"
-        } else {
-            Warn "ghfast 未通过（code=$finalCode），仅影响镜像分发可达性，不影响 Release 本身：$u"
+        if ($all404) {
+            throw "所有镜像均返回 404（发布资产可能不存在）：$n"
         }
     }
 }

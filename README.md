@@ -2,9 +2,9 @@
 
 基于 [Plain Craft Launcher 2 开源版](https://github.com/Meloong-Git/PCL)（上游 2.14.0.0）二次开发的自编版启动器：保留原版全部功能，另外加入独立配置目录、主题系统与插件框架。
 
-- 下载（镜像）：<https://ghfast.top/https://github.com/Badqf/PCL-Harness/releases/latest>
+- 下载：[GitHub Releases](https://github.com/Badqf/PCL-Harness/releases/latest)（国内镜像：<https://gh-proxy.com/https://github.com/Badqf/PCL-Harness/releases/latest>）
 - 插件市场：<https://github.com/Badqf/PCL-Harness-Market>
-- 插件开发：[PLUGIN-DEV.md](PLUGIN-DEV.md)（API v11）；发版规范：[docs/发布流程.md](docs/发布流程.md)
+- 插件开发：[PLUGIN-DEV.md](PLUGIN-DEV.md)（API v13）；发版规范：[docs/发布流程.md](docs/发布流程.md)
 - 反馈问题：<https://github.com/Badqf/PCL-Harness/issues>
 
 ## 下载与联机由插件提供
@@ -14,7 +14,7 @@
 | 市场条目 | 能力 | 要求 |
 | --- | --- | --- |
 | `download-page`「下载页面」 | 安装游戏、Mod、整合包、资源包、光影包与数据包 | PCL Harness 3.9.0+（API v8），仅申请 `ui` 权限 |
-| `link-page`「联机页面」 | 房间码 P2P 直连，支持虚拟局域网（TUN）模式 | 同上 |
+| `link-page`「联机页面」 | 临时房间与持久化好友网络、EasyTier P2P 优先 + 内置中继兜底、MC 局域网自动广播与可选 TUN 模式 | 同上 |
 
 - 已经下载到本地的游戏、Mod、整合包与联机配置**全部保留**，卸载插件也不会删除。
 - 市场索引与包地址见仓库内 `index.json`；镜像不可用时可手动下载 `.pclplugin`，用「插件 → 导入插件…」安装。
@@ -37,7 +37,7 @@
 - 示例插件见 `samples/DemoPlugin`；SDK 随 Release 发布（`PCL-Harness-Plugin-SDK-*.zip`），构建脚本在 `tools/sdk/`。
 
 ### 自动更新
-- 启动器通过 GitHub Releases 自检更新，镜像优先、官方源兜底；默认静默下载、退出时替换，也可以在设置里手动检查。
+- 启动器通过 GitHub Releases 自检更新并校验 SHA-256，镜像优先、官方源兜底；默认静默下载、退出时替换，下次启动自动清理临时包（不调用隐藏脚本），也可在设置里手动检查。
 
 ## Windows 提示「未知发布者」怎么办
 

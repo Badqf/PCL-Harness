@@ -27,14 +27,12 @@ $roslyn = if ($env:PCL_ROSLYN_DIR) { $env:PCL_ROSLYN_DIR } else { Join-Path $env
 foreach ($p in @($proj, $msbuild, "$roslyn\vbc.exe", "$refasmRoot.NETFramework\v4.8\mscorlib.dll")) {
     if (-not (Test-Path $p)) { throw "缺少前置条件: $p" }
 }
+if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) { throw "缺少前置条件: dotnet SDK (dotnet.exe)" }
 
-# 依赖 DLL 先用 dotnet SDK 构建（这三个是 SDK 风格 csproj）
-if (-not (Test-Path (Join-Path $root "PCLCS\bin\PCLCS.dll"))) {
-    Write-Host "构建依赖工程 MeloongCore / MeloongCore.Wpf / PCLCS ..."
-    & dotnet build (Join-Path $root "MeloongCore\Shared\MeloongCore.csproj") -c Release | Out-Null
-    & dotnet build (Join-Path $root "MeloongCore\Wpf\MeloongCore.Wpf.csproj") -c Release | Out-Null
-    & dotnet build (Join-Path $root "PCLCS\PCLCS.csproj") -c Release | Out-Null
-}
+# 依赖 DLL 先用 dotnet SDK 增量构建（PCLCS 引用 MeloongCore 和 MeloongCore.Wpf，一次调用即可按依赖顺序同步全部 DLL）
+Write-Host "增量构建依赖工程 MeloongCore / MeloongCore.Wpf / PCLCS ($Configuration) ..."
+& dotnet build (Join-Path $root "PCLCS\PCLCS.csproj") -c $Configuration --nologo -v:m
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "MSBuild: $msbuild"
 & $msbuild $proj /p:Configuration=$Configuration /p:Platform=$Platform `
