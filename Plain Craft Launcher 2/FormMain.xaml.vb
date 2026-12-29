@@ -23,6 +23,10 @@ Public Class FormMain
         Dim FeatureList As New List(Of KeyValuePair(Of Integer, String))
         '统计更新日志条目
         If BuildType = BuildTypes.Release Then
+            If LastVersion < 507 Then 'PCL Harness 3.14.1
+                FeatureCount += 1
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "修复: 自动更新退出时不再调用隐藏 PowerShell 清理临时更新包，改为下次启动时自动清理，避免触发杀毒软件拦截提示。"))
+            End If
             If LastVersion < 506 Then 'PCL Harness 3.14.0
                 FeatureCount += 5
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "新增: 重写联机模块，支持常驻好友网络与口令分享、MC 局域网免管理员自动桥接，内置官方跳板兜底与强制中继模式切换。"))
