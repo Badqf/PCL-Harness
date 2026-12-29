@@ -24,7 +24,6 @@ namespace UpdateSecurityContractTests
         private const string OfficialApi = "https://api.github.com/repos/Badqf/PCL-Harness/releases/latest";
         private const string GoodUrl = "https://github.com/Badqf/PCL-Harness/releases/download/v3.13.4/PCL-Harness.exe";
         private const string GoodSha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        private const string DeletePrefix = "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ";
 
         private static int _passed;
         private static int _failed;
@@ -488,53 +487,108 @@ namespace UpdateSecurityContractTests
                 }
             });
 
-            Check("F1: BuildSelfDeletePowerShellArguments golden (single quote in path)", () =>
+            Check("F1: IsStagedUpdaterFileName accepts valid staged updater names and rejects others", () =>
             {
-                string path = "C:\\Temp\\pcl'x.exe";
-                string arguments = UpdateSecurity.BuildSelfDeletePowerShellArguments(path);
-                string script = DecodeSelfDelete(arguments);
-                Eq("Start-Sleep -Milliseconds 1500; Remove-Item -LiteralPath 'C:\\Temp\\pcl''x.exe' -Force -ErrorAction SilentlyContinue", script, "decoded script escapes single quotes by doubling");
-                IsFalse(arguments.IndexOf("C:\\Temp", StringComparison.Ordinal) >= 0, "raw path not present in arguments");
-                IsFalse(arguments.IndexOf("&", StringComparison.Ordinal) >= 0, "ampersand not present in arguments");
-                IsFalse(arguments.IndexOf("|", StringComparison.Ordinal) >= 0, "pipe not present in arguments");
-                IsFalse(arguments.IndexOf("'", StringComparison.Ordinal) >= 0, "single quote not present in arguments");
+                IsTrue(UpdateSecurity.IsStagedUpdaterFileName("PCL-Harness-3.14.0.exe"), "standard 3-part name accepted");
+                IsTrue(UpdateSecurity.IsStagedUpdaterFileName("PCL-Harness-3.14.0.1.exe"), "4-part name accepted");
+                IsTrue(UpdateSecurity.IsStagedUpdaterFileName("pcl-harness-12345.0.1.exe"), "case-insensitive 5-digit name accepted");
+
+                string[] bad = new string[]
+                {
+                    null, "", " ", "PCL-Harness.exe", "PCL-Harness-3.14.exe",
+                    "PCL-Harness-3.14.0-beta.exe", "PCL-Harness-custom.exe", "Applied.txt",
+                    "..\\PCL-Harness-3.14.0.exe", "sub\\PCL-Harness-3.14.0.exe",
+                    "sub/PCL-Harness-3.14.0.exe", "C:\\Temp\\PCL-Harness-3.14.0.exe"
+                };
+                foreach (string name in bad)
+                {
+                    IsFalse(UpdateSecurity.IsStagedUpdaterFileName(name), "rejected name: " + Show(name));
+                }
             });
 
-            Check("F1+: BuildSelfDeletePowerShellArguments normal path", () =>
+            Check("F2: CleanupStagedUpdaterFiles deletes only staged updater exes and preserves excluded and unrelated files", () =>
             {
-                string path = "C:\\Temp\\PCL-Harness-3.13.4.exe";
-                string arguments = UpdateSecurity.BuildSelfDeletePowerShellArguments(path);
-                string script = DecodeSelfDelete(arguments);
-                Eq("Start-Sleep -Milliseconds 1500; Remove-Item -LiteralPath 'C:\\Temp\\PCL-Harness-3.13.4.exe' -Force -ErrorAction SilentlyContinue", script, "decoded script for a normal path");
-                IsFalse(arguments.IndexOf("PCL-Harness", StringComparison.Ordinal) >= 0, "raw path not present in arguments");
+                string dir = Path.Combine(Path.GetTempPath(), "pcl-us-clean-" + Guid.NewGuid().ToString("N"));
+                string subDir = Path.Combine(dir, "sub");
+                Directory.CreateDirectory(subDir);
+                try
+                {
+                    string stale1 = Path.Combine(dir, "PCL-Harness-3.14.0.exe");
+                    string stale2 = Path.Combine(dir, "PCL-Harness-3.13.6.1.exe");
+                    string excluded = Path.Combine(dir, "PCL-Harness-3.14.1.exe");
+                    string applied = Path.Combine(dir, "Applied.txt");
+                    string failed = Path.Combine(dir, "failed.txt");
+                    string other = Path.Combine(dir, "other.exe");
+                    string custom = Path.Combine(dir, "PCL-Harness-custom.exe");
+                    string nested = Path.Combine(subDir, "PCL-Harness-3.14.0.exe");
+
+                    File.WriteAllText(stale1, "1");
+                    File.WriteAllText(stale2, "2");
+                    File.WriteAllText(excluded, "3");
+                    File.WriteAllText(applied, "3.13.6");
+                    File.WriteAllText(failed, "err");
+                    File.WriteAllText(other, "4");
+                    File.WriteAllText(custom, "5");
+                    File.WriteAllText(nested, "6");
+
+                    int deleted = UpdateSecurity.CleanupStagedUpdaterFiles(dir, excluded);
+                    EqInt(2, deleted, "deleted count matches non-excluded top-level staged exes");
+                    IsFalse(File.Exists(stale1), "stale1 deleted");
+                    IsFalse(File.Exists(stale2), "stale2 deleted");
+                    IsTrue(File.Exists(excluded), "excluded staged exe preserved");
+                    IsTrue(File.Exists(applied), "Applied.txt preserved");
+                    IsTrue(File.Exists(failed), "failed.txt preserved");
+                    IsTrue(File.Exists(other), "other.exe preserved");
+                    IsTrue(File.Exists(custom), "PCL-Harness-custom.exe preserved");
+                    IsTrue(File.Exists(nested), "nested staged exe preserved");
+                }
+                finally
+                {
+                    try { Directory.Delete(dir, true); } catch { }
+                }
             });
 
-            Check("F+: BuildSelfDeletePowerShellArguments rejects null/empty/whitespace and never touches the file system", () =>
+            Check("F3: CleanupStagedUpdaterFiles handles missing/invalid paths and locked files without throwing", () =>
             {
-                ThrowsArgumentException(() => UpdateSecurity.BuildSelfDeletePowerShellArguments(null), "null path");
-                ThrowsArgumentException(() => UpdateSecurity.BuildSelfDeletePowerShellArguments(""), "empty path");
-                ThrowsArgumentException(() => UpdateSecurity.BuildSelfDeletePowerShellArguments("   "), "whitespace-only path");
-                ThrowsArgumentException(() => UpdateSecurity.BuildSelfDeletePowerShellArguments("\t\r\n"), "tab/newline-only path");
+                EqInt(0, UpdateSecurity.CleanupStagedUpdaterFiles(null), "null dir returns 0");
+                EqInt(0, UpdateSecurity.CleanupStagedUpdaterFiles(""), "empty dir returns 0");
+                EqInt(0, UpdateSecurity.CleanupStagedUpdaterFiles("   "), "whitespace dir returns 0");
 
-                string path = "C:\\definitely-missing-dir-'q'\\not-there.exe";
-                string arguments = UpdateSecurity.BuildSelfDeletePowerShellArguments(path);
-                string script = DecodeSelfDelete(arguments);
-                Eq("Start-Sleep -Milliseconds 1500; Remove-Item -LiteralPath 'C:\\definitely-missing-dir-''q''\\not-there.exe' -Force -ErrorAction SilentlyContinue", script, "script built for a non-existent path with quotes");
+                string missingDir = Path.Combine(Path.GetTempPath(), "pcl-us-missing-" + Guid.NewGuid().ToString("N"));
+                EqInt(0, UpdateSecurity.CleanupStagedUpdaterFiles(missingDir), "missing dir returns 0");
+                IsFalse(Directory.Exists(missingDir), "missing dir was not created");
+
+                string dir = Path.Combine(Path.GetTempPath(), "pcl-us-lock-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    string lockedPath = Path.Combine(dir, "PCL-Harness-3.14.0.exe");
+                    string unlockedPath = Path.Combine(dir, "PCL-Harness-3.13.6.exe");
+                    File.WriteAllText(lockedPath, "locked");
+                    File.WriteAllText(unlockedPath, "unlocked");
+
+                    using (var fs = new FileStream(lockedPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                    {
+                        int deleted = UpdateSecurity.CleanupStagedUpdaterFiles(dir);
+                        EqInt(1, deleted, "only unlocked staged exe deleted");
+                        IsFalse(File.Exists(unlockedPath), "unlocked sibling deleted");
+                        IsTrue(File.Exists(lockedPath), "locked file preserved");
+                    }
+                }
+                finally
+                {
+                    try { Directory.Delete(dir, true); } catch { }
+                }
+            });
+
+            Check("F4: Regression guard - BuildSelfDeletePowerShellArguments removed from UpdateSecurity", () =>
+            {
+                IsTrue(typeof(UpdateSecurity).GetMethod("BuildSelfDeletePowerShellArguments") == null, "BuildSelfDeletePowerShellArguments no longer exists");
             });
 
             Console.WriteLine();
             Console.WriteLine("Passed: " + _passed + ", Failed: " + _failed);
             return _failed == 0 ? 0 : 1;
-        }
-
-        private static string DecodeSelfDelete(string arguments)
-        {
-            IsTrue(arguments != null && arguments.StartsWith(DeletePrefix, StringComparison.Ordinal), "arguments start with the exact required prefix");
-            string payload = arguments.Substring(DeletePrefix.Length);
-            IsTrue(Regex.IsMatch(payload, "^[A-Za-z0-9+/]+={0,2}$"), "EncodedCommand payload is pure base64 with nothing trailing");
-            byte[] bytes = Convert.FromBase64String(payload);
-            EqInt(0, bytes.Length % 2, "UTF-16LE payload has an even byte count");
-            return Encoding.Unicode.GetString(bytes);
         }
 
         private static JObject BaseRelease(string tagName)

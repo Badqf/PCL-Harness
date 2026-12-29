@@ -47,6 +47,10 @@ namespace MeloongCore
             @"\Asha256:[0-9a-fA-F]{64}\z",
             RegexOptions.CultureInvariant);
 
+        private static readonly Regex StagedUpdaterExePattern = new Regex(
+            @"\APCL-Harness-[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(?:\.[0-9]{1,5})?\.exe\z",
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
         /// <summary>
         /// Accepts strictly "x.y.z" or "x.y.z.w" with an optional single leading v/V (ASCII digits only, 1-5 digits per part).
         /// </summary>
@@ -194,19 +198,72 @@ namespace MeloongCore
         }
 
         /// <summary>
-        /// Builds the exact hidden PowerShell self-delete argument string (UTF-16LE Base64 -EncodedCommand).
+        /// True only when fileName is a bare staged updater executable name (no path separators or drive colon).
         /// </summary>
-        public static string BuildSelfDeletePowerShellArguments(string newFilePath)
+        public static bool IsStagedUpdaterFileName(string? fileName)
         {
-            if (string.IsNullOrWhiteSpace(newFilePath))
+            if (string.IsNullOrEmpty(fileName)) return false;
+            string name = fileName!;
+            if (name.IndexOfAny(new[] { '\\', '/', ':' }) >= 0) return false;
+            return StagedUpdaterExePattern.IsMatch(name);
+        }
+
+        /// <summary>
+        /// Deletes leftover staged updater executables (top-level only) from updateDirectory using plain .NET File.Delete.
+        /// Skips excludeFullPath (case-insensitive normalized path) and ignores locked/inaccessible files.
+        /// </summary>
+        public static int CleanupStagedUpdaterFiles(string? updateDirectory, string? excludeFullPath = null)
+        {
+            try
             {
-                throw new ArgumentException("newFilePath must not be null or whitespace.", nameof(newFilePath));
+                if (string.IsNullOrWhiteSpace(updateDirectory) || !Directory.Exists(updateDirectory)) return 0;
+
+                string? normalizedExclude = null;
+                if (!string.IsNullOrWhiteSpace(excludeFullPath))
+                {
+                    try
+                    {
+                        normalizedExclude = Path.GetFullPath(excludeFullPath);
+                    }
+                    catch
+                    {
+                        normalizedExclude = null;
+                    }
+                }
+
+                int deleted = 0;
+                foreach (string file in Directory.GetFiles(updateDirectory!, "PCL-Harness-*.exe", SearchOption.TopDirectoryOnly))
+                {
+                    if (!IsStagedUpdaterFileName(Path.GetFileName(file))) continue;
+                    if (normalizedExclude != null)
+                    {
+                        string normalizedFile;
+                        try
+                        {
+                            normalizedFile = Path.GetFullPath(file);
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+                        if (string.Equals(normalizedFile, normalizedExclude, StringComparison.OrdinalIgnoreCase)) continue;
+                    }
+
+                    try
+                    {
+                        File.Delete(file);
+                        deleted++;
+                    }
+                    catch
+                    {
+                    }
+                }
+                return deleted;
             }
-            string escaped = newFilePath.Replace("'", "''");
-            string script = "Start-Sleep -Milliseconds 1500; Remove-Item -LiteralPath '" + escaped +
-                            "' -Force -ErrorAction SilentlyContinue";
-            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-            return "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encoded;
+            catch
+            {
+                return 0;
+            }
         }
 
         private static string? ReadString(JToken? token)

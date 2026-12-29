@@ -333,6 +333,8 @@ Friend Module ModSecret
     Friend Sub StartAutoUpdateCheck()
         ' 上次退出时没能替换成功的话，这里提示一次（放在更新开关判断之前，关了更新也要告诉用户）
         ReportLastUpdateFailure()
+        ' 清理临时更新目录中残留的旧更新器副本（避免更新结束时拉起隐藏脚本自删触发杀软拦截）
+        CleanupStagedUpdates()
         Dim Mode As Integer = Settings.Get(Of Integer)("SystemSystemUpdate")
         If Not IsDebugUpdate() Then
             If Mode = 3 Then Return '关闭更新提示
@@ -407,6 +409,18 @@ Friend Module ModSecret
                     End Sub)
         Catch ex As Exception
             Logger.Warn("[Update] 处理上次更新失败记录出错：" & ex.GetBaseException().Message)
+        End Try
+    End Sub
+
+    ''' <summary>启动时清理临时目录中残留的旧更新器副本（PCL-Harness-*.exe），避免更新后调用隐藏脚本自删触发杀软拦截。</summary>
+    Friend Sub CleanupStagedUpdates()
+        Try
+            If UpdateDownloadTask IsNot Nothing OrElse PendingUpdateExe <> "" Then Return
+            Dim UpdateDir As String = PathTemp & "Update"
+            Dim Deleted As Integer = MeloongCore.UpdateSecurity.CleanupStagedUpdaterFiles(UpdateDir, PathExe)
+            If Deleted > 0 Then Logger.Info($"[Update] 已清理 {Deleted} 个残留的更新器临时文件")
+        Catch ex As Exception
+            Logger.Warn("[Update] 清理更新器临时文件失败：" & ex.GetBaseException().Message)
         End Try
     End Sub
 
@@ -678,27 +692,9 @@ Friend Module ModSecret
                        MsgBoxStyle.OkOnly, "自动更新失败")
             Catch
             End Try
-        Finally
-            ' 删除更新器自身副本（稍等本进程退出后再删）；全程隐藏窗口，避免闪出黑框
-            ' 路径通过 UTF-16LE Base64 的 PowerShell -EncodedCommand 传递
-            Try
-                Dim PowerShellPath As String = IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell\v1.0\powershell.exe")
-                If Not IO.File.Exists(PowerShellPath) Then
-                    Logger.Warn($"[Update] 未找到 Windows PowerShell，未能安排删除更新器副本：{PowerShellPath}")
-                Else
-                    Dim CleanupInfo As New ProcessStartInfo With {
-                        .FileName = PowerShellPath,
-                        .Arguments = MeloongCore.UpdateSecurity.BuildSelfDeletePowerShellArguments(NewFileName),
-                        .UseShellExecute = False,
-                        .CreateNoWindow = True,
-                        .WindowStyle = ProcessWindowStyle.Hidden
-                    }
-                    Process.Start(CleanupInfo)
-                End If
-            Catch exCleanup As Exception
-                Logger.Warn(exCleanup, "[Update] 安排删除更新器副本失败")
-            End Try
         End Try
+        ' 不再启动隐藏 PowerShell/cmd 自删更新器副本（会触发杀软「隐藏执行 PowerShell」拦截）；
+        ' 临时更新目录中的 PCL-Harness-*.exe 交由下次正常启动时的 CleanupStagedUpdates() 用 .NET File.Delete 清理。
     End Sub
 
 #End Region
