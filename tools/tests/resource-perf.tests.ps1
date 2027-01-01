@@ -388,12 +388,49 @@ try {
 
     # T4c: CancelPending safely cancels CTS and clears PendingPlatform
     $cts = New-Object System.Threading.CancellationTokenSource
-    $pendingField = $searchResultType.GetField('PendingCancel', $flags)
+    $pendingField = $searcherType.GetNestedType('SearchResult', $flags).GetField('PendingCancel', $flags)
     $pendingField.SetValue($srcResult, $cts)
     $srcResult.PendingPlatform = [Enum]::Parse($pclcsAsm.GetType('PCLCS.ResourcePlatforms'), 'CurseForge')
     $srcResult.CancelPending()
     Check 'T4c-cancel-pending-safe' ($cts.IsCancellationRequested -and ($null -eq $srcResult.PendingPlatform)) ('canceled=' + $cts.IsCancellationRequested)
     $cts.Dispose()
+
+    # T4d: Instance-filtered default cache key & ProjectModLoaders roundtrip isolated from unfiltered cache
+    $buildKeyMethod = $searcherType.GetMethod('BuildDefaultListCacheKey', $flags)
+    $saveFilteredMethod = $searcherType.GetMethod('SaveDefaultListCacheForFilter', $flags)
+    $loadFilteredMethod = $searcherType.GetMethod('TryLoadDefaultListCacheForFilter', $flags)
+    $modLoadersEnum = $pclcsAsm.GetType('PCLCS.ModLoaders')
+    $fabricVal = [Enum]::Parse($modLoadersEnum, 'Fabric')
+    $noneLoaderVal = [Enum]::Parse($modLoadersEnum, 'None')
+    $rawKey = [string]$buildKeyMethod.Invoke($null, @($modEnumVal, [string[]]@(), $noneLoaderVal))
+    $filteredKey = [string]$buildKeyMethod.Invoke($null, @($modEnumVal, [string[]]@('26.3'), $fabricVal))
+    $srcFiltered = [Activator]::CreateInstance($searchResultType)
+    $srcFiltered.Results.Add($projObj)
+    $srcFiltered.ProjectModLoaders['AANobbMI'] = $fabricVal
+    $srcFiltered.CurseForgeTotal = 321
+    $srcFiltered.ModrinthTotal = 654
+    $saveFilteredMethod.Invoke($null, @($modEnumVal, [string[]]@('26.3'), $fabricVal, $srcFiltered))
+    $dstFiltered = [Activator]::CreateInstance($searchResultType)
+    $fltArgs = [object[]]@($modEnumVal, [string[]]@('26.3'), $fabricVal, $dstFiltered, $false)
+    $fltLoaded = [bool]$loadFilteredMethod.Invoke($null, $fltArgs)
+    $unfltCheck = [Activator]::CreateInstance($searchResultType)
+    $unfltArgs = [object[]]@($modEnumVal, $unfltCheck, $false)
+    $unfltLoaded = [bool]$loadCacheMethod.Invoke($null, $unfltArgs)
+    Check 'T4d-instance-filtered-disk-cache-key-and-loaders' (
+        ($rawKey -ne $filteredKey) -and
+        $fltLoaded -and
+        ($dstFiltered.Results.Count -eq 1) -and
+        ($dstFiltered.ProjectModLoaders['AANobbMI'] -eq $fabricVal) -and
+        (-not $unfltLoaded)
+    ) ('rawKey=' + $rawKey + ' fltKey=' + $filteredKey + ' loaded=' + $fltLoaded + ' unfltLoaded=' + $unfltLoaded)
+
+    # T4e: PageResource no longer blocks rendering on WaitForMods and restores PreloadIfNeeded for instance targets
+    $pageResSrc = [IO.File]::ReadAllText((Join-Path $repo 'Plain Craft Launcher 2\Pages\PageDownload\Resource\PageResource.xaml.vb'), [Text.Encoding]::UTF8)
+    Check 'T4e-mod-page-nonblocking-and-preload' (
+        ($pageResSrc -notmatch 'AddHandler Loader\.PreviewFinish, AddressOf WaitForMods') -and
+        ($pageResSrc -notmatch 'Private Sub WaitForMods') -and
+        ($pageResSrc -match 'Public Sub PreloadIfNeeded\(\)[\s\S]{0,600}ApplyTarget\(McInstanceSelected\)')
+    ) 'PageResource.xaml.vb check failed'
 
 } finally {
     $server.Dispose()

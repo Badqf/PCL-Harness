@@ -26,8 +26,11 @@ Public Class PagePlugin
         If HasInitialized Then Return
         HasInitialized = True
         Try
-            'v10.3：插件加载与 OnLoad 放到后台线程，插件卡住不再冻结插件页
-            ModPlugin.RefreshAsync(True)
+            '冷启动时 FormMain 已触发过插件扫描与加载；仅在尚未完成且未在加载中时补拉一次，
+            '避免首次切到插件页重复卸载/重载插件导致顶栏按钮重建跳动。
+            If Not ModPlugin.LoadDone AndAlso Not ModPlugin.PluginRefreshBusy Then
+                ModPlugin.RefreshAsync(True)
+            End If
         Catch ex As Exception
             Logger.Error(ex, "扫描插件失败", LogBehavior.Toast)
         End Try

@@ -23,6 +23,11 @@ Public Class FormMain
         Dim FeatureList As New List(Of KeyValuePair(Of Integer, String))
         '统计更新日志条目
         If BuildType = BuildTypes.Release Then
+            If LastVersion < 511 Then 'PCL Harness 3.15.1
+                FeatureCount += 2
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "优化: 下载页 Mod 与社区资源列表加载提速：解除本地 Mod 扫描对列表渲染的阻塞，支持按当前实例版本与加载器命中本地磁盘缓存秒开，并恢复切页动画预加载与双源并行渐进展示。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 修复冷启动后首次切换到插件页时重复重载插件导致顶栏导航按钮跳动的问题，顶栏入口未变化时不再重复重建。"))
+            End If
             If LastVersion < 510 Then 'PCL Harness 3.15.0
                 FeatureCount += 6
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "新增: 同步上游 PCL 2.100.0.0 核心特性：下载页新增「地图」分区，全面升级资源筛选栏、右键菜单与提示浮层样式，并保留完整无登录限制的下载体验。"))
@@ -3028,10 +3033,23 @@ Public Class FormMain
             RefreshPluginNavCheck()
         End Try
     End Sub
+    Private LastPluginNavSignature As String = Nothing
     ''' <summary>
     ''' 按插件注册的入口重建标题栏按钮（插件刷新后调用）。
     ''' </summary>
     Public Sub RefreshPluginNav()
+        Dim SigParts As New List(Of String) From {
+            If(ModPlugin.IsBuiltInPageEnabled(1), "1", "0"),
+            If(ModPlugin.IsBuiltInPageEnabled(2), "1", "0")
+        }
+        For Each Item As ModPlugin.PluginNavItem In ModPlugin.PluginNavItems
+            SigParts.Add(If(Item.Text, "") & ChrW(31) & If(Item.Icon, ""))
+        Next
+        Dim NewSignature As String = String.Join(ChrW(30), SigParts)
+        If LastPluginNavSignature = NewSignature AndAlso PluginNavButtons.Count = ModPlugin.PluginNavItems.Count AndAlso BtnTitleOverflow IsNot Nothing Then
+            Return
+        End If
+        LastPluginNavSignature = NewSignature
         '移除旧插件按钮
         Dim Old As New List(Of MyRadioButton)
         For Each Child As Object In PanTitleSelect.Children

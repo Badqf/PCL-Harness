@@ -68,10 +68,22 @@ Public Class PageResource
     Public ReadOnly Loader As LoaderTask(Of ResourceSearcher.SearchRequest, Integer) = ResourceSearcher.GetLoader(AddressOf LoaderInput)
 
     Private Target As McInstance
+    Private LastSelected As McInstance = Nothing
     Private DefaultVersions As MyMenuItem()
     Private PinnedVersionCount As Integer
     Private WithEvents SearchTimer As New Threading.DispatcherTimer
     Private Composing As Boolean
+
+    Private Sub EnsureDefaultVersionsInit()
+        If DefaultVersions IsNot Nothing Then Return
+        If AllDrops IsNot Nothing AndAlso AllDrops.First > McVersion.VersionToDrop(CStr(FilterVersion.Options.First.Header)) Then
+            FilterVersion.Options.Insert(0, New MyMenuItem With {.Header = McVersion.DropToVersion(AllDrops.First)})
+        End If
+        DefaultVersions = FilterVersion.Options.ToArray()
+        For Each Item In DefaultVersions
+            Item.Padding = New Thickness(15, 0, 11, 0)
+        Next
+    End Sub
 
     ''' <summary>
     ''' 在切页动画期间提前启动默认首页加载（命中磁盘 SWR 缓存或发起网络请求），不等待退场动画结束。
@@ -79,8 +91,12 @@ Public Class PageResource
     Public Sub PreloadIfNeeded()
         If Not IsFirstLoaded Then
             If TargetInstance IsNot Nothing OrElse TargetName IsNot Nothing Then Return
-            '若当前已选定 MC 实例且页面会按该实例过滤，等待 PageResource_Loaded 应用筛选条件后再请求，避免白费一次无筛选请求
-            If PageType <> ResourceTypes.ModPack AndAlso PageType <> ResourceTypes.Map AndAlso McInstanceSelected IsNot Nothing Then Return
+            EnsureDefaultVersionsInit()
+            If PageType <> ResourceTypes.ModPack AndAlso PageType <> ResourceTypes.Map AndAlso McInstanceSelected IsNot Nothing Then
+                ApplyTarget(McInstanceSelected)
+                LastSelected = McInstanceSelected
+                RefreshFilters()
+            End If
         End If
         If Loader.State <> LoadState.Waiting Then Return
         AttachStorageCallback(Storage)
@@ -101,16 +117,7 @@ Public Class PageResource
     End Sub
 
     Private Sub PageResource_Loaded() Handles Me.Loaded
-        Static LastSelected As McInstance
-        If Not IsFirstLoaded Then
-            If AllDrops IsNot Nothing AndAlso AllDrops.First > McVersion.VersionToDrop(CStr(FilterVersion.Options.First.Header)) Then
-                FilterVersion.Options.Insert(0, New MyMenuItem With {.Header = McVersion.DropToVersion(AllDrops.First)})
-            End If
-            DefaultVersions = FilterVersion.Options.ToArray()
-            For Each Item In DefaultVersions
-                Item.Padding = New Thickness(15, 0, 11, 0)
-            Next
-        End If
+        EnsureDefaultVersionsInit()
         Dim Selected = McInstanceSelected
         If PageType = ResourceTypes.Mod AndAlso TargetInstance IsNot Nothing Then
             FilterTag.ClearSelection()
@@ -125,7 +132,7 @@ Public Class PageResource
             '启动页选择未变时，保留本页手动调整的目标和筛选
             ApplyTarget(Selected)
             If IsFirstLoaded Then StartNewSearch()
-        ElseIf PageType = ResourceTypes.Mod AndAlso Target IsNot Nothing Then
+        ElseIf PageType = ResourceTypes.Mod AndAlso Target IsNot Nothing AndAlso (Scan Is Nothing OrElse Scan.State >= LoadState.Failed) Then
             RefreshMods()
         End If
         LastSelected = Selected
@@ -137,12 +144,11 @@ Public Class PageResource
         AttachStorageCallback(Storage)
         Dim ParentPage = DirectCast(Parent, MyPageRight)
         ParentPage.PageAnimGroups.Add(PanFilters)
-        If PageType = ResourceTypes.Mod Then AddHandler Loader.PreviewFinish, AddressOf WaitForMods
         ParentPage.PageLoaderInit(Load, PanLoad, PanContent, PanAlways, Loader, AddressOf Load_OnFinish, AddressOf LoaderInput)
     End Sub
 
     Private Function LoaderInput() As ResourceSearcher.SearchRequest
-        If Target IsNot Nothing AndAlso Mods Is Nothing AndAlso Scan?.State >= LoadState.Failed Then RefreshMods()
+        If Target IsNot Nothing AndAlso Mods Is Nothing AndAlso (Scan Is Nothing OrElse Scan.State >= LoadState.Failed) Then RefreshMods()
         AttachStorageCallback(Storage)
         Dim Sources = FilterSource.Selected.Join(",")
         Dim Req As New ResourceSearcher.SearchRequest(PageType, Storage, (Page + 1) * PAGE_SIZE) With {
@@ -238,7 +244,6 @@ Public Class PageResource
         End If
         If TargetChanged Then
             Mods = Nothing
-            If Target Is Nothing Then ModsReady?.TrySetResult(True)
             Refreshing.Clear()
             RefreshActions()
         End If
@@ -465,9 +470,6 @@ Public Class PageResource
             Request.Storage = Storage
             HintPending.Visibility = Visibility.Collapsed
             Loader.Start(Request)
-        ElseIf PageType = ResourceTypes.Mod AndAlso Target IsNot Nothing AndAlso Mods Is Nothing AndAlso Loader.State = LoadState.Finished Then
-            '切换到筛选条件相同的目标时，复用搜索结果，等待新目标的本地 Mod
-            Loader.Start(Request, IsForceRestart:=True)
         End If
         ScrollToTop()
     End Sub
@@ -553,27 +555,15 @@ Public Class PageResource
 #Region "资源安装"
 
     Private Mods As List(Of LocalResourceFile)
-    Private ModsReady As TaskCompletionSource(Of Boolean)
     Private Scan As LoaderTask(Of String, List(Of LocalResourceFile))
     Private ReadOnly Choosing As New HashSet(Of (Folder As String, Project As String))
     Private ReadOnly Running As New Dictionary(Of LoaderBase, (Folder As String, Projects As String(), Moves As List(Of ResourceTransfer), Scan As LoaderBase))
     Private ReadOnly Refreshing As New HashSet(Of String)
 
-    Private Sub WaitForMods()
-        If Not Loader.Input.Storage.Results.Any Then Return
-        Dim Ready = RunInUiWait(Function() If(Target IsNot Nothing AndAlso Mods Is Nothing, ModsReady.Task, Nothing))
-        If Ready Is Nothing Then Return
-        Loader.Progress = (1 + Loader.Progress) / 2
-        If Not Ready.Result Then Throw New IOException("读取本地 Mod 失败", Scan.Error)
-        If Loader.IsCanceled Then Throw New OperationCanceledException
-    End Sub
-
     Private Sub RefreshMods()
         Dim Instance = Target
         If Instance Is Nothing Then Return
         Dim Folder = Instance.PathIndie
-        '等待中的搜索只由最新一次扫描唤醒，已有清单时仍在后台刷新
-        If Mods Is Nothing AndAlso (ModsReady Is Nothing OrElse ModsReady.Task.IsCompleted) Then ModsReady = New TaskCompletionSource(Of Boolean)
         Scan = New LoaderTask(Of String, List(Of LocalResourceFile))("读取本地 Mod", Sub(l) LocalResourceFileLoad(l, Instance.Version))
         AddHandler Scan.OnStateChangedUi,
         Sub(Task, State, OldState)
@@ -583,10 +573,10 @@ Public Class PageResource
             Refreshing.Clear()
             If State = LoadState.Finished Then
                 Mods = Scan.Output
-            ElseIf State = LoadState.Failed AndAlso Mods IsNot Nothing Then
+            ElseIf State = LoadState.Failed Then
                 Logger.Error(Task.Error, "读取本地 Mod 失败", LogBehavior.Toast)
+                If Mods Is Nothing Then Mods = New List(Of LocalResourceFile)
             End If
-            ModsReady.TrySetResult(Mods IsNot Nothing)
             RefreshActions()
         End Sub
         Scan.Start(Folder & "mods\")

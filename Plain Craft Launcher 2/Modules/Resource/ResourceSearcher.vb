@@ -231,26 +231,46 @@ Public Class ResourceSearcher
     Private Const DiskCacheMaxMs As Long = 24L * 60L * 60L * 1000L '超过 24 小时视为失效
     Private Const ProgressiveGraceMs As Long = 600L '首个源完成后再等另一源 600ms，超时则先展示
     Friend Shared CacheDirOverride As String = Nothing
-    Private Shared ReadOnly BackgroundRefreshInFlight As New ConcurrentDictionary(Of Integer, Byte)
+    Private Shared ReadOnly BackgroundRefreshInFlight As New ConcurrentDictionary(Of String, Byte)
+
+    Friend Shared Function BuildDefaultListCacheKey(Type As ResourceTypes, GameVersions As String(), ModLoaders As ModLoaders) As String
+        If (GameVersions Is Nothing OrElse GameVersions.Length = 0) AndAlso ModLoaders = ModLoaders.None Then
+            Return CInt(Type).ToString()
+        End If
+        Dim VerPart As String = If(GameVersions Is Nothing OrElse GameVersions.Length = 0, "",
+            String.Join(",", GameVersions.Select(Function(v) v.Trim().Lower).OrderBy(Function(v) v, StringComparer.Ordinal)))
+        For Each BadChar In Path.GetInvalidFileNameChars()
+            VerPart = VerPart.Replace(BadChar, "-"c)
+        Next
+        VerPart = VerPart.Replace("/"c, "-"c).Replace("\"c, "-"c).Replace(":"c, "-"c)
+        Return $"{CInt(Type)}_{VerPart}_{CInt(ModLoaders)}"
+    End Function
 
     Friend Shared Function GetDefaultListCachePath(Type As ResourceTypes) As String
+        Return GetDefaultListCachePathForFilter(Type, Nothing, ModLoaders.None)
+    End Function
+
+    Friend Shared Function GetDefaultListCachePathForFilter(Type As ResourceTypes, GameVersions As String(), ModLoaders As ModLoaders) As String
         Dim Dir As String = If(String.IsNullOrEmpty(CacheDirOverride), PathTemp & "Cache\ResourceList\", CacheDirOverride)
-        Return Path.Combine(Dir, CInt(Type).ToString() & ".json")
+        Return Path.Combine(Dir, BuildDefaultListCacheKey(Type, GameVersions, ModLoaders) & ".json")
     End Function
 
     Private Shared Function IsDefaultFirstPageRequest(Request As SearchRequest, RawSearchText As String, ExistingCount As Integer) As Boolean
         Return ExistingCount = 0 AndAlso
             String.IsNullOrEmpty(RawSearchText) AndAlso
-            (Request.GameVersions Is Nothing OrElse Request.GameVersions.Length = 0) AndAlso
+            (Request.GameVersions Is Nothing OrElse Request.GameVersions.Length <= 1) AndAlso
             (Request.Tags Is Nothing OrElse Request.Tags.Length = 0) AndAlso
-            Request.ModLoaders = ModLoaders.None AndAlso
             Request.Sources = ResourcePlatforms.Any AndAlso
             Request.TargetResultCount <= RESULT_PAGE_SIZE
     End Function
 
     Friend Shared Function TryLoadDefaultListCache(Type As ResourceTypes, Target As SearchResult, ByRef IsStale As Boolean) As Boolean
+        Return TryLoadDefaultListCacheForFilter(Type, Nothing, ModLoaders.None, Target, IsStale)
+    End Function
+
+    Friend Shared Function TryLoadDefaultListCacheForFilter(Type As ResourceTypes, GameVersions As String(), ModLoaders As ModLoaders, Target As SearchResult, ByRef IsStale As Boolean) As Boolean
         IsStale = False
-        Dim CachePath As String = GetDefaultListCachePath(Type)
+        Dim CachePath As String = GetDefaultListCachePathForFilter(Type, GameVersions, ModLoaders)
         If Not File.Exists(CachePath) Then Return False
         Try
             Dim Root As JObject = JObject.Parse(File.ReadAllText(CachePath, Encoding.UTF8))
@@ -273,6 +293,13 @@ Public Class ResourceSearcher
             SyncLock Target.SyncLockObj
                 Target.Results.Clear()
                 Target.Results.AddRange(Loaded)
+                Target.ProjectModLoaders.Clear()
+                Dim LoadersObj As JObject = TryCast(Root("ProjectModLoaders"), JObject)
+                If LoadersObj IsNot Nothing Then
+                    For Each Prop In LoadersObj.Properties()
+                        Target.ProjectModLoaders(Prop.Name) = CType(Prop.Value.ToObject(Of Integer)(), ModLoaders)
+                    Next
+                End If
                 Target.CurseForgeOffset = If(Root("CurseForgeOffset") Is Nothing, 0, Root("CurseForgeOffset").ToObject(Of Integer)())
                 Target.CurseForgeTotal = If(Root("CurseForgeTotal") Is Nothing, -1, Root("CurseForgeTotal").ToObject(Of Integer)())
                 Target.CurseForgePages = New Dictionary(Of String, (Offset As Integer, Total As Integer))
@@ -307,7 +334,11 @@ Public Class ResourceSearcher
     End Function
 
     Friend Shared Sub SaveDefaultListCache(Type As ResourceTypes, Source As SearchResult)
-        Dim CachePath As String = GetDefaultListCachePath(Type)
+        SaveDefaultListCacheForFilter(Type, Nothing, ModLoaders.None, Source)
+    End Sub
+
+    Friend Shared Sub SaveDefaultListCacheForFilter(Type As ResourceTypes, GameVersions As String(), ModLoaders As ModLoaders, Source As SearchResult)
+        Dim CachePath As String = GetDefaultListCachePathForFilter(Type, GameVersions, ModLoaders)
         Dim TempPath As String = CachePath & "." & Guid.NewGuid().ToString("N") & ".tmp"
         Try
             Dim Root As New JObject
@@ -323,6 +354,13 @@ Public Class ResourceSearcher
                         CfPagesObj(kv.Key) = New JObject From {{"Offset", kv.Value.Offset}, {"Total", kv.Value.Total}}
                     Next
                     Root("CurseForgePages") = CfPagesObj
+                End If
+                If Source.ProjectModLoaders IsNot Nothing AndAlso Source.ProjectModLoaders.Count > 0 Then
+                    Dim LoadersObj As New JObject
+                    For Each kv In Source.ProjectModLoaders
+                        LoadersObj(kv.Key) = CInt(kv.Value)
+                    Next
+                    Root("ProjectModLoaders") = LoadersObj
                 End If
                 Root("ModrinthOffset") = Source.ModrinthOffset
                 Root("ModrinthTotal") = Source.ModrinthTotal
@@ -355,14 +393,17 @@ Public Class ResourceSearcher
         End Try
     End Sub
 
-    Private Shared Sub TriggerBackgroundCacheRefresh(Type As ResourceTypes)
-        Dim Key As Integer = CInt(Type)
+    Private Shared Sub TriggerBackgroundCacheRefresh(Type As ResourceTypes, GameVersions As String(), ModLoaders As ModLoaders)
+        Dim Key As String = BuildDefaultListCacheKey(Type, GameVersions, ModLoaders)
         If Not BackgroundRefreshInFlight.TryAdd(Key, 0) Then Return
+        Dim VerCopy As String() = If(GameVersions Is Nothing, New String() {}, CType(GameVersions.Clone(), String()))
         Threading.Tasks.Task.Run(
             Sub()
                 Try
                     Dim BgStorage As New SearchResult
                     Dim BgRequest As New SearchRequest(Type, BgStorage, RESULT_PAGE_SIZE) With {
+                        .GameVersions = VerCopy,
+                        .ModLoaders = ModLoaders,
                         .BypassDiskCache = True,
                         .DisableProgressive = True
                     }
@@ -370,7 +411,7 @@ Public Class ResourceSearcher
                     BgLoader.Input = BgRequest
                     Run(BgLoader)
                 Catch ex As Exception
-                    Logger.Trace($"后台静默刷新资源缓存跳过（类型 {Type}）：{ex.Message}")
+                    Logger.Trace($"后台静默刷新资源缓存跳过（键 {Key}）：{ex.Message}")
                 Finally
                     Dim Ignored As Byte
                     BackgroundRefreshInFlight.TryRemove(Key, Ignored)
@@ -507,9 +548,35 @@ Public Class ResourceSearcher
     Public Shared Function GetLoader(InputDelegate As Func(Of SearchRequest)) As LoaderTask(Of SearchRequest, Integer)
         Return New LoaderTask(Of SearchRequest, Integer)("社区资源获取", AddressOf Run, InputDelegate) With {.ReloadTimeout = 60 * 1000}
     End Function
+    Private Shared Sub FilterModrinthProjectsByVersion(ProjectList As List(Of ResourceProject), Request As SearchRequest, Storage As SearchResult, CancelToken As CancellationToken, Task As LoaderTask(Of SearchRequest, Integer))
+        Dim ProjectIds = ProjectList.Where(Function(p) p.Platform = ResourcePlatforms.Modrinth).Select(Function(p) p.Id).Distinct().ToList()
+        If Not ProjectIds.Any() Then Return
+        Dim Versions As New List(Of JToken)
+        For i = 0 To ProjectIds.Count - 1 Step 100 '每次最多获取 100 个工程
+            Dim Url = "https://api.modrinth.com/v2/versions?include_changelog=false&project_ids=" &
+                StringUtils.UrlEscape(New JArray(ProjectIds.Skip(i).Take(100)).ToString(Newtonsoft.Json.Formatting.None)) &
+                "&game_versions=" & StringUtils.UrlEscape(New JArray(Request.GameVersions).ToString(Newtonsoft.Json.Formatting.None))
+            Versions.AddRange(CType(DlModRequest(Url, ExternalCancelToken:=CancelToken), JArray))
+            If Task.Progress < 0.9 Then Task.Progress = Math.Min(0.9, Task.Progress + 0.1)
+        Next
+        Dim VersionsByProject = Versions.ToLookup(Function(v) v("project_id").ToString)
+        SyncLock Storage.SyncLockObj
+            ProjectList.KeepIf(
+            Function(p)
+                If p.Platform <> ResourcePlatforms.Modrinth Then Return True
+                If Not VersionsByProject.Contains(p.Id) Then Return False
+                Dim Loaders = VersionsByProject(p.Id).SelectMany(Function(v) v("loaders")).Select(Function(l) l.ToString).ToList
+                Dim FilteredLoaders = Resource.ParseModLoaders(Loaders)
+                Storage.ProjectModLoaders(p.Id) = FilteredLoaders
+                Return Request.ModLoaders = ModLoaders.None OrElse (FilteredLoaders And Request.ModLoaders) <> ModLoaders.None
+            End Function)
+        End SyncLock
+    End Sub
+
     Private Shared Sub Run(Task As LoaderTask(Of SearchRequest, Integer))
         Dim Request As SearchRequest = Task.Input
         If Task.IsCanceled Then Throw New OperationCanceledException '快速切换条件时，旧线程可能刚启动就读到了新请求
+        Dim CacheModLoaders As ModLoaders = Request.ModLoaders
         Dim IsLegacyForge = Request.ModLoaders = ModLoaders.Forge AndAlso Request.GameVersion IsNot Nothing AndAlso
             McVersion.VersionToDrop(Request.GameVersion) < 140 '1.14 之前的 Forge 文件可能没有标注加载器，只放宽搜索条件，保留安装时所需的原始选择
         If IsLegacyForge Then Request = Request.WithoutLoaderFilter()
@@ -539,14 +606,14 @@ Public Class ResourceSearcher
         Dim IsDefaultFirstPage As Boolean = IsDefaultFirstPageRequest(Request, RawSearchText, Storage.Results.Count)
         If IsDefaultFirstPage AndAlso Not Request.BypassDiskCache Then
             Dim IsCacheStale As Boolean = False
-            If TryLoadDefaultListCache(Request.Type, Storage, IsCacheStale) Then
+            If TryLoadDefaultListCacheForFilter(Request.Type, Request.GameVersions, CacheModLoaders, Storage, IsCacheStale) Then
                 Dim CachedSnapshot As List(Of ResourceProject)
                 SyncLock Storage.SyncLockObj
                     CachedSnapshot = New List(Of ResourceProject)(Storage.Results)
                 End SyncLock
                 PrefetchTopLogos(CachedSnapshot)
                 TranslateProjectsAsync(CachedSnapshot)
-                If IsCacheStale Then TriggerBackgroundCacheRefresh(Request.Type)
+                If IsCacheStale Then TriggerBackgroundCacheRefresh(Request.Type, Request.GameVersions, CacheModLoaders)
                 Task.Progress = 1
                 Return
             End If
@@ -672,6 +739,7 @@ NextPage:
             Storage.HasUnappliedMerge = False
         End SyncLock
         Dim HandedOffToWaiter As Boolean = False
+        Dim NeedsModrinthVersionFilter As Boolean = Request.GameVersions.Any AndAlso (Request.Type = ResourceTypes.Mod OrElse Request.Type = ResourceTypes.ModPack)
         Dim CfStarted As Boolean = False, MrStarted As Boolean = False, MrGetStarted As Boolean = False
         Dim CfDone As Integer = 0, MrDone As Integer = 0, MrGetDone As Integer = 0
 
@@ -734,11 +802,15 @@ NextPage:
                         Logger.Info($"开始 Modrinth 搜索：{ModrinthUrl}")
                         Dim RequestResult As JObject = DlModRequest(ModrinthUrl, ExternalCancelToken:=PendingCts.Token)
                         Dim ProjectList = RequestResult("hits").Select(Function(p) New ResourceProject(CType(p, JObject))).ToList
+                        Dim RawHitCount As Integer = ProjectList.Count
+                        If NeedsModrinthVersionFilter AndAlso ProjectList.Any Then
+                            FilterModrinthProjectsByVersion(ProjectList, Request, Storage, PendingCts.Token, Task)
+                        End If
                         '更新结果
                         ProjectList.ForEach(Sub(p) SearchResults.Add(p))
                         SyncLock Storage.SyncLockObj
-                            Storage.ModrinthOffset += ProjectList.Count
-                            Storage.ModrinthTotal = If(ProjectList.Any, RequestResult("total_hits").ToObject(Of Integer), ModrinthOffset)
+                            Storage.ModrinthOffset += RawHitCount
+                            Storage.ModrinthTotal = If(RawHitCount > 0, RequestResult("total_hits").ToObject(Of Integer), ModrinthOffset)
                         End SyncLock
                         Logger.Info($"从 Modrinth 搜索到了 {ProjectList.Count} 个工程（总计已获取 {Storage.ModrinthOffset} 个，共 {Storage.ModrinthTotal} 个）")
                     Catch ex As Exception
@@ -774,6 +846,9 @@ NextPage:
                             If Request.GameVersions.Any AndAlso Not Project.UnsafeGameVersions.Intersect(Request.GameVersions).Any Then Continue For
                             ProjectList.Add(Project)
                         Next
+                        If NeedsModrinthVersionFilter AndAlso ProjectList.Any Then
+                            FilterModrinthProjectsByVersion(ProjectList, Request, Storage, PendingCts.Token, Task)
+                        End If
                         '更新结果
                         ProjectList.ForEach(Sub(p) SearchResults.Add(p))
                         Logger.Info($"从 Modrinth 直接获取到了 {ProjectList.Count} 个工程")
@@ -789,11 +864,9 @@ NextPage:
             End If
 
             '双源渐进等待：首源返回后给予另一源 ProgressiveGraceMs 宽限窗口；超时则先展示首源，慢源在后台合入
-            '（当需要针对特定 MC 版本拉取 Modrinth 版本列表校验加载器时，等待双源结束再筛选）
-            Dim NeedsModrinthVersionFilter As Boolean = Request.GameVersions.Any AndAlso (Request.Type = ResourceTypes.Mod OrElse Request.Type = ResourceTypes.ModPack)
+            '（Modrinth 版本筛选已下沉到 Modrinth 工作线程内与 CurseForge 并行执行）
             Dim AllowProgressive As Boolean =
                 Not Request.DisableProgressive AndAlso
-                Not NeedsModrinthVersionFilter AndAlso
                 WorkThreads.Count >= 2 AndAlso
                 Storage.Results.Count = 0 AndAlso
                 RealResults.Count = 0
@@ -838,11 +911,13 @@ NextPage:
                 '阶段 1：先展示已完成来源，后台等待慢源完成后合入
                 Dim Phase1Unique = DeduplicateResults(RawResults, Storage.Results)
                 If IsLegacyForge Then
-                    Phase1Unique.KeepIf(
-                    Function(p)
-                        Dim Loaders = Storage.ProjectModLoaders.GetOrDefault(p.Id, p.ModLoaders)
-                        Return Loaders = ModLoaders.None OrElse Loaders.HasFlagF(ModLoaders.Forge)
-                    End Function)
+                    SyncLock Storage.SyncLockObj
+                        Phase1Unique.KeepIf(
+                        Function(p)
+                            Dim Loaders = Storage.ProjectModLoaders.GetOrDefault(p.Id, p.ModLoaders)
+                            Return Loaders = ModLoaders.None OrElse Loaders.HasFlagF(ModLoaders.Forge)
+                        End Function)
+                    End SyncLock
                 End If
                 If Phase1Unique.Any() Then
                     Dim Phase1Sorted = SortProjectsByScore(Phase1Unique, Request.Type, RawSearchText, IsChineseSearch)
@@ -872,6 +947,7 @@ NextPage:
                     Dim CapturedIsChinese = IsChineseSearch
                     Dim CapturedIsDefaultFirstPage = IsDefaultFirstPage
                     Dim CapturedLegacyForge = IsLegacyForge
+                    Dim CapturedCacheModLoaders = CacheModLoaders
                     RunInNewThread(
                     Sub()
                         Try
@@ -918,7 +994,7 @@ NextPage:
                             If SortedMerged IsNot Nothing Then PrefetchTopLogos(SortedMerged)
                             If NewlyAdded IsNot Nothing AndAlso NewlyAdded.Any() Then TranslateProjectsAsync(NewlyAdded)
                             If CapturedIsDefaultFirstPage AndAlso Errors.IsEmpty AndAlso CapturedStorage.Results.Any() Then
-                                SaveDefaultListCache(CapturedRequest.Type, CapturedStorage)
+                                SaveDefaultListCacheForFilter(CapturedRequest.Type, CapturedRequest.GameVersions, CapturedCacheModLoaders, CapturedStorage)
                             End If
                             Logger.Info($"后台补充源完成：新增 {AddedCount} 个结果，错误={If(FinalErrMsg, "无")}")
                             Callback?.Invoke(CapturedStorage, AddedCount, FinalErrMsg)
@@ -936,43 +1012,15 @@ NextPage:
                 End If
             End If
 
-            '汇总 Modrinth 项目，筛选指定 MC 版本下实际支持的加载器（#9426）
             RawResults = RawResults.DistinctBy(Function(p) p.Id).ToList
-            Try
-                If NeedsModrinthVersionFilter Then
-                    Dim ProjectIds = RawResults.Where(Function(p) p.Platform = ResourcePlatforms.Modrinth).Select(Function(p) p.Id).ToList
-                    Dim Versions As New List(Of JToken)
-                    For i = 0 To ProjectIds.Count - 1 Step 100 '每次最多获取 100 个工程
-                        Dim Url = "https://api.modrinth.com/v2/versions?include_changelog=false&project_ids=" &
-                            StringUtils.UrlEscape(New JArray(ProjectIds.Skip(i).Take(100)).ToString(Newtonsoft.Json.Formatting.None)) &
-                            "&game_versions=" & StringUtils.UrlEscape(New JArray(Request.GameVersions).ToString(Newtonsoft.Json.Formatting.None))
-                        Versions.AddRange(CType(DlModRequest(Url, ExternalCancelToken:=PendingCts.Token), JArray))
-                        Task.Progress = Math.Min(0.95, Task.Progress + 0.1)
-                    Next
-                    Dim VersionsByProject = Versions.ToLookup(Function(v) v("project_id").ToString)
+            If IsLegacyForge Then
+                SyncLock Storage.SyncLockObj
                     RawResults.KeepIf(
                     Function(p)
-                        If p.Platform <> ResourcePlatforms.Modrinth Then Return True
-                        If Not VersionsByProject.Contains(p.Id) Then Return False
-                        Dim Loaders = VersionsByProject(p.Id).SelectMany(Function(v) v("loaders")).Select(Function(l) l.ToString).ToList
-                        Dim FilteredLoaders = Resource.ParseModLoaders(Loaders)
-                        Storage.ProjectModLoaders(p.Id) = FilteredLoaders
-                        Return Request.ModLoaders = ModLoaders.None OrElse (FilteredLoaders And Request.ModLoaders) <> ModLoaders.None
+                        Dim Loaders = Storage.ProjectModLoaders.GetOrDefault(p.Id, p.ModLoaders)
+                        Return Loaders = ModLoaders.None OrElse Loaders.HasFlagF(ModLoaders.Forge)
                     End Function)
-                End If
-            Catch ex As Exception When Not ex.IsCanceled
-                Logger.Warn(ex, "Modrinth 版本筛选失败")
-                Storage.ModrinthOffset = ModrinthOffset
-                Storage.ModrinthTotal = -1
-                RawResults.KeepIf(Function(p) p.Platform <> ResourcePlatforms.Modrinth)
-                Errors.Add((ex, ResourcePlatforms.Modrinth))
-            End Try
-            If IsLegacyForge Then
-                RawResults.KeepIf(
-                Function(p)
-                    Dim Loaders = Storage.ProjectModLoaders.GetOrDefault(p.Id, p.ModLoaders)
-                    Return Loaders = ModLoaders.None OrElse Loaders.HasFlagF(ModLoaders.Forge)
-                End Function)
+                End SyncLock
             End If
             ModrinthSlugs.Clear()
             If Task.IsCanceled Then Throw New OperationCanceledException
@@ -1037,7 +1085,7 @@ NextPage:
         End SyncLock
         PrefetchTopLogos(SortedReal)
         If IsDefaultFirstPage AndAlso Errors.IsEmpty AndAlso Storage.Results.Any() Then
-            SaveDefaultListCache(Request.Type, Storage)
+            SaveDefaultListCacheForFilter(Request.Type, Request.GameVersions, CacheModLoaders, Storage)
         End If
 
 #End Region
