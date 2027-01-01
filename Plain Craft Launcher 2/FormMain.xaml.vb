@@ -23,6 +23,15 @@ Public Class FormMain
         Dim FeatureList As New List(Of KeyValuePair(Of Integer, String))
         '统计更新日志条目
         If BuildType = BuildTypes.Release Then
+            If LastVersion < 510 Then 'PCL Harness 3.15.0
+                FeatureCount += 6
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "新增: 同步上游 PCL 2.100.0.0 核心特性：下载页新增「地图」分区，全面升级资源筛选栏、右键菜单与提示浮层样式，并保留完整无登录限制的下载体验。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "新增: 接入 CurseForge 元数据备用中继节点，地图等仅 CurseForge 资源在免配置 API Key 环境下即可稳定加载，自动与镜像源竞速并在系统代理开启时直连。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "修复: 修复同步上游样式后深色主题下启动页与设置页按钮、输入框、下拉框初始发白、下拉列表白底及菜单/提示浮层配色异常的问题。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "修复: 修复首次启动时自动设置中文或窗口模式提前生成 options.txt 导致 Default Options、Configured Defaults 等整合包默认配置失效的问题。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "修复: 修复跨 MC 版本升级实例时部分 Mod 无法检测更新、Mod 更新可能错更到更高 MC 版本、并发更新 Mod 临时文件冲突及「实用」筛选标签显示为「改良」的问题。"))
+                FeatureList.Add(New KeyValuePair(Of Integer, String)(2, "优化: 同步上游整合包安装命名确认、资源简介中文翻译开关、卡片圆角阴影与多项底层稳定性改进。"))
+            End If
             If LastVersion < 509 Then 'PCL Harness 3.14.3
                 FeatureCount += 4
                 FeatureList.Add(New KeyValuePair(Of Integer, String)(3, "优化: 动画引擎改为按显示器刷新率同步驱动，高刷屏幕满帧流畅且空闲零 CPU 占用；重构滚轮平滑滚动并消除启动首帧卡顿。"))
@@ -2245,6 +2254,7 @@ Public Class FormMain
         DownloadDataPack = 4
         DownloadResourcePack = 5
         DownloadShader = 6
+        DownloadMap = 7
         SetupLaunch = 0
         SetupLink = 1
         SetupUI = 2
@@ -2387,7 +2397,7 @@ Public Class FormMain
             Select Case Stack.Page
                 Case PageType.Download
                     If FrmDownloadLeft Is Nothing Then FrmDownloadLeft = New PageDownloadLeft
-                    CType(FrmDownloadLeft.PanItem.Children(SubType), MyListItem).SetChecked(True, True, Stack = PageCurrent)
+                    FrmDownloadLeft.PanItem.Children.OfType(Of MyListItem).First(Function(item) CInt(item.Tag) = SubType).SetChecked(True, True, Stack = PageCurrent)
                 Case PageType.Setup
                     If FrmSetupLeft Is Nothing Then FrmSetupLeft = New PageSetupLeft
                     CType(FrmSetupLeft.PanItem.Children(SubType), MyListItem).SetChecked(True, True, Stack = PageCurrent)
@@ -3314,31 +3324,36 @@ Public Class FormMain
     End Sub
 
     '左边栏改变
+    Protected Overrides Sub OnDpiChanged(oldDpi As DpiScale, newDpi As DpiScale)
+        MyBase.OnDpiChanged(oldDpi, newDpi)
+        RectLeftBorder.BorderThickness = New Thickness(0, 0, 1 / newDpi.DpiScaleX, 0)
+    End Sub
     Private Sub PanMainLeft_SizeChanged(sender As Object, e As SizeChangedEventArgs) Handles PanMainLeft.SizeChanged
         If Not e.WidthChanged Then Return
         PanMainLeft_Resize(e.NewSize.Width)
     End Sub
     Private Sub PanMainLeft_Resize(NewWidth As Double)
-        Dim Delta As Double = NewWidth - RectLeftBackground.Width
+        Dim Delta As Double = NewWidth - PanLeft.Width
         If Math.Abs(Delta) > 0.1 AndAlso AniControlEnabled = 0 Then
             If PanMain.Opacity < 0.1 Then PanMainLeft.IsHitTestVisible = False '避免左边栏指向背景未能完美覆盖左边栏
             If NewWidth > 0 Then
                 '宽度足够，显示
                 AniStart({
-                    AaWidth(RectLeftBackground, NewWidth - RectLeftBackground.Width, 180,, New AniEaseOutFluent(AniEasePower.ExtraStrong)),
+                    AaWidth(PanLeft, Delta, 180,, New AniEaseOutFluent(AniEasePower.ExtraStrong)),
                     AaOpacity(RectLeftShadow, 1 - RectLeftShadow.Opacity, 180),
                     AaCode(Sub() PanMainLeft.IsHitTestVisible = True, 150)
                 }, "FrmMain LeftChange", True)
             Else
                 '宽度不足，隐藏
                 AniStart({
-                    AaWidth(RectLeftBackground, -RectLeftBackground.Width, 180,, New AniEaseOutFluent),
+                    AaWidth(PanLeft, -PanLeft.Width, 180,, New AniEaseOutFluent),
                     AaOpacity(RectLeftShadow, -RectLeftShadow.Opacity, 180),
                     AaCode(Sub() PanMainLeft.IsHitTestVisible = True, 150)
                 }, "FrmMain LeftChange", True)
             End If
         Else
-            RectLeftBackground.Width = NewWidth
+            PanLeft.Width = NewWidth
+            RectLeftShadow.Opacity = If(NewWidth > 0, 1, 0)
             PanMainLeft.IsHitTestVisible = True
             AniStop("FrmMain LeftChange")
         End If

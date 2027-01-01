@@ -6,12 +6,12 @@ Public Module ModBase
 #Region "声明"
 
     '下列版本信息由更新器自动修改
-    Public Const VersionBaseName As String = "3.14.3" '显示用版本名'
+    Public Const VersionBaseName As String = "3.15.0" '显示用版本名'
     Public Const CommitHash As String = "" 'Commit Hash，由 GitHub Workflow 自动替换
 #If RELEASE Then
-    Public Const VersionCode As Integer = 509 '正式版
+    Public Const VersionCode As Integer = 510 '正式版
 #Else
-    Public Const VersionCode As Integer = 509 '快照版
+    Public Const VersionCode As Integer = 510 '快照版
 #End If
 
     '版本信息
@@ -538,36 +538,11 @@ Public Module ModBase
     ''' <param name="Key">键。</param>
     ''' <param name="Value">值。</param>
     Public Sub WriteIni(FileName As String, Key As String, Value As String)
-        Try
-            '预处理
-            If Key.Contains(":") Then Throw New Exception($"尝试写入 ini 文件 {FileName} 的键名中包含了冒号：{Key}")
-            Key = Key.ReplaceLineEndings("")
-            Value = Value?.ReplaceLineEndings("")
-            Dim NormalizedPath As String = NormalizeIniPath(FileName)
-            '获取目前文件
-            Dim Content = IniGetContent(NormalizedPath)
-            If Content Is Nothing Then Content = New ConcurrentDictionary(Of String, String)
-            '更新值
-            If Value Is Nothing Then
-                If Not Content.Remove(Key) Then Return '无需处理
-            Else
-                Dim ExistingValue As String = Nothing
-                If Content.TryGetValue(Key, ExistingValue) AndAlso ExistingValue = Value Then Return '无需处理
-                Content(Key) = Value
-            End If
-            '注册缓存并写入文件
-            IniCache(NormalizedPath) = Content
-            Dim FileContent As New StringBuilder
-            For Each Pair In Content
-                FileContent.Append(Pair.Key)
-                FileContent.Append(":")
-                FileContent.Append(Pair.Value)
-                FileContent.Append(vbCrLf)
-            Next
-            FileUtils.Write(NormalizedPath, FileContent.ToString)
-        Catch ex As Exception
-            Logger.Error(ex, $"写入文件失败（{FileName} → {Key}:{Value}）", LogBehavior.Toast)
-        End Try
+        WriteIniBatch(FileName, {New KeyValuePair(Of String, String)(Key, Value)})
+    End Sub
+    Friend Sub WriteIni(FileName As String, Values As IReadOnlyCollection(Of KeyValuePair(Of String, String)))
+        If Values Is Nothing OrElse Values.Count = 0 Then Return
+        WriteIniBatch(FileName, Values)
     End Sub
     ''' <summary>
     ''' 批量写入多个键值到同一 ini 文件，仅在有实际变更时写盘一次，并更新缓存。

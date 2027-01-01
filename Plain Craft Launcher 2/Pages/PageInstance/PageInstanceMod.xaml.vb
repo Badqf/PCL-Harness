@@ -457,34 +457,15 @@ Install:
     End Sub
     Private Sub EDMods(ModList As IEnumerable(Of LocalResourceFile), IsEnable As Boolean)
         Dim IsSuccessful As Boolean = True
-        For Each ModE In ModList.ToList
-            Dim ModEntity = ModE '仅用于去除迭代变量无法修改的限制
-            Dim NewPath As String = Nothing
-            If ModEntity.IsEnabled AndAlso Not IsEnable Then
-                '禁用
-                NewPath = PathUtils.RemoveExtendedPrefix(ModEntity.File.FullName) & If(FileUtils.Exists(ModEntity.File.FullName & ".old"), ".old", ".disabled")
-            ElseIf Not ModEntity.IsEnabled AndAlso IsEnable Then
-                '启用
-                NewPath = ModEntity.EnabledFullName
-            Else
-                Continue For
-            End If
+        For Each ModEntity In ModList.ToList
             '重命名
+            Dim NewModEntity As LocalResourceFile
             Try
-                If FileUtils.Exists(NewPath) Then
-                    If FileUtils.Exists(ModEntity.File.FullName) Then
-                        '同时存在两个名称的 Mod
-                        If CryptographyUtils.ComputeFileHash(ModEntity.File.FullName) <> CryptographyUtils.ComputeFileHash(NewPath) Then
-                            MyMsgBox($"目前同时存在启用和禁用的两个 Mod 文件：{vbCrLf} - {PathUtils.GetLastPart(NewPath)}{vbCrLf} - {ModEntity.File.Name}{vbCrLf}{vbCrLf}注意，这两个文件的内容并不相同。{vbCrLf}在手动删除或重命名其中一个文件后，才能继续操作。", "存在文件冲突")
-                            Continue For
-                        End If
-                    Else
-                        '已经重命名过了
-                        Logger.Warn("Mod 的状态已被切换")
-                        Continue For
-                    End If
-                End If
-                FileUtils.Move(ModEntity.File.FullName, NewPath)
+                NewModEntity = ModEntity.SetEnabled(IsEnable)
+                If NewModEntity Is Nothing OrElse NewModEntity Is ModEntity Then Continue For
+            Catch ex As InvalidOperationException
+                MyMsgBox(ex.Message, "存在文件冲突")
+                Continue For
             Catch ex As FileNotFoundException
                 Logger.Error(ex, $"未找到需要重命名的 Mod（{If(ModEntity.File.FullName, "null")}）")
                 ReloadModList(True)
@@ -492,20 +473,13 @@ Install:
             Catch ex As Exception
                 Logger.Warn(ex, $"重命名 Mod 失败（{If(ModEntity.File.FullName, "null")}）")
                 IsSuccessful = False
+                Continue For
             End Try
             '更改 Loader 中的列表
-            Dim NewModEntity As New LocalResourceFile(NewPath)
-            NewModEntity.FromJson(ModEntity.ToJson)
-            If LocalResourceLoader.Output.Contains(ModEntity) Then
-                Dim IndexOfLoader As Integer = LocalResourceLoader.Output.IndexOf(ModEntity)
-                LocalResourceLoader.Output.RemoveAt(IndexOfLoader)
-                LocalResourceLoader.Output.Insert(IndexOfLoader, NewModEntity)
-            End If
-            If SearchResult IsNot Nothing AndAlso SearchResult.Contains(ModEntity) Then '#4862
-                Dim IndexOfResult As Integer = SearchResult.IndexOf(ModEntity)
-                SearchResult.Remove(ModEntity)
-                SearchResult.Insert(IndexOfResult, NewModEntity)
-            End If
+            Dim IndexOfLoader = LocalResourceLoader.Output.IndexOf(ModEntity)
+            If IndexOfLoader >= 0 Then LocalResourceLoader.Output(IndexOfLoader) = NewModEntity
+            Dim IndexOfResult = If(SearchResult?.IndexOf(ModEntity), -1) '#4862
+            If IndexOfResult >= 0 Then SearchResult(IndexOfResult) = NewModEntity
             '更改 UI 中的列表
             Dim NewItem As MyLocalModItem = McModListItem(NewModEntity)
             ModItems(ModEntity.EnabledName) = NewItem
@@ -547,6 +521,8 @@ Install:
         Try
             '构造下载信息
             ModList = ModList.ToList() '防止刷新影响迭代器
+            Dim TempUpdateFolder As String = Path.Combine(PathTemp & "mods", "update-" & GetUuid())
+            IO.Directory.CreateDirectory(TempUpdateFolder)
             Dim FileList As New List(Of NetFile)
             Dim FileCopyList As New Dictionary(Of String, String)
             For Each Entry As LocalResourceFile In ModList
@@ -577,7 +553,7 @@ Install:
                     NewestReplaceName = NewestSegs.Join("-")
                 End If
                 '添加到下载列表
-                Dim TempAddress As String = PathTemp & "mods\" & Entry.File.Name.Replace(CurrentReplaceName, NewestReplaceName) '需要下载到 mods 文件夹，以便重复文件检查时识别
+                Dim TempAddress As String = Path.Combine(TempUpdateFolder, Entry.File.Name.Replace(CurrentReplaceName, NewestReplaceName)) '独立批次目录，避免并发更新相同 Mod 冲突（#9360）
                 Dim RealAddress As String = Path.Combine(PathUtils.RemoveLastPart(Entry.File.FullName), Entry.File.Name.Replace(CurrentReplaceName, NewestReplaceName))
                 FileList.Add(File.ToNetFile(TempAddress, ResourceVersion.DownloadReason.Update, PageInstanceLeft.Instance.Version.VanillaName, PageInstanceLeft.Instance.Version.ModLoaders))
                 FileCopyList(TempAddress) = RealAddress
@@ -640,6 +616,7 @@ Install:
                         For Each TempFile In FileCopyList.Keys
                             FileUtils.Delete(TempFile)
                         Next
+                        If IO.Directory.Exists(TempUpdateFolder) Then IO.Directory.Delete(TempUpdateFolder, True)
                     Catch ex As Exception
                         Logger.Warn(ex, "清理 Mod 更新缓存失败")
                     End Try

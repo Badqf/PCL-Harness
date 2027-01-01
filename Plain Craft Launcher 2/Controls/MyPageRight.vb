@@ -465,6 +465,8 @@ Public Class MyPageRight
     ''' 禁用页面切换动画的控件列表。
     ''' </summary>
     Public DisabledPageAnimControls As New List(Of FrameworkElement)
+    '页面切换时，容器内的控件一起播放动画
+    Friend ReadOnly PageAnimGroups As New List(Of FrameworkElement)
     ''' <summary>
     ''' 遍历获取所有需要生成动画的控件。
     ''' </summary>
@@ -478,7 +480,7 @@ Public Class MyPageRight
         If TypeOf Element Is MyCheckBox Then
             '勾选框整体作为一个元素做进入动画：否则方框（Border/Path）不动、只有文字淡入，看起来像“方框先蹦出来”
             AllControls.Add(Element)
-        ElseIf TypeOf Element Is MyCard OrElse TypeOf Element Is MyHint OrElse TypeOf Element Is MyExtraTextButton OrElse TypeOf Element Is TextBlock OrElse TypeOf Element Is MyTextButton Then
+        ElseIf TypeOf Element Is MyCard OrElse TypeOf Element Is MyHint OrElse TypeOf Element Is MyExtraTextButton OrElse TypeOf Element Is TextBlock OrElse TypeOf Element Is MyTextButton OrElse PageAnimGroups.Contains(Element) Then
             AllControls.Add(Element)
         ElseIf TypeOf Element Is ContentControl Then
             Dim Content = CType(Element, ContentControl).Content

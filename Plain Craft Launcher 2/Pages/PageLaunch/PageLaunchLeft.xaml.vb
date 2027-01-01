@@ -91,6 +91,7 @@ Public Class PageLaunchLeft
                 IsLoadFinished = True
                 RefreshButtonsUI()
                 RefreshPage(False, False) '有可能选择的版本变化了，需要重新刷新
+                FrmLaunchRight.RefreshReplaceArguments()
                 If McLoginAble() = "" Then McLoginLoader.Start() '自动登录
                 '用于自动化测试生成的程序是否可以正常运行
                 If Environment.CommandLine.Contains("--test") Then
@@ -129,7 +130,7 @@ Public Class PageLaunchLeft
     ''' 切换至启动中页面。
     ''' </summary>
     Public Sub PageChangeToLaunching()
-        '修改登陆方式
+        '修改登录方式
         Select Case Settings.Get(Of McLoginType)("LoginType")
             Case McLoginType.Legacy
                 LabLaunchingMethod.Text = "离线登录"

@@ -11,7 +11,7 @@ Public Module ModNet
             Optional Content As Object = Nothing, Optional ContentType As String = Nothing, Optional Accept As String = "*/*",
             Optional Timeout As Integer = 25000, Optional Headers As String(,) = Nothing, Optional RequireJson As Boolean = False,
             Optional Encoding As Encoding = Nothing, Optional SimulateBrowserHeaders As Boolean = False, Optional MakeLog As Boolean = True,
-            Optional ExternalCancelToken As CancellationToken = Nothing) As String
+            Optional ExternalCancelToken As CancellationToken = Nothing, Optional MaxBytes As Integer? = Nothing) As String
         If Method Is Nothing Then Method = HttpMethod.Get
         If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
         If MakeLog Then Logger.Info($"发起网络请求（{Method.Method}，{Url}），最大超时 {Timeout}")
@@ -19,7 +19,7 @@ Public Module ModNet
             Dim HeaderDictionary = If(Headers, {}).ToDictionary
             If ContentType IsNot Nothing Then HeaderDictionary("Content-Type") = ContentType
             If Accept IsNot Nothing Then HeaderDictionary("Accept") = Accept
-            Dim Result = SendRequest(Url, Method, Content, HeaderDictionary, Timeout:=Timeout, Encoding:=Encoding, SimulateBrowserHeaders:=SimulateBrowserHeaders, ExternalCancelToken:=ExternalCancelToken).GetString(Encoding)
+            Dim Result = SendRequest(Url, Method, Content, HeaderDictionary, Timeout:=Timeout, Encoding:=Encoding, SimulateBrowserHeaders:=SimulateBrowserHeaders, ExternalCancelToken:=ExternalCancelToken, MaxBytes:=MaxBytes).GetString(Encoding)
             '检查结果是否为完整 JSON（在 #6683 中可能返回空，在被 GFW 截断时可能不完整）
             '在此处检查并报错，可以让 NetRequestByClientRetry 等方法进行重试
             If RequireJson Then
@@ -49,47 +49,25 @@ Public Module ModNet
     Public Function NetRequestByClientRetry(Url As String, Optional Method As HttpMethod = Nothing, Optional BackupUrl As String = Nothing,
             Optional Content As Object = Nothing, Optional ContentType As String = Nothing, Optional Accept As String = "*/*",
             Optional Headers As String(,) = Nothing, Optional RequireJson As Boolean = False,
-            Optional Encoding As Encoding = Nothing, Optional SimulateBrowserHeaders As Boolean = False) As String
-        Dim RetryCount As Integer = 0
-        Dim RetryException As Exception = Nothing
+            Optional Encoding As Encoding = Nothing, Optional SimulateBrowserHeaders As Boolean = False, Optional MaxBytes As Integer? = Nothing) As String
+        Dim CurrentAttempt As Integer = 0
         Dim StartTime As Long = GetTimeMs()
-        Try
-Retry:
-            Select Case RetryCount
-                Case 0 '正常尝试
-                    Return NetRequestByClient(Url, Method, Content, ContentType, Accept, 10000, Headers, RequireJson, Encoding, SimulateBrowserHeaders)
-                Case 1 '慢速重试
-                    Thread.Sleep(500)
-                    Return NetRequestByClient(Url, Method, Content, ContentType, Accept, 30000, Headers, RequireJson, Encoding, SimulateBrowserHeaders)
-                Case Else '快速重试
-                    If GetTimeMs() - StartTime > 5500 Then
-                        '若前两次加载耗费 5 秒以上，才进行重试
-                        Thread.Sleep(500)
-                        Return NetRequestByClient(Url, Method, Content, ContentType, Accept, 4000, Headers, RequireJson, Encoding, SimulateBrowserHeaders)
-                    Else
-                        Throw RetryException
-                    End If
-            End Select
-        Catch ex As Exception
-            ex.ThrowIfCanceled()
-            If TypeOf ex Is HttpRequestCodeException Then
-                If CType(ex, HttpRequestCodeException).StatusCode = HttpStatusCode.Forbidden Then Throw
-                If CType(ex, HttpRequestCodeException).StatusCode = HttpStatusCode.NotFound Then Throw
-                If CType(ex, HttpRequestCodeException).StatusCode = 429 Then Thread.Sleep(10000) 'Too Many Requests
-            End If
-            '重试
-            Select Case RetryCount
-                Case 0
-                    RetryException = ex
-                    RetryCount += 1
-                    GoTo Retry
-                Case 1
-                    RetryCount += 1
-                    GoTo Retry
-                Case Else
-                    Throw
-            End Select
-        End Try
+        Return Retrier.Attempt(maxAttempts:=3, delay:=Function() TimeSpan.FromMilliseconds(500),
+            func:=Function(Attempt)
+                      CurrentAttempt = Attempt
+                      Return NetRequestByClient(If(Attempt > 0, If(BackupUrl, Url), Url), Method, Content, ContentType, Accept,
+                          {10000, 30000, 4000}(Attempt), Headers, RequireJson, Encoding, SimulateBrowserHeaders, MaxBytes:=MaxBytes)
+                  End Function,
+            isRetryAllowed:=Function(ex)
+                                ex.ThrowIfCanceled()
+                                If TypeOf ex Is HttpRequestCodeException Then
+                                    Dim StatusCode = CType(ex, HttpRequestCodeException).StatusCode
+                                    If StatusCode = HttpStatusCode.Forbidden OrElse StatusCode = HttpStatusCode.NotFound Then Return False
+                                    If StatusCode = 429 Then Thread.Sleep(10000) 'Too Many Requests
+                                End If
+                                '若前两次加载耗费 5 秒以上，才进行重试
+                                Return CurrentAttempt = 0 OrElse GetTimeMs() - StartTime > 5500
+                            End Function)
     End Function
     ''' <summary>
     ''' 生成数个线程，同时发送网络请求并获取返回内容。
@@ -98,7 +76,7 @@ Retry:
     Public Function NetRequestByClientMultiple(Url As String, Optional Method As HttpMethod = Nothing, Optional ThreadCount As Integer = 3,
             Optional Content As Object = Nothing, Optional ContentType As String = Nothing, Optional Accept As String = "*/*",
             Optional Headers As String(,) = Nothing, Optional RequireJson As Boolean = False, Optional Timeout As Integer = 25000,
-            Optional Encoding As Encoding = Nothing, Optional SimulateBrowserHeaders As Boolean = False) As String
+            Optional Encoding As Encoding = Nothing, Optional SimulateBrowserHeaders As Boolean = False, Optional MaxBytes As Integer? = Nothing) As String
         Dim Threads As New List(Of Thread)
         Dim RequestResult = Nothing
         Dim RequestEx As Exception = Nothing
@@ -107,7 +85,7 @@ Retry:
             Dim th As New Thread(
             Sub()
                 Try
-                    RequestResult = NetRequestByClient(Url, Method, Content, ContentType, Accept, Timeout, Headers, RequireJson, Encoding, SimulateBrowserHeaders)
+                    RequestResult = NetRequestByClient(Url, Method, Content, ContentType, Accept, Timeout, Headers, RequireJson, Encoding, SimulateBrowserHeaders, MaxBytes:=MaxBytes)
                 Catch ex As Exception
                     FailCount += 1
                     RequestEx = ex
@@ -194,19 +172,21 @@ Retry:
     ''' <summary>
     ''' 通过多线程下载引擎下载文件。
     ''' </summary>
-    Public Sub NetDownloadByLoader(Url As String, LocalPath As String, Optional LoaderToSyncProgress As LoaderBase = Nothing, Optional Check As FileChecker = Nothing, Optional SimulateBrowserHeaders As Boolean = False)
-        NetDownloadByLoader({Url}, LocalPath, LoaderToSyncProgress, Check, SimulateBrowserHeaders)
+    Public Sub NetDownloadByLoader(Url As String, LocalPath As String, Optional LoaderToSyncProgress As LoaderBase = Nothing, Optional Check As FileChecker = Nothing, Optional SimulateBrowserHeaders As Boolean = False, Optional p As ProgressProvider = Nothing)
+        NetDownloadByLoader({Url}, LocalPath, LoaderToSyncProgress, Check, SimulateBrowserHeaders, p)
     End Sub
     ''' <summary>
     ''' 通过多线程下载引擎下载文件。
     ''' </summary>
     ''' <param name="Urls">文件的 Url 列表。</param>
     ''' <param name="LocalPath">下载的本地地址。</param>
-    Public Sub NetDownloadByLoader(Urls As IEnumerable(Of String), LocalPath As String, Optional LoaderToSyncProgress As LoaderBase = Nothing, Optional Check As FileChecker = Nothing, Optional SimulateBrowserHeaders As Boolean = False)
+    Public Sub NetDownloadByLoader(Urls As IEnumerable(Of String), LocalPath As String, Optional LoaderToSyncProgress As LoaderBase = Nothing, Optional Check As FileChecker = Nothing, Optional SimulateBrowserHeaders As Boolean = False, Optional p As ProgressProvider = Nothing)
         Dim NewTask As New LoaderDownload($"文件下载 {GetUuid()}#", New List(Of NetFile) From {New NetFile(Urls, LocalPath, Check, SimulateBrowserHeaders)})
         Try
-            NewTask.WaitForExit(LoaderToSyncProgress:=LoaderToSyncProgress)
+            NewTask.WaitForExit(LoaderToSyncProgress:=If(p Is Nothing, LoaderToSyncProgress, Nothing),
+                c:=If(LoaderToSyncProgress Is Nothing, CancellationToken.None, LoaderToSyncProgress.CreateCancellationToken()), p:=p)
         Catch ex As Exception
+            ex.ThrowIfCanceled()
             Throw New WebException($"多线程直接下载文件失败（第一下载源：" & Urls.First() & "）", ex)
         Finally
             NewTask.Cancel()
@@ -229,19 +209,33 @@ Retry:
     Private Function SendRequest(Url As String, Method As HttpMethod,
             Optional Content As Object = Nothing, Optional Headers As Dictionary(Of String, String) = Nothing,
             Optional SimulateBrowserHeaders As Boolean = False, Optional Timeout As Integer = 25000, Optional Encoding As Encoding = Nothing,
-            Optional ExternalCancelToken As CancellationToken = Nothing) As Byte()
+            Optional ExternalCancelToken As CancellationToken = Nothing, Optional MaxBytes As Integer? = Nothing) As Byte()
         If RunInUi() AndAlso Not Url.Contains("//127.") Then Throw New Exception("在 UI 线程执行了网络请求")
         If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
         Dim Request As HttpRequestMessage = Nothing, CancelToken As CancellationTokenSource = Nothing, Response As HttpResponseMessage = Nothing
         Try
-            '构建 RequestClient
+            '构建 RequestClient（内置国内备用反代直连绕过系统代理，避免 VPN/代理节点回环返回 502）
+            Dim BypassProxy As Boolean = ShouldBypassSystemProxy(Url)
+            Dim ActiveClient As HttpClient
             Directory.CreateDirectory(PathTemp & "Cache\Http\")
             SyncLock RequestClientLock
-                If RequestClient Is Nothing Then '延迟初始化，以避免在程序启动前加载 CacheCow 导致 DLL 加载失败
-                    RequestClient = CacheCow.Client.ClientExtensions.CreateClient(New CacheCow.Client.FileCacheStore.FileStore(PathTemp & "Cache/Http/"), New HttpClientHandler With {
-                        .AutomaticDecompression = DecompressionMethods.Deflate Or DecompressionMethods.GZip,
-                        .UseCookies = False '不设为 False 就不能从 Header 手动传入 Cookies
-                    })
+                If BypassProxy Then
+                    If DirectRequestClient Is Nothing Then
+                        DirectRequestClient = New HttpClient(New HttpClientHandler With {
+                            .UseProxy = False,
+                            .AutomaticDecompression = DecompressionMethods.Deflate Or DecompressionMethods.GZip,
+                            .UseCookies = False
+                        })
+                    End If
+                    ActiveClient = DirectRequestClient
+                Else
+                    If RequestClient Is Nothing Then '延迟初始化，以避免在程序启动前加载 CacheCow 导致 DLL 加载失败
+                        RequestClient = CacheCow.Client.ClientExtensions.CreateClient(New HttpCacheStore(), New HttpClientHandler With {
+                            .AutomaticDecompression = DecompressionMethods.Deflate Or DecompressionMethods.GZip,
+                            .UseCookies = False '不设为 False 就不能从 Header 手动传入 Cookies
+                        })
+                    End If
+                    ActiveClient = RequestClient
                 End If
             End SyncLock
             '构建请求
@@ -264,27 +258,29 @@ Retry:
                 End If
             Next
             SecretHeadersSign(Url, Request, SimulateBrowserHeaders)
+            If MaxBytes.HasValue Then Request.Headers.CacheControl = New Headers.CacheControlHeaderValue With {.NoStore = True} '避免在大小检查之前完整缓冲正文
             '发送请求
-            'CacheCow 读取缓存时若文件被占用，会调用不存在的 System.Net.Http.Formatting.resources，抛出异常（#8150）
+            '缓存文件被临时占用时重试（#8150）
             Retrier.Attempt(delay:=Function() TimeSpan.FromMilliseconds(200), isRetryAllowed:=Function(ex) Not ExternalCancelToken.IsCancellationRequested AndAlso (TypeOf ex Is FileNotFoundException OrElse TypeOf ex Is IOException), action:=
             Sub(Attempt)
                 CancelToken?.Dispose() : CancelToken = CreatePhaseCancelSource(Timeout, ExternalCancelToken)
-                Dim ClonedRequest As HttpRequestMessage = Request.Clone() 'HttpRequestMessage 只能发送一次，重试时需要克隆一个新的
-                Try
-                    Response = RequestClient.SendAsync(ClonedRequest, HttpCompletionOption.ResponseHeadersRead, CancelToken.Token).GetResultWithTimeout(CancelToken, Timeout)
-                Finally
-                    ClonedRequest.Dispose()
-                End Try
+                Dim Address = Request.RequestUri
+                For RedirectCount = 0 To 1
+                    Using ClonedRequest As HttpRequestMessage = Request.Clone() 'HttpRequestMessage 只能发送一次，重试时需要克隆一个新的
+                        ClonedRequest.RequestUri = Address
+                        Response = ActiveClient.SendAsync(ClonedRequest, HttpCompletionOption.ResponseHeadersRead, CancelToken.Token).GetResultWithTimeout(CancelToken, Timeout)
+                    End Using
+                    'Modrinth 会用 308 将旧项目名换成 ID。Framework 不自动跟随 308，只允许同一接口改一次查询参数
+                    If RedirectCount = 1 OrElse CInt(Response.StatusCode) <> 308 OrElse Method <> HttpMethod.Get OrElse Response.Headers.Location Is Nothing Then Exit For
+                    Address = New Uri(Address, Response.Headers.Location)
+                    If Address.GetLeftPart(UriPartial.Path) <> Request.RequestUri.GetLeftPart(UriPartial.Path) Then Exit For
+                    Response.Dispose()
+                Next
             End Sub)
             '读取响应
-            Dim ResponseBytes As Byte()
             CancelToken.Dispose() : CancelToken = CreatePhaseCancelSource(Timeout, ExternalCancelToken)
-            Using ResponseStream = Response.Content.ReadAsStreamAsync().GetResultWithTimeout(CancelToken, Timeout)
-                Using Stream As New MemoryStream
-                    ResponseStream.CopyToAsync(Stream, 81920, CancelToken.Token).GetResultWithTimeout(CancelToken, Timeout)
-                    ResponseBytes = Stream.ToArray()
-                End Using
-            End Using
+            If MaxBytes.HasValue Then Response.Content.LoadIntoBufferAsync(MaxBytes.Value).GetResultWithTimeout(CancelToken, Timeout)
+            Dim ResponseBytes = Response.Content.ReadAsByteArrayAsync().GetResultWithTimeout(CancelToken, Timeout)
             If Not Response.IsSuccessStatusCode Then
                 Dim ResponseMessage = ResponseBytes.GetString(Encoding)
                 Throw New HttpRequestCodeException(
@@ -300,6 +296,9 @@ Retry:
         Catch ex As TimeoutException
             If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
             Throw New WebException($"连接服务器超时，请稍后再试，或使用 VPN 改善网络环境（{Method}, {Url}）", WebExceptionStatus.Timeout)
+        Catch ex As ThreadInterruptedException
+            CancelToken?.Cancel() '中断等待线程时，同时取消仍在执行的 HTTP 请求
+            Throw
         Catch ex As Exception
             If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
             If TypeOf ex IsNot TaskCanceledException Then ex.ThrowIfCanceled() 'GetResultWithTimeout 会抛出 TaskCanceledException
@@ -314,8 +313,39 @@ Retry:
             Response?.Dispose()
         End Try
     End Function
+    Private Class HttpCacheStore
+        Inherits CacheCow.Client.FileCacheStore.FileStore
+        Implements CacheCow.Common.ICacheStore
+        Public Sub New()
+            MyBase.New(PathTemp & "Cache/Http/")
+        End Sub
+        '移除 CacheCow 损坏的缓存（#8150）
+        Private Async Function ReadAsync(Key As CacheCow.Common.CacheKey) As Task(Of HttpResponseMessage) Implements CacheCow.Common.ICacheStore.GetValueAsync
+            Try
+                Return Await MyBase.GetValueAsync(Key).ConfigureAwait(False)
+            Catch ex As Exception When (TypeOf ex Is IOException OrElse TypeOf ex Is InvalidOperationException) AndAlso (ex.Source = "System.Net.Http.Formatting" OrElse ex.Message.Contains("System.Net.Http.Formatting.resources"))
+                '解析异常也可能被本地化资源加载异常覆盖
+            End Try
+            Await TryRemoveAsync(Key).ConfigureAwait(False) 'VB 不支持在 Catch 中 Await
+            Return Nothing
+        End Function
+    End Class
     Private RequestClient As HttpClient = Nothing
+    Private DirectRequestClient As HttpClient = Nothing
     Private RequestClientLock As New Object
+
+    ''' <summary>
+    ''' 判断目标地址是否属于内置国内备用反代（直连即可，走系统代理/海外节点反而易 502）。
+    ''' </summary>
+    Friend Function ShouldBypassSystemProxy(Url As String) As Boolean
+        If String.IsNullOrEmpty(Url) Then Return False
+        Dim ProxyBase As String = Environment.GetEnvironmentVariable("PCL_CURSEFORGE_PROXY_BASE")
+        If String.IsNullOrWhiteSpace(ProxyBase) Then ProxyBase = ModDownload.BuiltinCurseForgeProxyBase
+        ProxyBase = ProxyBase.Trim().TrimEnd("/"c)
+        If ProxyBase = "" Then Return False
+        Return Url.StartsWith(ProxyBase & "/", StringComparison.OrdinalIgnoreCase) OrElse
+               String.Equals(Url, ProxyBase, StringComparison.OrdinalIgnoreCase)
+    End Function
 
 #End Region
 
@@ -1010,9 +1040,15 @@ NotSupportRange:
                 ResponseStream = Response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
                 If Settings.Get(Of Boolean)("SystemDebugDelay") Then Threading.Thread.Sleep(RandomInteger(50, 3000))
                 Dim ResponseBytes As Byte() = New Byte(16384) {}
-                HttpDataCount = ResponseStream.ReadAsync(ResponseBytes, 0, 16384, CancelToken.Token).GetResultWithTimeout(CancelToken, Timeout)
                 While (IsUnknownSize OrElse Th.DownloadUndone > 0) AndAlso '判断是否下载完成
-                            HttpDataCount > 0 AndAlso Not IsProgramEnding AndAlso State < NetState.Merging AndAlso (Not Th.Source.IsFailed OrElse Th.Source.SingleThread = Th)
+                            Not IsProgramEnding AndAlso State < NetState.Merging AndAlso (Not Th.Source.IsFailed OrElse Th.Source.SingleThread = Th)
+                    '读取
+                    Dim ReadCount As Integer = 16384
+                    Dim Remaining As Long = If(Check IsNot Nothing AndAlso Check.ActualSize >= 0, Check.ActualSize - Th.DownloadStart - Th.DownloadDone, Long.MaxValue)
+                    ReadCount = CInt(Math.Min(ReadCount - 1, Math.Max(0, Remaining))) + 1 '最多额外读取一个字节以探测超长响应
+                    HttpDataCount = ResponseStream.ReadAsync(ResponseBytes, 0, ReadCount, CancelToken.Token).GetResultWithTimeout(CancelToken, Timeout)
+                    If HttpDataCount > Remaining Then Throw New InvalidDataException($"将要下载的内容超过了要求的大小：{Check.ActualSize}")
+                    If HttpDataCount = 0 Then Exit While
                     '限速
                     While NetTaskSpeedLimitHigh > 0 AndAlso NetTaskSpeedLimitLeft <= 0
                         Threading.Thread.Sleep(16)
@@ -1052,8 +1088,10 @@ NotSupportRange:
                         '无数据，且已超时
                         Throw New TimeoutException("操作超时，无数据。")
                     End If
-                    HttpDataCount = ResponseStream.ReadAsync(ResponseBytes, 0, 16384, CancelToken.Token).GetResultWithTimeout(CancelToken, Timeout)
                 End While
+                If HttpDataCount = 0 AndAlso Check IsNot Nothing AndAlso Check.ActualSize > Th.DownloadStart + Th.DownloadDone Then
+                    Throw New InvalidDataException($"下载不完整：应下载 {Check.ActualSize - Th.DownloadStart} 字节，实际下载 {Th.DownloadDone} 字节。")
+                End If
 SourceBreak:
                 If State = NetState.Canceled OrElse (Th.Source.IsFailed AndAlso Th.Source.SingleThread <> Th) OrElse (Th.DownloadUndone > 0 AndAlso Not IsUnknownSize) Then
                     '被外部中断
@@ -1098,7 +1136,7 @@ SourceBreak:
             Th.Source.Ex = ex
             '根据情况判断，是否在多线程下禁用下载源（连续错误过多，或不支持断点续传）
             Dim IsRangeNotSupported As Boolean = TypeOf ex Is RangeNotSupportedException OrElse ex.Message.Contains("(416)")
-            If IsMergeFailure OrElse IsRangeNotSupported OrElse
+            If IsMergeFailure OrElse IsRangeNotSupported OrElse TypeOf ex Is InvalidDataException OrElse
                ex.Message.Contains("(502)") OrElse ex.Message.Contains("(404)") OrElse
                ex.Message.Contains("未能解析") OrElse ex.Message.Contains("无返回数据") OrElse ex.Message.Contains("空间不足") OrElse
                ((ex.Message.Contains("(403)") OrElse ex.Message.Contains("(429)")) AndAlso Not Th.Source.Url.Contains("bmclapi")) OrElse 'BMCLAPI 的部分源在高频率请求下会返回 403/429，所以不应因此禁用下载源
@@ -1863,10 +1901,10 @@ FinishExCatch:
     ''' <summary>
     ''' 是否有正在进行中、需要在任务管理页面显示的下载任务？
     ''' </summary>
-    Public Function HasDownloadingTask(Optional IgnoreCustomDownload As Boolean = False) As Boolean
+    Public Function HasDownloadingTask(Optional Filter As Func(Of LoaderBase, Boolean) = Nothing) As Boolean
         Return LoaderTaskbar.Any(
         Function(Task) Task.Show AndAlso Task.State = LoadState.Loading AndAlso
-                       (Not IgnoreCustomDownload OrElse Not Task.Name.ToString.Contains("自定义下载")))
+                       (Filter Is Nothing OrElse Filter(Task)))
     End Function
 
 #End Region

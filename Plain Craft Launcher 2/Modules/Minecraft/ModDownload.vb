@@ -383,7 +383,22 @@ Public Module ModDownload
         ''' 需要的最低 Forge 版本。空字符串为无限制，Nothing 为不兼容，“28.1.56” 表示版本号，“1161” 表示版本号的最后一位。
         ''' </summary>
         Public RequiredForgeVersion As String
+        ''' <summary>
+        ''' 兼容的 NeoForge 版本，格式同 RequiredForgeVersion。
+        ''' </summary>
+        Public RequiredNeoForgeVersion As String
     End Class
+
+    Private Sub SetOptiFineRequiredVersion(Entry As DlOptiFineListEntry, Raw As String)
+        Raw = Raw.Trim()
+        If Raw.Contains("N/A") Then Return
+        Dim Version = Raw.AfterFirst("Forge").TrimStart(" "c, "#"c)
+        If Raw.StartsWithF("NeoForge") Then
+            Entry.RequiredNeoForgeVersion = Version
+        Else
+            Entry.RequiredForgeVersion = Version
+        End If
+    End Sub
 
     ''' <summary>
     ''' OptiFine 版本列表，主加载器。
@@ -433,9 +448,8 @@ Public Module ModDownload
                     .ReleaseTime = {ReleaseTime(i).Split(".")(2), ReleaseTime(i).Split(".")(1), ReleaseTime(i).Split(".")(0)}.Join("/"c),
                     .IsPreview = Name(i).ContainsIgnoreCase("pre"),
                     .Inherit = Name(i).ToString.Split(" ")(0),
-                    .FileName = If(Name(i).ContainsIgnoreCase("pre"), "preview_", "") & "OptiFine_" & Name(i).Replace(" ", "_") & ".jar",
-                    .RequiredForgeVersion = Forge(i).Replace("Forge ", "").Replace("#", "")}
-                If Entry.RequiredForgeVersion.Contains("N/A") Then Entry.RequiredForgeVersion = Nothing
+                    .FileName = If(Name(i).ContainsIgnoreCase("pre"), "preview_", "") & "OptiFine_" & Name(i).Replace(" ", "_") & ".jar"}
+                SetOptiFineRequiredVersion(Entry, Forge(i))
                 Entry.InstanceName = Entry.Inherit & "-OptiFine_" & Name(i).AfterFirst(" ").Replace(" ", "_")
                 Versions.Add(Entry)
             Next
@@ -459,10 +473,9 @@ Public Module ModDownload
                     .ReleaseTime = "",
                     .IsPreview = Token("patch").ToString.ContainsIgnoreCase("pre"),
                     .Inherit = Token("mcversion").ToString,
-                    .FileName = Token("filename").ToString,
-                    .RequiredForgeVersion = If(Token("forge"), "").ToString.Replace("Forge ", "").Replace("#", "")
+                    .FileName = Token("filename").ToString
                 }
-                If Entry.RequiredForgeVersion.Contains("N/A") Then Entry.RequiredForgeVersion = Nothing
+                SetOptiFineRequiredVersion(Entry, If(Token("forge"), "").ToString)
                 Entry.InstanceName = Entry.Inherit & "-OptiFine_" & (Token("type").ToString & " " & Token("patch").ToString).Replace(".0 ", " ").Replace(" ", "_").Replace(Entry.Inherit & "_", "")
                 Versions.Add(Entry)
             Next
@@ -1323,25 +1336,50 @@ Public Module ModDownload
         Dim McimUrl As String = DlSourceModGet(Url)
         If McimUrl <> Url Then
             Dim IsCurseForge As Boolean = Url.Contains("api.curseforge.com")
-            '开源版没有 CurseForge 官方 Key，直接打官方 API 只会拿到 403，所以这时强制走镜像，不与官方竞速
+            '开源版没有 CurseForge 官方 Key，直接打官方 API 只会拿到 403，所以这里在 MCIM 镜像与内置备用反代之间对冲竞速（服务端持有 Key，客户端免 Key）
             If String.IsNullOrWhiteSpace(CurseForgeAPIKey) AndAlso IsCurseForge Then
-                Dim CfUrls As New List(Of (Url As String, Timeout As Integer)) From {
-                    (McimUrl, 10),
-                    (McimUrl, 15),
-                    (Url, 10)
-                }
+                Dim BackupCfUrl As String = DlSourceCurseForgeBackupGet(Url)
+                Const CfMirrorKey As String = "curseforge_mirror"
+                Dim PreferMcim As Boolean = True
+                Dim CachedCfWinner As (PreferMirror As Boolean, ExpireTick As Long) = Nothing
+                If ModSourceWinner.TryGetValue(CfMirrorKey, CachedCfWinner) AndAlso GetTimeMs() < CachedCfWinner.ExpireTick Then
+                    PreferMcim = CachedCfWinner.PreferMirror
+                End If
+                Dim PrimaryCfUrl As String = If(PreferMcim, McimUrl, BackupCfUrl)
+                Dim SecondaryCfUrl As String = If(PreferMcim, BackupCfUrl, McimUrl)
+                Dim HedgeDelayMs As Integer = If(PreferMcim, 1200, ModSourceHedgeDelayMs)
+
                 Dim CfErrors As New List(Of Exception)
-                For Each Source In CfUrls
+                Try
+                    Dim RaceResult = ExecuteHedgedJsonRequest(PrimaryCfUrl, SecondaryCfUrl, HedgeDelayMs, 12000, Method, Content, ContentType, ExternalCancelToken)
+                    Dim WinnerIsMcim As Boolean = If(RaceResult.UsedBackup, Not PreferMcim, PreferMcim)
+                    ModSourceWinner(CfMirrorKey) = (WinnerIsMcim, GetTimeMs() + ModSourceWinnerTtlMs)
+                    Return RaceResult.Token
+                Catch ex As OperationCanceledException
+                    Throw
+                Catch ex As Exception When ex.IsCanceled
+                    Throw
+                Catch ex As Exception
+                    CfErrors.Add(ex)
+                End Try
+
+                '对冲轮均失败时，执行一次顺序重试兜底
+                For Each FallbackCfUrl In {PrimaryCfUrl, SecondaryCfUrl}.Distinct()
                     If ExternalCancelToken.IsCancellationRequested Then Throw New OperationCanceledException(ExternalCancelToken)
                     Try
-                        Return NetRequestByClient(Source.Url, Method, Content, ContentType, Timeout:=Source.Timeout * 1000, Encoding:=Encoding.UTF8, RequireJson:=True, ExternalCancelToken:=ExternalCancelToken).DeserializeJson()
+                        Dim Parsed As JToken = NetRequestByClient(FallbackCfUrl, Method, Content, ContentType, Timeout:=15000, Encoding:=Encoding.UTF8, RequireJson:=True, ExternalCancelToken:=ExternalCancelToken).DeserializeJson()
+                        ModSourceWinner(CfMirrorKey) = (FallbackCfUrl = McimUrl, GetTimeMs() + ModSourceWinnerTtlMs)
+                        Return Parsed
                     Catch ex As OperationCanceledException
+                        Throw
+                    Catch ex As Exception When ex.IsCanceled
                         Throw
                     Catch ex As Exception
                         CfErrors.Add(ex)
                     End Try
                 Next
-                Throw New AggregateException(CfErrors)
+                Logger.Warn(New AggregateException(CfErrors), "CurseForge 镜像源与备用源请求全部失败")
+                Throw New Exception("CurseForge 镜像源与备用源暂时均不可用，请稍后再试；如需直连官方源，可在 PCLHarness\Secrets.json 中配置 CurseForgeApiKey。")
             End If
 
             '确定首选与备用顺序：优先命中短期胜出源记忆，否则遵循用户设置
@@ -1543,6 +1581,19 @@ Public Module ModDownload
     Public Function DlSourceModImageProxy(Original As String) As String
         Return "https://wsrv.nl/?w=100&h=100&fit=cover&output=webp&q=85&url=" & Uri.EscapeDataString(Original)
     End Function
+    Friend Const BuiltinCurseForgeProxyBase As String = "http://47.114.49.61:11080/curseforge"
+
+    ''' <summary>
+    ''' 将 CurseForge 官方 API 映射到 PCL Harness 内置备用反代（服务端持有 Key，客户端免 Key），
+    ''' 当 MCIM 镜像异常时自动兜底。支持环境变量 PCL_CURSEFORGE_PROXY_BASE 覆盖（供测试或自建节点使用）。
+    ''' </summary>
+    Friend Function DlSourceCurseForgeBackupGet(Original As String) As String
+        If String.IsNullOrEmpty(Original) OrElse Not Original.Contains("api.curseforge.com") Then Return Original
+        Dim CustomBase As String = Environment.GetEnvironmentVariable("PCL_CURSEFORGE_PROXY_BASE")
+        Dim ProxyBase As String = If(String.IsNullOrWhiteSpace(CustomBase), BuiltinCurseForgeProxyBase, CustomBase.Trim().TrimEnd("/"c))
+        Return Original.Replace("https://api.curseforge.com", ProxyBase).Replace("http://api.curseforge.com", ProxyBase)
+    End Function
+
     'Mod 下载源
     Public Function DlSourceModGet(Original As String) As String
         Return Original.

@@ -170,7 +170,11 @@ Friend Module ModSecret
             Application.Current.Resources("ColorBrushGray8") = New SolidColorBrush(ColorGray8)
             Application.Current.Resources("ColorBrushHalfWhite") = New SolidColorBrush(If(IsDarkMode, New MyColor(13, 255, 255, 255), New MyColor(34, 255, 255, 255)))
             Application.Current.Resources("ColorBrushHover") = New SolidColorBrush(If(IsDarkMode, New MyColor().FromHSL2(ColorHue, ColorSat * 0.4, 34), New MyColor().FromHSL2(ColorHue, 18, 90)))
+            Application.Current.Resources("ColorBrushRedBack") = New SolidColorBrush(If(IsDarkMode, New MyColor(128, 74, 43, 43), New MyColor(128, 251, 221, 221)))
+            Application.Current.Resources("ColorBrushYellowBack") = New SolidColorBrush(If(IsDarkMode, New MyColor(128, 70, 60, 20), New MyColor(128, 252, 244, 212)))
             Application.Current.Resources("ColorBrushBackgroundTransparentSidebar") = New SolidColorBrush(New MyColor(If(IsDarkMode, 241, 226), Color8))
+            Application.Current.Resources("ColorBrushCardBorder") = New SolidColorBrush(If(IsDarkMode, New MyColor(38, 255, 255, 255), New MyColor(16, Color1)))
+            Application.Current.Resources("ToolTipShadowBrush") = New SolidColorBrush(If(IsDarkMode, New MyColor(6, 9, 14), Color1))
             Application.Current.Resources("ColorBrushTitleBarIcon") = New SolidColorBrush(If(IsDarkMode, New MyColor(232, 236, 244), New MyColor(52, 62, 78)))
             '深色主题下阴影色必须用近黑，否则用浅色文字色会变成白色发光
             Application.Current.Resources("ColorObject1") = CType(If(IsDarkMode, New MyColor(6, 9, 14), Color1), Color)
@@ -216,9 +220,9 @@ Friend Module ModSecret
                 FrmMain.PanForm.Background = Brush
             ElseIf Settings.Get(Of Boolean)("UiBackgroundColorful") Then
                 Brush = New LinearGradientBrush With {.EndPoint = New Point(0.1, 1), .StartPoint = New Point(0.9, 0)}
-                Brush.GradientStops.Add(New GradientStop With {.Offset = -0.1, .Color = New MyColor().FromHSL2(ColorHue - 15, ColorSat * 0.8, 91)})
-                Brush.GradientStops.Add(New GradientStop With {.Offset = 0.4, .Color = New MyColor().FromHSL2(ColorHue, ColorSat * 0.8, 91)})
-                Brush.GradientStops.Add(New GradientStop With {.Offset = 1.1, .Color = New MyColor().FromHSL2(ColorHue + 15, ColorSat * 0.8, 91)})
+                Brush.GradientStops.Add(New GradientStop With {.Offset = -0.1, .Color = New MyColor().FromHSL2(ColorHue - 15, ColorSat * 0.7, 94)})
+                Brush.GradientStops.Add(New GradientStop With {.Offset = 0.4, .Color = New MyColor().FromHSL2(ColorHue, ColorSat * 0.7, 94)})
+                Brush.GradientStops.Add(New GradientStop With {.Offset = 1.1, .Color = New MyColor().FromHSL2(ColorHue + 15, ColorSat * 0.7, 94)})
                 FrmMain.PanForm.Background = Brush
             Else
                 FrmMain.PanForm.Background = New MyColor(245, 245, 245)

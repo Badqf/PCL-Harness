@@ -264,6 +264,27 @@ Public Module ModModpack
             "不兼容的加载器", "取消", $"不安装 {LoaderName} 并继续") = 1 Then Throw New OperationCanceledException
     End Sub
 
+    ''' <summary>
+    ''' 获取安装整合包时使用的版本名。
+    ''' </summary>
+    ''' <param name="AlwaysAsk">版本名可用时是否也弹窗确认。</param>
+    Public Function GetModpackInstanceName(InstanceName As String, Optional AlwaysAsk As Boolean = False) As String
+        Dim Folder = McFolderSelected & "versions"
+        Dim Prompt As String = ""
+        If New ValidateFolderName().Validate(InstanceName) = "" Then
+            Dim AvailableName = PathUtils.GetLastPart(PathUtils.GetNonConflictingPath(Path.Combine(Folder, InstanceName)))
+            If AvailableName <> InstanceName Then
+                Prompt = "版本名称重复，请确认新名称"
+                InstanceName = AvailableName
+            ElseIf Not AlwaysAsk Then
+                Return InstanceName
+            End If
+        End If
+        InstanceName = MyMsgBoxInput("输入版本名称", Prompt, InstanceName, New Collection(Of Validate) From {New ValidateFolderName(Folder)})
+        If String.IsNullOrEmpty(InstanceName) Then Throw New OperationCanceledException
+        Return InstanceName
+    End Function
+
 #Region "不同类型整合包的安装方法"
 
     'CurseForge
@@ -391,14 +412,14 @@ Public Module ModModpack
                     If FileList.ContainsKey(Id) Then Continue For
                     '可选 Mod 提示
                     If ModOptionalList.Contains(Id) Then
-                        If Not WantOptionalFile(OptionalFiles, Id.ToString, "是否要下载整合包中的可选文件 " & ModJson("displayName").ToString & "？") Then Continue For
+                        If Not WantOptionalFile(OptionalFiles, Id.ToString, "是否要下载整合包中的可选文件 " & ModJson("fileName").ToString & "？") Then Continue For
                     End If
                     '根据 modules 和文件名后缀判断资源类型
                     Dim TargetFolder As String, Type As ResourceTypes
                     If ModJson("modules").Any Then 'modules 可能返回 null（#1006）
                         Dim ModuleNames = CType(ModJson("modules"), JArray).Select(Function(l) l("name").ToString).ToList
                         If ModuleNames.Contains("META-INF") OrElse ModuleNames.Contains("mcmod.info") OrElse ModuleNames.Contains("fabric.mod.json") OrElse
-                            ModJson?("FileName")?.ToString.EndsWithF(".jar", True) Then
+                            ModJson?("fileName")?.ToString.EndsWithF(".jar", True) Then
                             TargetFolder = "mods" : Type = ResourceTypes.Mod
                         ElseIf ModuleNames.Contains("pack.mcmeta") Then
                             TargetFolder = "resourcepacks" : Type = ResourceTypes.ResourcePack

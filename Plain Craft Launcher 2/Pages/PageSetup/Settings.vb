@@ -133,9 +133,10 @@ Public Class Settings
         New Setting("ToolDownloadVersion", 1, Source:=Sources.Registry),
         New Setting("ToolDownloadTranslate", 0, Source:=Sources.Registry),
         New Setting("ToolDownloadTranslateV2", 1, Source:=Sources.Registry),
-        New Setting("ToolDownloadCert", False, Source:=Sources.Registry, OnChanged:=AddressOf ModNet.ShouldValidateSslCertificateOnLogin),
+        New Setting("ToolDownloadCert", True, Source:=Sources.Registry, OnChanged:=AddressOf ModNet.ShouldValidateSslCertificateOnLogin),
         New Setting("ToolDownloadMod", 2, Source:=Sources.Registry),
         New Setting("ToolModLocalNameStyle", 0, Source:=Sources.Registry),
+        New Setting("ToolDownloadTranslateDescription", True, Source:=Sources.Registry),
         New Setting("ToolUpdateRelease", False, Source:=Sources.Registry),
         New Setting("ToolUpdateSnapshot", False, Source:=Sources.Registry),
         New Setting("ToolUpdateReleaseLast", "", Source:=Sources.Registry),
@@ -209,6 +210,15 @@ Public Class Settings
         New Setting("VersionServerAuthName", "", Source:=Sources.Instance),
         New Setting("VersionServerAuthServer", "", Source:=Sources.Instance)
     }).ToDictionary(Function(e) e.Key)
+
+    ''' <summary>
+    ''' 可能影响安全性的设置列表。
+    ''' </summary>
+    Public Shared UnsafeSettings As String() = {
+        "LaunchAdvanceRun", "LaunchAdvanceJvm", "LaunchAdvanceGame", "UiCustomNet", "HintCustomCommand", "LaunchArgumentJavaAll", "LaunchArgumentJavaSelect",
+        "SystemSystemCache", "LaunchFolderSelect", "LaunchFolders", "ToolDownloadCert", "CacheAuthServerServer",
+        "VersionAdvanceRun", "VersionAdvanceJvm", "VersionAdvanceGame", "VersionArgumentJavaSelect", "VersionServerNide", "VersionServerAuthServer"
+    }
 
     Public Enum Sources
         Normal
@@ -315,6 +325,7 @@ Public Class Settings
         Dim Entry As Setting = Nothing
         If Not Entries.TryGetValue(Key, Entry) Then Throw New KeyNotFoundException("未找到设置项：" & Key)
         If Entry.Encrypted Then Throw New InvalidOperationException("禁止写入加密设置项：" & Key)
+        If UnsafeSettings.Contains(Key) AndAlso Not CustomEvent.SafetyConfirm("即将修改设置：" & Key & " → " & Value) Then Return
         [Set](Key, Value, Instance)
     End Sub
 

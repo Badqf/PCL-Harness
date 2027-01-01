@@ -1,12 +1,13 @@
 Public Class ResourceSearcher
-    Private Const RESULT_PAGE_SIZE = 40
-    Private Const MSG_NO_CHINESE_RESULT As String = "无搜索结果，请尝试搜索其英文名称"
+    Public Const RESULT_PAGE_SIZE = 40
+    Private Shared ReadOnly CurseForgeClassIds As New Dictionary(Of ResourceTypes, Integer) From {
+        {ResourceTypes.Mod, 6}, {ResourceTypes.ModPack, 4471}, {ResourceTypes.DataPack, 6945},
+        {ResourceTypes.Shader, 6552}, {ResourceTypes.ResourcePack, 12}, {ResourceTypes.Map, 17}}
 
     '输入
     Public Class SearchRequest
 
         '结果要求
-
         ''' <summary>
         ''' 结果存储器，会从中获取需加载的页面等。
         ''' 加载后也应输出到此处。
@@ -21,10 +22,8 @@ Public Class ResourceSearcher
         ''' </summary>
         Public ReadOnly Property CanContinue As Boolean
             Get
-                If Tag.StartsWithF("/") OrElse Not Sources.HasFlagF(ResourcePlatforms.CurseForge) Then Storage.CurseForgeTotal = 0
-                If Tag.EndsWithF("/") OrElse Not Sources.HasFlagF(ResourcePlatforms.Modrinth) Then Storage.ModrinthTotal = 0
-                If Storage.CurseForgeTotal = -1 OrElse Storage.ModrinthTotal = -1 Then Return True
-                Return Storage.CurseForgeOffset < Storage.CurseForgeTotal OrElse Storage.ModrinthOffset < Storage.ModrinthTotal
+                Return Storage.CurseForgeTotal = -1 OrElse Storage.ModrinthTotal = -1 OrElse
+                    Storage.CurseForgeOffset < Storage.CurseForgeTotal OrElse Storage.ModrinthOffset < Storage.ModrinthTotal
             End Get
         End Property
 
@@ -35,19 +34,33 @@ Public Class ResourceSearcher
         ''' </summary>
         Public Type As ResourceTypes
         ''' <summary>
-        ''' 筛选资源标签。空字符串代表不限制。格式例如 "406/worldgen"，分别是 CurseForge 和 Modrinth 的 ID。
+        ''' 筛选资源标签。格式例如 "406/worldgen"，分别是 CurseForge 和 Modrinth 的 ID。
         ''' </summary>
-        Public Tag As String = ""
+        Public Tags As String() = {}
+        Public ReadOnly Property CurseForgeTags As IEnumerable(Of String)
+            Get
+                Return Tags.Select(Function(t) t.BeforeFirst("/")).Where(Function(t) t <> "")
+            End Get
+        End Property
+        Public ReadOnly Property ModrinthTags As IEnumerable(Of String)
+            Get
+                Return Tags.Select(Function(t) t.AfterLast("/")).Where(Function(t) t <> "")
+            End Get
+        End Property
         ''' <summary>
         ''' 筛选 Mod 加载器类别。
         ''' <see cref="ModLoaders.None"/> 代表不筛选。
-        ''' 对于 Modrinth 请求，支持多个枚举值。
         ''' </summary>
         Public ModLoaders As ModLoaders = ModLoaders.None
         ''' <summary>
         ''' 筛选 MC 版本。
         ''' </summary>
-        Public GameVersion As String = Nothing
+        Public GameVersions As String() = {}
+        Public ReadOnly Property GameVersion As String
+            Get
+                Return If(GameVersions.Length = 1, GameVersions(0), Nothing)
+            End Get
+        End Property
         ''' <summary>
         ''' 搜索的初始内容。
         ''' </summary>
@@ -57,11 +70,11 @@ Public Class ResourceSearcher
         ''' </summary>
         Public Sources As ResourcePlatforms = ResourcePlatforms.Any
         ''' <summary>
-        ''' 是否跳过默认首页列表的本地磁盘缓存（用于手动强制刷新）。
+        ''' 是否跳过默认首页磁盘 SWR 缓存（手动刷新或后台静默刷新时为 True）。
         ''' </summary>
         Public BypassDiskCache As Boolean = False
         ''' <summary>
-        ''' 是否禁用双源渐进展示（等待所有源完成后一次性返回）。
+        ''' 是否禁用双源渐进展示（后台静默刷新等场景下等待全部来源完成后一次落盘）。
         ''' </summary>
         Public DisableProgressive As Boolean = False
         Public Sub New(Type As ResourceTypes, Storage As SearchResult, TargetResultCount As Integer)
@@ -72,50 +85,50 @@ Public Class ResourceSearcher
 
         '构造请求
 
+        Friend Function WithoutLoaderFilter() As SearchRequest
+            Dim Copy = DirectCast(MemberwiseClone(), SearchRequest)
+            Copy.ModLoaders = ModLoaders.None
+            Return Copy
+        End Function
+
         ''' <summary>
         ''' 获取对应的 CurseForge API 请求链接。
         ''' </summary>
-        Public Function GetCurseForgeAddress(SearchText As String, IgnoreModLoaderFilter As Boolean) As String
-            If Tag.StartsWithF("/") Then Storage.CurseForgeTotal = 0
+        Public Iterator Function GetCurseForgeAddresses(SearchText As String) As IEnumerable(Of String)
             '应用筛选参数
             Dim Address As String = $"https://api.curseforge.com/v1/mods/search?gameId=432&sortField=2&sortOrder=desc&pageSize={RESULT_PAGE_SIZE}"
-            Select Case Type
-                Case ResourceTypes.Mod
-                    Address += "&classId=6"
-                Case ResourceTypes.ModPack
-                    Address += "&classId=4471"
-                Case ResourceTypes.DataPack
-                    Address += "&classId=6945"
-                Case ResourceTypes.Shader
-                    Address += "&classId=6552"
-                Case ResourceTypes.ResourcePack
-                    Address += "&classId=12"
-            End Select
-            If Tag <> "" Then Address += "&categoryId=" & Tag.BeforeFirst("/")
-            If ModLoaders <> ModLoaders.None AndAlso Not IgnoreModLoaderFilter Then Address += "&modLoaderType=" & Resource.ToCurseForgeModLoaderType(ModLoaders.Flags.First)
-            If Not String.IsNullOrEmpty(GameVersion) Then Address += "&gameVersion=" & GameVersion
+            Dim ClassId As Integer
+            If CurseForgeClassIds.TryGetValue(Type, ClassId) Then Address += "&classId=" & ClassId
+            If ModLoaders <> ModLoaders.None Then
+                Address += "&modLoaderTypes=[" & ModLoaders.Flags.Select(Function(l) Resource.ToCurseForgeModLoaderType(l).ToString).Join(",") & "]"
+            End If
             If Not String.IsNullOrEmpty(SearchText) Then Address += "&searchFilter=" & StringUtils.UrlEscape(SearchText)
-            If Storage.CurseForgeOffset > 0 Then Address += "&index=" & Storage.CurseForgeOffset
-            Return Address
+            'CurseForge 的 categoryIds 取交集，逐个标签请求后合并；每次最多四个游戏版本
+            For Each Category In CurseForgeTags.DefaultIfEmpty()
+                For i = 0 To Math.Max(0, GameVersions.Length - 1) Step 4
+                    Dim Url = Address
+                    If Category IsNot Nothing Then Url += "&categoryId=" & Category
+                    If GameVersions.Any Then Url += "&gameVersions=" & StringUtils.UrlEscape(New JArray(GameVersions.Skip(i).Take(4)).ToString(Formatting.None))
+                    Yield Url
+                Next
+            Next
         End Function
         ''' <summary>
         ''' 获取对应的 Modrinth API 请求链接。
         ''' </summary>
-        Public Function GetModrinthAddress(SearchText As String, IgnoreModLoaderFilter As Boolean) As String
-            If Tag.EndsWithF("/") Then Storage.ModrinthTotal = 0
+        Public Function GetModrinthAddress(SearchText As String) As String
             '应用筛选参数
             Dim Address As String = $"https://api.modrinth.com/v2/search?limit={RESULT_PAGE_SIZE}&index=relevance"
             If Not String.IsNullOrEmpty(SearchText) Then Address += "&query=" & StringUtils.UrlEscape(SearchText)
             If Storage.ModrinthOffset > 0 Then Address += "&offset=" & Storage.ModrinthOffset
             'facets=[["categories:'game-mechanics'"],["categories:forge","categories:fabric"],["versions:1.19.3"],["project_type:mod"]]
-            Dim Facets As New List(Of String)
-            Facets.Add($"[""project_type:{Type.ToString.Lower}""]")
-            If Not String.IsNullOrEmpty(Tag) Then Facets.Add($"[""categories:'{Tag.AfterLast("/")}'""]")
-            If ModLoaders <> ModLoaders.None AndAlso Not IgnoreModLoaderFilter Then
-                Facets.Add($"[""categories:{ModLoaders.Flags.Select(Function(f) f.ToString.Lower).Join(""",""categories:")}""]")
+            Dim Facets As New JArray From {New JArray($"project_type:{Type.ToString.Lower}")}
+            If Tags.Any Then Facets.Add(New JArray(ModrinthTags.Select(Function(t) $"categories:{t}")))
+            If ModLoaders <> ModLoaders.None Then
+                Facets.Add(New JArray(ModLoaders.Flags.Select(Function(f) $"categories:{f.ToString.Lower}")))
             End If
-            If Not String.IsNullOrEmpty(GameVersion) Then Facets.Add($"[""versions:'{GameVersion}'""]")
-            Address += "&facets=[" & String.Join(",", Facets) & "]"
+            If GameVersions.Any Then Facets.Add(New JArray(GameVersions.Select(Function(v) $"versions:{v}")))
+            Address += "&facets=" & StringUtils.UrlEscape(Facets.ToString(Formatting.None))
             Return Address
         End Function
 
@@ -124,8 +137,8 @@ Public Class ResourceSearcher
             Dim request = TryCast(obj, SearchRequest)
             Return request IsNot Nothing AndAlso
                 Type = request.Type AndAlso TargetResultCount = request.TargetResultCount AndAlso
-                Tag = request.Tag AndAlso ModLoaders = request.ModLoaders AndAlso Sources = request.Sources AndAlso
-                GameVersion = request.GameVersion AndAlso SearchText = request.SearchText
+                Tags.SequenceEqual(request.Tags) AndAlso ModLoaders = request.ModLoaders AndAlso Sources = request.Sources AndAlso
+                GameVersions.SequenceEqual(request.GameVersions) AndAlso SearchText = request.SearchText
         End Function
         Public Shared Operator =(left As SearchRequest, right As SearchRequest) As Boolean
             Return EqualityComparer(Of SearchRequest).Default.Equals(left, right)
@@ -134,7 +147,7 @@ Public Class ResourceSearcher
             Return Not left = right
         End Operator
         Public Overrides Function GetHashCode() As Integer
-            Return (Type, Tag, ModLoaders, GameVersion, SearchText, Sources).GetHashCode()
+            Return (Type, Tags.Join(","), ModLoaders, GameVersions.Join(","), SearchText, Sources, TargetResultCount).GetHashCode()
         End Function
 
     End Class
@@ -146,6 +159,7 @@ Public Class ResourceSearcher
 
         Public CurseForgeOffset As Integer = 0
         Public CurseForgeTotal As Integer = -1
+        Public CurseForgePages As New Dictionary(Of String, (Offset As Integer, Total As Integer))
 
         Public ModrinthOffset As Integer = 0
         Public ModrinthTotal As Integer = -1
@@ -156,6 +170,11 @@ Public Class ResourceSearcher
         ''' 可供展示的所有工程的列表。
         ''' </summary>
         Public Results As New List(Of ResourceProject)
+        ''' <summary>
+        ''' 在本次搜索筛选后，各个 Project 实际支持的加载器。
+        ''' <para/>键为 <see cref="ResourceProject.Id"/>。
+        ''' </summary>
+        Public ProjectModLoaders As New Dictionary(Of String, ModLoaders)
         ''' <summary>
         ''' 当前的错误信息。如果没有则为 Nothing。
         ''' </summary>
@@ -222,11 +241,11 @@ Public Class ResourceSearcher
     Private Shared Function IsDefaultFirstPageRequest(Request As SearchRequest, RawSearchText As String, ExistingCount As Integer) As Boolean
         Return ExistingCount = 0 AndAlso
             String.IsNullOrEmpty(RawSearchText) AndAlso
-            String.IsNullOrEmpty(Request.GameVersion) AndAlso
-            String.IsNullOrEmpty(Request.Tag) AndAlso
+            (Request.GameVersions Is Nothing OrElse Request.GameVersions.Length = 0) AndAlso
+            (Request.Tags Is Nothing OrElse Request.Tags.Length = 0) AndAlso
             Request.ModLoaders = ModLoaders.None AndAlso
             Request.Sources = ResourcePlatforms.Any AndAlso
-            Request.TargetResultCount = RESULT_PAGE_SIZE
+            Request.TargetResultCount <= RESULT_PAGE_SIZE
     End Function
 
     Friend Shared Function TryLoadDefaultListCache(Type As ResourceTypes, Target As SearchResult, ByRef IsStale As Boolean) As Boolean
@@ -256,6 +275,18 @@ Public Class ResourceSearcher
                 Target.Results.AddRange(Loaded)
                 Target.CurseForgeOffset = If(Root("CurseForgeOffset") Is Nothing, 0, Root("CurseForgeOffset").ToObject(Of Integer)())
                 Target.CurseForgeTotal = If(Root("CurseForgeTotal") Is Nothing, -1, Root("CurseForgeTotal").ToObject(Of Integer)())
+                Target.CurseForgePages = New Dictionary(Of String, (Offset As Integer, Total As Integer))
+                Dim CfPagesObj As JObject = TryCast(Root("CurseForgePages"), JObject)
+                If CfPagesObj IsNot Nothing Then
+                    For Each Prop In CfPagesObj.Properties()
+                        Dim Pair = TryCast(Prop.Value, JObject)
+                        If Pair IsNot Nothing Then
+                            Target.CurseForgePages(Prop.Name) = (
+                                If(Pair("Offset") Is Nothing, 0, Pair("Offset").ToObject(Of Integer)()),
+                                If(Pair("Total") Is Nothing, -1, Pair("Total").ToObject(Of Integer)()))
+                        End If
+                    Next
+                End If
                 Target.ModrinthOffset = If(Root("ModrinthOffset") Is Nothing, 0, Root("ModrinthOffset").ToObject(Of Integer)())
                 Target.ModrinthTotal = If(Root("ModrinthTotal") Is Nothing, -1, Root("ModrinthTotal").ToObject(Of Integer)())
                 Target.ErrorMessage = Nothing
@@ -286,6 +317,13 @@ Public Class ResourceSearcher
                 Root("SavedUtc") = DateTime.UtcNow.ToString("o")
                 Root("CurseForgeOffset") = Source.CurseForgeOffset
                 Root("CurseForgeTotal") = Source.CurseForgeTotal
+                If Source.CurseForgePages IsNot Nothing AndAlso Source.CurseForgePages.Count > 0 Then
+                    Dim CfPagesObj As New JObject
+                    For Each kv In Source.CurseForgePages
+                        CfPagesObj(kv.Key) = New JObject From {{"Offset", kv.Value.Offset}, {"Total", kv.Value.Total}}
+                    Next
+                    Root("CurseForgePages") = CfPagesObj
+                End If
                 Root("ModrinthOffset") = Source.ModrinthOffset
                 Root("ModrinthTotal") = Source.ModrinthTotal
                 For Each Project In Source.Results
@@ -351,11 +389,9 @@ Public Class ResourceSearcher
     End Sub
 
     Private Shared Function DeduplicateResults(RawResults As List(Of ResourceProject), Existing As IEnumerable(Of ResourceProject)) As List(Of ResourceProject)
-        '将 CurseForge 排在 Modrinth 的前面，避免加载结束顺序不同导致排名不同
-        Dim Ordered = RawResults.Where(Function(x) x.Platform = ResourcePlatforms.CurseForge).Concat(RawResults.Where(Function(x) x.Platform <> ResourcePlatforms.CurseForge)).ToList()
-        '去重
+        '多标签、分批版本和中文直查可能命中同一项目，先按 ID 合并，再将 CurseForge 排在 Modrinth 前面做跨平台匹配
+        Dim Ordered = RawResults.DistinctBy(Function(p) p.Id).OrderByDescending(Function(p) p.Platform = ResourcePlatforms.CurseForge).ToList()
         Ordered = Ordered.Distinct(Function(a, b) a.IsLike(b)).ToList()
-        '与已有内容去重
         If Existing IsNot Nothing Then
             Dim ExistingList = Existing.ToList()
             Ordered = Ordered.Where(Function(r) Not ExistingList.Any(Function(b) r.IsLike(b))).ToList()
@@ -366,25 +402,28 @@ Public Class ResourceSearcher
     Private Shared Function SortProjectsByScore(Items As IEnumerable(Of ResourceProject), RequestType As ResourceTypes, RawSearchText As String, IsChineseSearch As Boolean) As List(Of ResourceProject)
         Dim ItemList = Items.ToList()
         If ItemList.Count = 0 Then Return ItemList
-        Dim Scores As New Dictionary(Of ResourceProject, Double)
+        Dim Scores As New Dictionary(Of ResourceProject, Double) '排序分
         Dim GetDownloadCountMult =
         Function(Project As ResourceProject) As Double
             Select Case RequestType
-                Case ResourceTypes.Mod, ResourceTypes.ModPack
-                    Return If(Project.Platform = ResourcePlatforms.CurseForge, 1, 5)
-                Case ResourceTypes.DataPack
-                    Return If(Project.Platform = ResourcePlatforms.CurseForge, 10, 1)
-                Case ResourceTypes.ResourcePack, ResourceTypes.Shader
+                Case ResourceTypes.ModPack
                     Return If(Project.Platform = ResourcePlatforms.CurseForge, 1, 4)
+                Case ResourceTypes.DataPack
+                    Return If(Project.Platform = ResourcePlatforms.CurseForge, 7, 1)
+                Case ResourceTypes.Mod, ResourceTypes.ResourcePack, ResourceTypes.Shader
+                    Return If(Project.Platform = ResourcePlatforms.CurseForge, 1, 2)
                 Case Else
                     Return 1
             End Select
         End Function
         If String.IsNullOrEmpty(RawSearchText) Then
+            '如果没有搜索文本，按下载量将结果排序
             For Each Result As ResourceProject In ItemList
                 Scores(Result) = Result.DownloadCount * GetDownloadCountMult(Result)
             Next
         Else
+            '如果有搜索文本，按关联度将结果排序
+            '排序分 = 搜索相对相似度 (1) + 下载量权重 (对数，10 亿时为 1) + 有中文名 (0.2)
             Dim SearchEntries As New List(Of SearchEntry(Of ResourceProject))
             For Each Result As ResourceProject In ItemList
                 Scores(Result) = If(Result.WikiId > 0, 0.2, 0) +
@@ -397,7 +436,7 @@ Public Class ResourceSearcher
             For Each OneResult In SearchResult
                 Scores(OneResult.Item) +=
                     If(OneResult.AbsoluteRight, 10, OneResult.Similarity) /
-                    If(SearchResult.First.AbsoluteRight, 10, SearchResult.First.Similarity)
+                    If(SearchResult.First.AbsoluteRight, 10, SearchResult.First.Similarity) '最高 1 分的相似度分
             Next
         End If
         Return Scores.OrderByDescending(Function(s) s.Value).Select(Function(r) r.Key).ToList()
@@ -405,11 +444,60 @@ Public Class ResourceSearcher
 
     Private Shared Function BuildPartialErrorMessage(Errors As IEnumerable(Of (Ex As Exception, Source As ResourcePlatforms))) As String
         If Errors.Any(Function(e) e.Source = ResourcePlatforms.CurseForge) Then
-            Return $"无法连接到 CurseForge，所以目前仅显示了来自 Modrinth 的内容，搜索结果可能不全。{vbCrLf}请稍后再试，或使用 VPN 改善网络环境。"
+            Return $"无法连接到 CurseForge，所以目前仅显示了来自 Modrinth 的内容，搜索结果可能不全。{vbCrLf}" &
+                If(Environment.OSVersion.Version.Major < 10, "CurseForge 官方已终止对老版本 Windows 的支持，需要升级 Windows 才能恢复。", "请稍后再试，或使用 VPN 改善网络环境。")
         Else
-            Return $"无法连接到 Modrinth，所以目前仅显示了来自 CurseForge 的内容，搜索结果可能不全。{vbCrLf}请稍后再试，或使用 VPN 改善网络环境。"
+            Return $"无法连接到 Modrinth，所以目前仅显示了来自 CurseForge 的内容，搜索结果可能不全。{vbCrLf}" &
+                "请稍后再试，或使用 VPN 改善网络环境。"
         End If
     End Function
+
+    Private Shared Sub TranslateProjectsAsync(Projects As IEnumerable(Of ResourceProject))
+        If Projects Is Nothing OrElse Not Settings.Get(Of Boolean)("ToolDownloadTranslateDescription") Then Return
+        Static CacheProject As New JsonConfigProvider(PathTemp & "Cache\ResourceTranslation.json")
+        Static AttemptedProject As New ConcurrentDictionary(Of (Key As String, Original As String), Boolean)
+        Dim PendingProject As New List(Of (Project As ResourceProject, Key As String))
+        For Each Project In Projects
+            If Project Is Nothing OrElse String.IsNullOrWhiteSpace(Project.Description) Then Continue For
+            Dim Key = $"{Project.Platform}:{Project.Id}"
+            Dim Entry = TryCast(CacheProject.Read(Of JToken)(Key, Nothing, False), JObject)
+            If Entry?("Original")?.ToString() = Project.Description AndAlso Not String.IsNullOrWhiteSpace(Entry("Text")?.ToString()) Then
+                Project.ChineseDescription = Entry("Text").ToString()
+            ElseIf AttemptedProject.TryAdd((Key, Project.Description), True) Then
+                PendingProject.Add((Project, Key))
+            End If
+        Next
+        For Each Batch In PendingProject.GroupBy(Function(p) p.Project.Platform)
+            RunInNewThread(
+            Sub()
+                Try
+                    '拼接请求
+                    Dim ProjectMap = Batch.ToDictionary(Function(p) p.Project.Id)
+                    Dim IsCF = Batch.Key = ResourcePlatforms.CurseForge
+                    Dim Url = "https://mod.mcimirror.top/translate/" & If(IsCF, "curseforge", "modrinth")
+                    Dim Body As New JObject
+                    If IsCF Then
+                        Body("modids") = JArray.FromObject(ProjectMap.Keys.Select(Function(Id) CInt(Id)))
+                    Else
+                        Body("project_ids") = JArray.FromObject(ProjectMap.Keys)
+                    End If
+                    Dim Results = JArray.Parse(NetRequestByClientRetry(Url, HttpMethod.Post, Content:=Body.ToString(), ContentType:="application/json", RequireJson:=True, Encoding:=Encoding.UTF8))
+                    Dim IdField = If(IsCF, "modid", "project_id")
+                    '处理结果
+                    For Each Result As JObject In Results
+                        Dim Target = ProjectMap.GetOrDefault(If(Result(IdField)?.ToString(), ""))
+                        If Target.Project Is Nothing Then Continue For
+                        Dim Translation As String = Result("translated")
+                        If String.IsNullOrWhiteSpace(Translation) OrElse Target.Project.Description <> CStr(Result("original")) Then Continue For
+                        Target.Project.SetTranslation(Translation)
+                        CacheProject.Set(Of JToken)(Target.Key, New JObject From {{"Original", Target.Project.Description}, {"Text", Translation}}, False)
+                    Next
+                Catch ex As Exception
+                    Logger.Warn(ex, $"获取 {Batch.Key} 资源中文简介失败")
+                End Try
+            End Sub, $"{Batch.Key} Translation")
+        Next
+    End Sub
 
 #End Region
 
@@ -421,45 +509,51 @@ Public Class ResourceSearcher
     End Function
     Private Shared Sub Run(Task As LoaderTask(Of SearchRequest, Integer))
         Dim Request As SearchRequest = Task.Input
+        If Task.IsCanceled Then Throw New OperationCanceledException '快速切换条件时，旧线程可能刚启动就读到了新请求
+        Dim IsLegacyForge = Request.ModLoaders = ModLoaders.Forge AndAlso Request.GameVersion IsNot Nothing AndAlso
+            McVersion.VersionToDrop(Request.GameVersion) < 140 '1.14 之前的 Forge 文件可能没有标注加载器，只放宽搜索条件，保留安装时所需的原始选择
+        If IsLegacyForge Then Request = Request.WithoutLoaderFilter()
+        Dim SearchThread = Thread.CurrentThread
         Dim Storage = Request.Storage '避免其他线程对 Request.Storage 重新进行了赋值
 
 #Region "前置检查"
 
+        If Not Request.Sources.HasFlagF(ResourcePlatforms.CurseForge) OrElse (Request.Tags.Any AndAlso Not Request.CurseForgeTags.Any) Then Storage.CurseForgeTotal = 0
+        If Request.Type = ResourceTypes.Map OrElse Not Request.Sources.HasFlagF(ResourcePlatforms.Modrinth) OrElse (Request.Tags.Any AndAlso Not Request.ModrinthTags.Any) Then Storage.ModrinthTotal = 0
         If Storage.Results.Count >= Request.TargetResultCount Then
             Logger.Info($"已有 {Storage.Results.Count} 个结果，多于所需的 {Request.TargetResultCount} 个结果，结束处理")
             Return
         ElseIf Not Request.CanContinue Then
-            If Not Storage.Results.Any() Then
-                Throw New Exception("没有符合条件的结果")
-            Else
-                Logger.Info($"已有 {Storage.Results.Count} 个结果，少于所需的 {Request.TargetResultCount} 个结果，但无法继续获取，结束处理")
-                Return
-            End If
+            If Not Storage.Results.Any() AndAlso Storage.ErrorMessage Is Nothing Then Storage.ErrorMessage = "所选来源不支持这些标签"
+            Return
         End If
 
 #End Region
 
-#Region "中文搜索"
+#Region "中文搜索与默认首页 SWR 缓存"
 
-        Dim RawSearchText As String = If(Request.SearchText, "").Trim
-        RawSearchText = RawSearchText.Lower
+        Dim RawSearchText As String = If(Request.SearchText, "").Trim.Lower
         Logger.Info($"工程列表搜索原始文本：{RawSearchText}")
         RawSearchText = StrConv(RawSearchText, VbStrConv.SimplifiedChinese) '繁体转简体
 
-        '默认首页列表优先命中磁盘 SWR 缓存（秒出列表 + 后台静默刷新）
         Dim IsDefaultFirstPage As Boolean = IsDefaultFirstPageRequest(Request, RawSearchText, Storage.Results.Count)
         If IsDefaultFirstPage AndAlso Not Request.BypassDiskCache Then
             Dim IsCacheStale As Boolean = False
             If TryLoadDefaultListCache(Request.Type, Storage, IsCacheStale) Then
-                PrefetchTopLogos(Storage.Results)
-                Task.Progress = 1
+                Dim CachedSnapshot As List(Of ResourceProject)
+                SyncLock Storage.SyncLockObj
+                    CachedSnapshot = New List(Of ResourceProject)(Storage.Results)
+                End SyncLock
+                PrefetchTopLogos(CachedSnapshot)
+                TranslateProjectsAsync(CachedSnapshot)
                 If IsCacheStale Then TriggerBackgroundCacheRefresh(Request.Type)
+                Task.Progress = 1
                 Return
             End If
         End If
 
         Dim IsChineseSearch As Boolean =
-            RawSearchText.RegexCheck("[\u4e00-\u9fbb]") AndAlso Not String.IsNullOrEmpty(RawSearchText) AndAlso
+            RawSearchText.RegexCheck("[\u4e00-\u9fbb]") AndAlso
             (Request.Type = ResourceTypes.Mod OrElse Request.Type = ResourceTypes.DataPack) '目前仅对 Mod 和数据包进行中文搜索，注意整合包的名称可能已经有中文了
         Dim CurseForgeAltSearchText As String = Nothing, ModrinthAltSearchText As String = Nothing, ModrinthSlugs As New List(Of String) '从中文转为英文的替代搜索内容
         If IsChineseSearch Then
@@ -511,7 +605,7 @@ Public Class ResourceSearcher
                 Next
             End Function
             'CurseForge
-            If Request.Sources.HasFlagF(ResourcePlatforms.CurseForge) Then
+            If Storage.CurseForgeTotal <> 0 Then
                 '数据库搜索
                 Static CurseForgeSearchEntries As List(Of SearchEntry(Of WikiEntry)) = GetSearchEntries(ResourcePlatforms.CurseForge).ToList()
                 Dim CurseForgeSearchResults = Search(CurseForgeSearchEntries, RawSearchText, 100, 0.25)
@@ -524,11 +618,11 @@ Public Class ResourceSearcher
                         MaxBy(Function(s) s.Item.Popularity) '然后从中选择最受欢迎的那一个
                     '后处理
                     CurseForgeAltSearchText = ExtractWords(CurseForgeTarget, ResourcePlatforms.CurseForge).Join(" ")
-                    Logger.Warn($"中文搜索关键词（CurseForge）：{CurseForgeAltSearchText}")
+                    Logger.Info($"中文搜索关键词（CurseForge）：{CurseForgeAltSearchText}")
                 End If
             End If
             'Modrinth
-            If Request.Sources.HasFlagF(ResourcePlatforms.Modrinth) Then
+            If Storage.ModrinthTotal <> 0 Then
                 '数据库搜索
                 Static ModrinthSearchEntries As List(Of SearchEntry(Of WikiEntry)) = GetSearchEntries(ResourcePlatforms.Modrinth).ToList()
                 Dim ModrinthSearchResults = Search(ModrinthSearchEntries, RawSearchText, 100, 0.25)
@@ -542,15 +636,18 @@ Public Class ResourceSearcher
                             WordWeights(Word) += Similarity * Result.Item.Popularity '权重 += 相似度 * 受欢迎程度
                         Next
                     Next
-                    ModrinthAltSearchText = WordWeights.MaxBy(Function(w) w.Value).Key
-                    Logger.Warn($"中文搜索关键词（Modrinth）：{ModrinthAltSearchText}")
+                    If WordWeights.Any Then ModrinthAltSearchText = WordWeights.MaxBy(Function(w) w.Value).Key
+                    Logger.Info($"中文搜索关键词（Modrinth）：{ModrinthAltSearchText}")
                     '直接请求工程
                     ModrinthSlugs = ModrinthSearchResults.Take(100).Select(Function(r) r.Item.Slugs(ResourcePlatforms.Modrinth)).ToList
                 End If
             End If
             '结束
-            If String.IsNullOrEmpty(CurseForgeAltSearchText) AndAlso String.IsNullOrEmpty(ModrinthAltSearchText) AndAlso Not ModrinthSlugs.Any Then
-                Throw New Exception(MSG_NO_CHINESE_RESULT)
+            If String.IsNullOrEmpty(CurseForgeAltSearchText) Then Storage.CurseForgeTotal = 0
+            If String.IsNullOrEmpty(ModrinthAltSearchText) Then Storage.ModrinthTotal = 0
+            If Not Request.CanContinue AndAlso Not ModrinthSlugs.Any Then
+                Storage.ErrorMessage = "无搜索结果，请尝试搜索其英文名称"
+                Return
             End If
         End If
         Task.Progress = 0.05
@@ -559,60 +656,62 @@ Public Class ResourceSearcher
 
         Dim RealResults As New List(Of ResourceProject)
 NextPage:
-        Dim RawResults As New List(Of ResourceProject)
+        Dim RawResults As List(Of ResourceProject)
 
 #Region "从 CurseForge 和 Modrinth 获取结果列表，存储于 RawResults"
 
         Dim WorkThreads As New List(Of Thread)
         Dim Errors As New ConcurrentBag(Of (Ex As Exception, Source As ResourcePlatforms))
-        Dim PendingCts As New CancellationTokenSource()
-        Dim HandedOffToWaiter As Boolean = False
+        Dim ModrinthOffset = Storage.ModrinthOffset
+        Dim SearchResults As New ConcurrentBag(Of ResourceProject)
+
+        Dim PendingCts As New CancellationTokenSource
         SyncLock Storage.SyncLockObj
             Storage.PendingCancel = PendingCts
             Storage.PendingPlatform = Nothing
-            Storage.LastCompletedPlatform = Nothing
-            Storage.PendingMergedCount = 0
             Storage.HasUnappliedMerge = False
         End SyncLock
+        Dim HandedOffToWaiter As Boolean = False
+        Dim CfStarted As Boolean = False, MrStarted As Boolean = False, MrGetStarted As Boolean = False
+        Dim CfDone As Integer = 0, MrDone As Integer = 0, MrGetDone As Integer = 0
 
-        '在 1.14-，部分老 Mod 没有设置支持的加载器，因此添加 Forge 筛选就会出现遗漏
-        '所以，在发起请求时不筛选加载器，然后在返回的结果中自行筛除不是 Forge 的 Mod
-        Dim IgnoreModLoaderFilter = Request.ModLoaders = ModLoaders.Forge AndAlso McVersion.VersionToDrop(Request.GameVersion) < 140
-        Dim SearchResults As New ConcurrentBag(Of ResourceProject)
-        Dim CfStarted As Boolean = False, CfDone As Integer = 0
-        Dim MrStarted As Boolean = False, MrDone As Integer = 0
-        Dim MrGetStarted As Boolean = False, MrGetDone As Integer = 0
         Try
 
             'CurseForge 搜索
-            If Request.Sources.HasFlagF(ResourcePlatforms.CurseForge) AndAlso
-               Not (Storage.CurseForgeTotal > -1 AndAlso Storage.CurseForgeTotal <= Storage.CurseForgeOffset) AndAlso '剩余的未显示的搜索结果不足
-               (Not IsChineseSearch OrElse (IsChineseSearch AndAlso Not String.IsNullOrEmpty(CurseForgeAltSearchText))) Then '如果是中文搜索，就只在有对应搜索关键词的时候才继续
+            If Storage.CurseForgeTotal = -1 OrElse Storage.CurseForgeOffset < Storage.CurseForgeTotal Then
                 CfStarted = True
                 WorkThreads.Add(RunInNewThread(
                 Sub()
                     Try
                         '获取工程列表
-                        Dim CurseForgeUrl As String = Request.GetCurseForgeAddress(If(CurseForgeAltSearchText, RawSearchText), IgnoreModLoaderFilter)
-                        Logger.Info($"开始 CurseForge 搜索：{CurseForgeUrl}")
-                        Dim RequestResult As JObject = DlModRequest(CurseForgeUrl, ExternalCancelToken:=PendingCts.Token)
                         Dim ProjectList As New List(Of ResourceProject)
-                        For Each JsonEntry As JObject In RequestResult("data")
-                            Dim Project As New ResourceProject(JsonEntry)
-                            If Request.Type = ResourceTypes.ResourcePack AndAlso Project.Tags.Contains("数据包") Then Continue For 'CurseForge 将一些数据包分类成了资源包
-                            If Request.Type <> ResourceTypes.Any AndAlso Not Project.Types.HasFlagF(Request.Type) Then Continue For '过滤分区不匹配的搜索结果（#8265）
-                            ProjectList.Add(Project)
+                        Dim Pages = New Dictionary(Of String, (Offset As Integer, Total As Integer))(Storage.CurseForgePages)
+                        For Each Url In Request.GetCurseForgeAddresses(If(CurseForgeAltSearchText, RawSearchText))
+                            If Task.IsCanceledWithThread(SearchThread) OrElse PendingCts.IsCancellationRequested Then Return
+                            Dim Page As (Offset As Integer, Total As Integer) = Pages.GetOrDefault(Url, (0, -1))
+                            If Page.Total >= 0 AndAlso Page.Offset >= Page.Total Then Continue For
+                            Dim CurseForgeUrl = Url & If(Page.Offset > 0, "&index=" & Page.Offset, "")
+                            Logger.Info($"开始 CurseForge 搜索：{CurseForgeUrl}")
+                            Dim RequestResult As JObject = DlModRequest(CurseForgeUrl, ExternalCancelToken:=PendingCts.Token)
+                            For Each JsonEntry As JObject In RequestResult("data")
+                                Dim Project As New ResourceProject(JsonEntry)
+                                If Request.Type = ResourceTypes.ResourcePack AndAlso Project.Tags.Contains("数据包") Then Continue For 'CurseForge 将一些数据包分类成了资源包
+                                If Request.Type <> ResourceTypes.Any AndAlso Not Project.Types.HasFlagF(Request.Type) Then Continue For '过滤分区不匹配的搜索结果（#8265）
+                                ProjectList.Add(Project)
+                            Next
+                            Dim Count = RequestResult("data").Count()
+                            Pages(Url) = (Page.Offset + Count, If(Count = 0, Page.Offset, RequestResult("pagination")("totalCount").ToObject(Of Integer)))
                         Next
                         '更新结果
                         ProjectList.ForEach(Sub(p) SearchResults.Add(p))
                         SyncLock Storage.SyncLockObj
-                            Storage.CurseForgeOffset += RequestResult("data").Count
-                            Storage.CurseForgeTotal = RequestResult("pagination")("totalCount").ToObject(Of Integer)
+                            Storage.CurseForgePages = Pages
+                            Storage.CurseForgeOffset = Pages.Values.Sum(Function(p) p.Offset)
+                            Storage.CurseForgeTotal = Pages.Values.Sum(Function(p) p.Total)
                         End SyncLock
                         Logger.Info($"从 CurseForge 搜索到了 {ProjectList.Count} 个工程（总计已获取 {Storage.CurseForgeOffset} 个，共 {Storage.CurseForgeTotal} 个）")
-                    Catch ex As OperationCanceledException
-                        Logger.Info("CurseForge 搜索已取消")
                     Catch ex As Exception
+                        If ex.IsCanceled OrElse PendingCts.IsCancellationRequested Then Return
                         Logger.Warn(ex, "CurseForge 搜索失败")
                         SyncLock Storage.SyncLockObj
                             Storage.CurseForgeTotal = -1
@@ -621,35 +720,29 @@ NextPage:
                     Finally
                         Interlocked.Exchange(CfDone, 1)
                     End Try
-                    If Task.Progress < 0.75 Then Task.Progress += 0.25 '可能重复加载多页，所以不能直接给够
+                    If Task.Progress < 0.65 Then Task.Progress = Math.Min(0.65, Task.Progress + 0.15) '可能重复加载多页，所以不能直接给够
                 End Sub, "CurseForge Search"))
             End If
 
             'Modrinth 搜索
-            If Request.Sources.HasFlagF(ResourcePlatforms.Modrinth) AndAlso
-               Not (Storage.ModrinthTotal > -1 AndAlso Storage.ModrinthTotal <= Storage.ModrinthOffset) AndAlso '剩余的未显示的搜索结果不足
-               (Not IsChineseSearch OrElse (IsChineseSearch AndAlso Not String.IsNullOrEmpty(ModrinthAltSearchText))) Then '如果是中文搜索，就只在有对应搜索关键词的时候才继续
+            If Storage.ModrinthTotal = -1 OrElse ModrinthOffset < Storage.ModrinthTotal Then
                 MrStarted = True
                 WorkThreads.Add(RunInNewThread(
                 Sub()
                     Try
-                        Dim ModrinthUrl As String = Request.GetModrinthAddress(If(ModrinthAltSearchText, RawSearchText), IgnoreModLoaderFilter)
+                        Dim ModrinthUrl As String = Request.GetModrinthAddress(If(ModrinthAltSearchText, RawSearchText))
                         Logger.Info($"开始 Modrinth 搜索：{ModrinthUrl}")
                         Dim RequestResult As JObject = DlModRequest(ModrinthUrl, ExternalCancelToken:=PendingCts.Token)
-                        Dim ProjectList As New List(Of ResourceProject)
-                        For Each JsonEntry As JObject In RequestResult("hits")
-                            ProjectList.Add(New ResourceProject(JsonEntry))
-                        Next
+                        Dim ProjectList = RequestResult("hits").Select(Function(p) New ResourceProject(CType(p, JObject))).ToList
                         '更新结果
                         ProjectList.ForEach(Sub(p) SearchResults.Add(p))
                         SyncLock Storage.SyncLockObj
-                            Storage.ModrinthOffset += RequestResult("hits").Count
-                            Storage.ModrinthTotal = RequestResult("total_hits").ToObject(Of Integer)
+                            Storage.ModrinthOffset += ProjectList.Count
+                            Storage.ModrinthTotal = If(ProjectList.Any, RequestResult("total_hits").ToObject(Of Integer), ModrinthOffset)
                         End SyncLock
                         Logger.Info($"从 Modrinth 搜索到了 {ProjectList.Count} 个工程（总计已获取 {Storage.ModrinthOffset} 个，共 {Storage.ModrinthTotal} 个）")
-                    Catch ex As OperationCanceledException
-                        Logger.Info("Modrinth 搜索已取消")
                     Catch ex As Exception
+                        If ex.IsCanceled OrElse PendingCts.IsCancellationRequested Then Return
                         Logger.Warn(ex, "Modrinth 搜索失败")
                         SyncLock Storage.SyncLockObj
                             Storage.ModrinthTotal = -1
@@ -658,14 +751,12 @@ NextPage:
                     Finally
                         Interlocked.Exchange(MrDone, 1)
                     End Try
-                    If Task.Progress < 0.75 Then Task.Progress += 0.25 '可能重复加载多页，所以不能直接给够
+                    If Task.Progress < 0.65 Then Task.Progress = Math.Min(0.65, Task.Progress + 0.15) '可能重复加载多页，所以不能直接给够
                 End Sub, "Modrinth Search"))
             End If
 
             'Modrinth 直接获取工程
-            If Request.Sources.HasFlagF(ResourcePlatforms.Modrinth) AndAlso
-               Not (Storage.ModrinthTotal > -1 AndAlso Storage.ModrinthTotal <= Storage.ModrinthOffset) AndAlso '剩余的未显示的搜索结果不足
-               ModrinthSlugs.Any Then '有直接获取的 Slug
+            If ModrinthSlugs.Any Then
                 MrGetStarted = True
                 WorkThreads.Add(RunInNewThread(
                 Sub()
@@ -673,46 +764,36 @@ NextPage:
                         Dim ModrinthUrl As String = $"https://api.modrinth.com/v2/projects?ids=[""{ModrinthSlugs.Join(""",""")}""]"
                         Logger.Info($"开始 Modrinth 直接获取：{ModrinthUrl}")
                         Dim ProjectList As New List(Of ResourceProject)
+                        Dim Tags = Request.ModrinthTags.ToList
                         For Each JsonEntry As JObject In DlModRequest(ModrinthUrl, ExternalCancelToken:=PendingCts.Token)
                             Dim Project As New ResourceProject(JsonEntry)
                             '应用筛选
                             If Request.Type <> ResourceTypes.Any AndAlso Not Project.Types.HasFlagF(Request.Type) Then Continue For
-                            If Not String.IsNullOrEmpty(Request.Tag) AndAlso
-                                Not JsonEntry("categories").Any(Function(c) c.ToString = Request.Tag.AfterLast("/")) Then Continue For 'Project.Tags 已经转换成中文了，只能从 json 判
-                            If Request.ModLoaders <> ModLoaders.None AndAlso Not IgnoreModLoaderFilter AndAlso
-                                Not Project.ModLoaders.Flags.Intersect(Request.ModLoaders.Flags).Any() Then Continue For
-                            If Not String.IsNullOrEmpty(Request.GameVersion) AndAlso
-                                Not Project.UnsafeGameVersions.Any(Function(d) d = Request.GameVersion) Then Continue For
+                            If Request.Tags.Any AndAlso Not JsonEntry("categories").Any(Function(c) Tags.Contains(c.ToString)) Then Continue For
+                            If Request.ModLoaders <> ModLoaders.None AndAlso (Project.ModLoaders And Request.ModLoaders) = 0 Then Continue For
+                            If Request.GameVersions.Any AndAlso Not Project.UnsafeGameVersions.Intersect(Request.GameVersions).Any Then Continue For
                             ProjectList.Add(Project)
                         Next
-                        If ProjectList.Any AndAlso Request.ModLoaders <> ModLoaders.None AndAlso Not IgnoreModLoaderFilter AndAlso
-                                Not String.IsNullOrEmpty(Request.GameVersion) Then
-                            Dim ProjectIds = ProjectList.Select(Function(p) p.Id).Join(""",""project_id:")
-                            Dim Loaders = Request.ModLoaders.Flags.Select(Function(f) f.ToString.Lower).Join(""",""categories:")
-                            Dim FilterUrl = $"https://api.modrinth.com/v2/search?limit={ProjectList.Count}&facets=" &
-                                $"[[""project_id:{ProjectIds}""],[""categories:{Loaders}""],[""versions:{Request.GameVersion}""]]"
-                            Dim MatchedIds = DlModRequest(FilterUrl, ExternalCancelToken:=PendingCts.Token)("hits").Select(Function(h) h("project_id").ToString).ToList
-                            ProjectList.KeepIf(Function(p) MatchedIds.Contains(p.Id))
-                        End If
                         '更新结果
                         ProjectList.ForEach(Sub(p) SearchResults.Add(p))
                         Logger.Info($"从 Modrinth 直接获取到了 {ProjectList.Count} 个工程")
-                        ModrinthSlugs.Clear() '防止重试/加载下一页时重复获取
-                    Catch ex As OperationCanceledException
-                        Logger.Info("Modrinth 直接获取已取消")
                     Catch ex As Exception
+                        If ex.IsCanceled OrElse PendingCts.IsCancellationRequested Then Return
                         Logger.Warn(ex, "Modrinth 直接获取失败")
                         Errors.Add((ex, ResourcePlatforms.Modrinth))
                     Finally
                         Interlocked.Exchange(MrGetDone, 1)
                     End Try
-                    If Task.Progress < 0.75 Then Task.Progress += 0.25 '可能重复加载多页，所以不能直接给够
+                    If Task.Progress < 0.65 Then Task.Progress = Math.Min(0.65, Task.Progress + 0.15) '可能重复加载多页，所以不能直接给够
                 End Sub, "Modrinth Get"))
             End If
 
             '双源渐进等待：首源返回后给予另一源 ProgressiveGraceMs 宽限窗口；超时则先展示首源，慢源在后台合入
+            '（当需要针对特定 MC 版本拉取 Modrinth 版本列表校验加载器时，等待双源结束再筛选）
+            Dim NeedsModrinthVersionFilter As Boolean = Request.GameVersions.Any AndAlso (Request.Type = ResourceTypes.Mod OrElse Request.Type = ResourceTypes.ModPack)
             Dim AllowProgressive As Boolean =
                 Not Request.DisableProgressive AndAlso
+                Not NeedsModrinthVersionFilter AndAlso
                 WorkThreads.Count >= 2 AndAlso
                 Storage.Results.Count = 0 AndAlso
                 RealResults.Count = 0
@@ -722,7 +803,7 @@ NextPage:
                 Do
                     If Task.IsCanceled Then
                         PendingCts.Cancel()
-                        Return
+                        Throw New OperationCanceledException
                     End If
                     Dim AllDone As Boolean = WorkThreads.All(Function(t) Not t.IsAlive)
                     If AllDone Then Exit Do
@@ -746,122 +827,168 @@ NextPage:
                     Thread.Join()
                     If Task.IsCanceled Then
                         PendingCts.Cancel()
-                        Return
+                        Throw New OperationCanceledException
                     End If
                 Next
             End If
 
             RawResults = New List(Of ResourceProject)(SearchResults)
 
-            '仅保留兼容 Forge 的 Mod，或老版本中没有标注任何 Mod Loader 的 Mod
-            If IgnoreModLoaderFilter Then
-                RawResults.KeepIf(Function(p) p.ModLoaders = ModLoaders.None OrElse p.ModLoaders.HasFlagF(ModLoaders.Forge))
-            End If
-
             If EarlyDeliver AndAlso RawResults.Any() Then
                 '阶段 1：先展示已完成来源，后台等待慢源完成后合入
                 Dim Phase1Unique = DeduplicateResults(RawResults, Storage.Results)
-                Dim Phase1Sorted = SortProjectsByScore(Phase1Unique, Request.Type, RawSearchText, IsChineseSearch)
-                Dim StillWaitingCf As Boolean = CfStarted AndAlso Volatile.Read(CfDone) = 0
-                Dim StillWaitingMr As Boolean = (MrStarted AndAlso Volatile.Read(MrDone) = 0) OrElse (MrGetStarted AndAlso Volatile.Read(MrGetDone) = 0)
-                Dim PendingPlat As ResourcePlatforms? = Nothing
-                If StillWaitingCf AndAlso Not StillWaitingMr Then
-                    PendingPlat = ResourcePlatforms.CurseForge
-                ElseIf StillWaitingMr AndAlso Not StillWaitingCf Then
-                    PendingPlat = ResourcePlatforms.Modrinth
+                If IsLegacyForge Then
+                    Phase1Unique.KeepIf(
+                    Function(p)
+                        Dim Loaders = Storage.ProjectModLoaders.GetOrDefault(p.Id, p.ModLoaders)
+                        Return Loaders = ModLoaders.None OrElse Loaders.HasFlagF(ModLoaders.Forge)
+                    End Function)
                 End If
-                SyncLock Storage.SyncLockObj
-                    Storage.Results.AddRange(Phase1Sorted)
-                    Storage.PendingPlatform = PendingPlat
-                    Storage.ErrorMessage = Nothing
-                End SyncLock
-                Logger.Info($"渐进展示：{PendingPlat} 仍在加载，先行返回 {Phase1Sorted.Count} 个结果")
-                PrefetchTopLogos(Phase1Sorted)
+                If Phase1Unique.Any() Then
+                    Dim Phase1Sorted = SortProjectsByScore(Phase1Unique, Request.Type, RawSearchText, IsChineseSearch)
+                    Dim StillWaitingCf As Boolean = CfStarted AndAlso Volatile.Read(CfDone) = 0
+                    Dim StillWaitingMr As Boolean = (MrStarted AndAlso Volatile.Read(MrDone) = 0) OrElse (MrGetStarted AndAlso Volatile.Read(MrGetDone) = 0)
+                    Dim PendingPlat As ResourcePlatforms? = Nothing
+                    If StillWaitingCf AndAlso Not StillWaitingMr Then
+                        PendingPlat = ResourcePlatforms.CurseForge
+                    ElseIf StillWaitingMr AndAlso Not StillWaitingCf Then
+                        PendingPlat = ResourcePlatforms.Modrinth
+                    End If
+                    SyncLock Storage.SyncLockObj
+                        Storage.Results.AddRange(Phase1Sorted)
+                        Storage.PendingPlatform = PendingPlat
+                        Storage.ErrorMessage = Nothing
+                    End SyncLock
+                    Logger.Info($"渐进展示：{PendingPlat} 仍在加载，先行返回 {Phase1Sorted.Count} 个结果")
+                    PrefetchTopLogos(Phase1Sorted)
+                    TranslateProjectsAsync(Phase1Sorted)
 
-                HandedOffToWaiter = True
-                Dim WaitThreadsSnapshot = WorkThreads.ToList()
-                Dim CapturedStorage = Storage
-                Dim CapturedCts = PendingCts
-                Dim CapturedRequest = Request
-                Dim CapturedRawSearch = RawSearchText
-                Dim CapturedIsChinese = IsChineseSearch
-                Dim CapturedIsDefaultFirstPage = IsDefaultFirstPage
-                Dim CapturedIgnoreLoader = IgnoreModLoaderFilter
-                RunInNewThread(
-                Sub()
-                    Try
-                        For Each Th In WaitThreadsSnapshot
-                            Th.Join()
-                        Next
-                        If CapturedCts.IsCancellationRequested Then Return
-                        Dim AllRaw As New List(Of ResourceProject)(SearchResults)
-                        If CapturedIgnoreLoader Then
-                            AllRaw.KeepIf(Function(p) p.ModLoaders = ModLoaders.None OrElse p.ModLoaders.HasFlagF(ModLoaders.Forge))
-                        End If
-                        Dim AddedCount As Integer = 0
-                        Dim FinalErrMsg As String = Nothing
-                        Dim Callback As Action(Of SearchResult, Integer, String) = Nothing
-                        Dim SortedMerged As List(Of ResourceProject) = Nothing
-                        SyncLock CapturedStorage.SyncLockObj
+                    HandedOffToWaiter = True
+                    Dim WaitThreadsSnapshot = WorkThreads.ToList()
+                    Dim CapturedStorage = Storage
+                    Dim CapturedCts = PendingCts
+                    Dim CapturedRequest = Request
+                    Dim CapturedRawSearch = RawSearchText
+                    Dim CapturedIsChinese = IsChineseSearch
+                    Dim CapturedIsDefaultFirstPage = IsDefaultFirstPage
+                    Dim CapturedLegacyForge = IsLegacyForge
+                    RunInNewThread(
+                    Sub()
+                        Try
+                            For Each Th In WaitThreadsSnapshot
+                                Th.Join()
+                            Next
                             If CapturedCts.IsCancellationRequested Then Return
-                            Dim NewlyAdded = DeduplicateResults(AllRaw, CapturedStorage.Results)
-                            AddedCount = NewlyAdded.Count
-                            If AddedCount > 0 Then
-                                Dim Combined As New List(Of ResourceProject)(CapturedStorage.Results)
-                                Combined.AddRange(NewlyAdded)
-                                SortedMerged = SortProjectsByScore(Combined, CapturedRequest.Type, CapturedRawSearch, CapturedIsChinese)
-                                CapturedStorage.Results.Clear()
-                                CapturedStorage.Results.AddRange(SortedMerged)
-                                CapturedStorage.PendingMergedCount = AddedCount
-                                CapturedStorage.HasUnappliedMerge = True
+                            Dim AllRaw As New List(Of ResourceProject)(SearchResults)
+                            Dim AddedCount As Integer = 0
+                            Dim FinalErrMsg As String = Nothing
+                            Dim Callback As Action(Of SearchResult, Integer, String) = Nothing
+                            Dim SortedMerged As List(Of ResourceProject) = Nothing
+                            Dim NewlyAdded As List(Of ResourceProject) = Nothing
+                            SyncLock CapturedStorage.SyncLockObj
+                                If CapturedCts.IsCancellationRequested Then Return
+                                NewlyAdded = DeduplicateResults(AllRaw, CapturedStorage.Results)
+                                If CapturedLegacyForge Then
+                                    NewlyAdded.KeepIf(
+                                    Function(p)
+                                        Dim Loaders = CapturedStorage.ProjectModLoaders.GetOrDefault(p.Id, p.ModLoaders)
+                                        Return Loaders = ModLoaders.None OrElse Loaders.HasFlagF(ModLoaders.Forge)
+                                    End Function)
+                                End If
+                                AddedCount = NewlyAdded.Count
+                                If AddedCount > 0 Then
+                                    Dim Combined As New List(Of ResourceProject)(CapturedStorage.Results)
+                                    Combined.AddRange(NewlyAdded)
+                                    SortedMerged = SortProjectsByScore(Combined, CapturedRequest.Type, CapturedRawSearch, CapturedIsChinese)
+                                    CapturedStorage.Results.Clear()
+                                    CapturedStorage.Results.AddRange(SortedMerged)
+                                    CapturedStorage.PendingMergedCount = AddedCount
+                                    CapturedStorage.HasUnappliedMerge = True
+                                End If
+                                CapturedStorage.LastCompletedPlatform = CapturedStorage.PendingPlatform
+                                CapturedStorage.PendingPlatform = Nothing
+                                If Not Errors.IsEmpty Then
+                                    FinalErrMsg = BuildPartialErrorMessage(Errors)
+                                    CapturedStorage.ErrorMessage = FinalErrMsg
+                                Else
+                                    CapturedStorage.ErrorMessage = Nothing
+                                End If
+                                Callback = CapturedStorage.OnBackgroundSourceDone
+                            End SyncLock
+                            If SortedMerged IsNot Nothing Then PrefetchTopLogos(SortedMerged)
+                            If NewlyAdded IsNot Nothing AndAlso NewlyAdded.Any() Then TranslateProjectsAsync(NewlyAdded)
+                            If CapturedIsDefaultFirstPage AndAlso Errors.IsEmpty AndAlso CapturedStorage.Results.Any() Then
+                                SaveDefaultListCache(CapturedRequest.Type, CapturedStorage)
                             End If
-                            CapturedStorage.LastCompletedPlatform = CapturedStorage.PendingPlatform
-                            CapturedStorage.PendingPlatform = Nothing
-                            If Not Errors.IsEmpty Then
-                                FinalErrMsg = BuildPartialErrorMessage(Errors)
-                                CapturedStorage.ErrorMessage = FinalErrMsg
-                            Else
-                                CapturedStorage.ErrorMessage = Nothing
-                            End If
-                            Callback = CapturedStorage.OnBackgroundSourceDone
-                        End SyncLock
-                        If SortedMerged IsNot Nothing Then PrefetchTopLogos(SortedMerged)
-                        If CapturedIsDefaultFirstPage AndAlso Errors.IsEmpty AndAlso CapturedStorage.Results.Any() Then
-                            SaveDefaultListCache(CapturedRequest.Type, CapturedStorage)
-                        End If
-                        Logger.Info($"后台补充源完成：新增 {AddedCount} 个结果，错误={If(FinalErrMsg, "无")}")
-                        Callback?.Invoke(CapturedStorage, AddedCount, FinalErrMsg)
-                    Catch ex As Exception
-                        Logger.Warn(ex, "后台补充源合并失败")
-                        Dim Callback As Action(Of SearchResult, Integer, String) = Nothing
-                        SyncLock CapturedStorage.SyncLockObj
-                            CapturedStorage.PendingPlatform = Nothing
-                            Callback = CapturedStorage.OnBackgroundSourceDone
-                        End SyncLock
-                        Callback?.Invoke(CapturedStorage, 0, Nothing)
-                    End Try
-                End Sub, "ResourceSearch DeferredMerge")
-                Return
+                            Logger.Info($"后台补充源完成：新增 {AddedCount} 个结果，错误={If(FinalErrMsg, "无")}")
+                            Callback?.Invoke(CapturedStorage, AddedCount, FinalErrMsg)
+                        Catch ex As Exception
+                            Logger.Warn(ex, "后台补充源合并失败")
+                            Dim Callback As Action(Of SearchResult, Integer, String) = Nothing
+                            SyncLock CapturedStorage.SyncLockObj
+                                CapturedStorage.PendingPlatform = Nothing
+                                Callback = CapturedStorage.OnBackgroundSourceDone
+                            End SyncLock
+                            Callback?.Invoke(CapturedStorage, 0, Nothing)
+                        End Try
+                    End Sub, "ResourceSearch DeferredMerge")
+                    Return
+                End If
             End If
+
+            '汇总 Modrinth 项目，筛选指定 MC 版本下实际支持的加载器（#9426）
+            RawResults = RawResults.DistinctBy(Function(p) p.Id).ToList
+            Try
+                If NeedsModrinthVersionFilter Then
+                    Dim ProjectIds = RawResults.Where(Function(p) p.Platform = ResourcePlatforms.Modrinth).Select(Function(p) p.Id).ToList
+                    Dim Versions As New List(Of JToken)
+                    For i = 0 To ProjectIds.Count - 1 Step 100 '每次最多获取 100 个工程
+                        Dim Url = "https://api.modrinth.com/v2/versions?include_changelog=false&project_ids=" &
+                            StringUtils.UrlEscape(New JArray(ProjectIds.Skip(i).Take(100)).ToString(Newtonsoft.Json.Formatting.None)) &
+                            "&game_versions=" & StringUtils.UrlEscape(New JArray(Request.GameVersions).ToString(Newtonsoft.Json.Formatting.None))
+                        Versions.AddRange(CType(DlModRequest(Url, ExternalCancelToken:=PendingCts.Token), JArray))
+                        Task.Progress = Math.Min(0.95, Task.Progress + 0.1)
+                    Next
+                    Dim VersionsByProject = Versions.ToLookup(Function(v) v("project_id").ToString)
+                    RawResults.KeepIf(
+                    Function(p)
+                        If p.Platform <> ResourcePlatforms.Modrinth Then Return True
+                        If Not VersionsByProject.Contains(p.Id) Then Return False
+                        Dim Loaders = VersionsByProject(p.Id).SelectMany(Function(v) v("loaders")).Select(Function(l) l.ToString).ToList
+                        Dim FilteredLoaders = Resource.ParseModLoaders(Loaders)
+                        Storage.ProjectModLoaders(p.Id) = FilteredLoaders
+                        Return Request.ModLoaders = ModLoaders.None OrElse (FilteredLoaders And Request.ModLoaders) <> ModLoaders.None
+                    End Function)
+                End If
+            Catch ex As Exception When Not ex.IsCanceled
+                Logger.Warn(ex, "Modrinth 版本筛选失败")
+                Storage.ModrinthOffset = ModrinthOffset
+                Storage.ModrinthTotal = -1
+                RawResults.KeepIf(Function(p) p.Platform <> ResourcePlatforms.Modrinth)
+                Errors.Add((ex, ResourcePlatforms.Modrinth))
+            End Try
+            If IsLegacyForge Then
+                RawResults.KeepIf(
+                Function(p)
+                    Dim Loaders = Storage.ProjectModLoaders.GetOrDefault(p.Id, p.ModLoaders)
+                    Return Loaders = ModLoaders.None OrElse Loaders.HasFlagF(ModLoaders.Forge)
+                End Function)
+            End If
+            ModrinthSlugs.Clear()
+            If Task.IsCanceled Then Throw New OperationCanceledException
 
             '确保存在结果
             Storage.ErrorMessage = Nothing
             If Not RawResults.Any() Then
                 If Errors.Any() Then
                     Throw Errors.First.Ex
-                Else
-                    If IsChineseSearch AndAlso Not (Request.Type = ResourceTypes.Mod OrElse Request.Type = ResourceTypes.DataPack) Then
-                        Throw New Exception(MSG_NO_CHINESE_RESULT)
-                    ElseIf Request.Sources = ResourcePlatforms.CurseForge AndAlso Request.Tag.StartsWithF("/") Then
-                        Throw New Exception("CurseForge 不兼容所选的类型")
-                    ElseIf Request.Sources = ResourcePlatforms.Modrinth AndAlso Request.Tag.EndsWithF("/") Then
-                        Throw New Exception("Modrinth 不兼容所选的类型")
-                    Else
-                        Throw New Exception("没有搜索结果")
-                    End If
+                ElseIf Request.CanContinue Then
+                    GoTo NextPage '当前批次可能被版本筛选全部排除
+                ElseIf Not RealResults.Any() AndAlso Not Storage.Results.Any() Then
+                    Storage.ErrorMessage = "没有搜索结果"
+                    Return
                 End If
             ElseIf Errors.Any() Then
-                '有结果但是有错误
                 Storage.ErrorMessage = BuildPartialErrorMessage(Errors)
             End If
 
@@ -882,7 +1009,6 @@ NextPage:
 #Region "提取非重复项，存储于 RealResults"
 
         RawResults = DeduplicateResults(RawResults, RealResults.Concat(Storage.Results))
-        '加入列表
         RealResults.AddRange(RawResults)
         Logger.Info($"去重、筛选后累计新增结果 {RealResults.Count} 个（目前已有结果 {Storage.Results.Count} 个）")
 
@@ -905,7 +1031,6 @@ NextPage:
 #Region "将结果排序并添加"
 
         Dim SortedReal = SortProjectsByScore(RealResults, Request.Type, RawSearchText, IsChineseSearch)
-        '根据排序分得出结果并添加
         If Task.IsCanceled Then Throw New OperationCanceledException '#8246
         SyncLock Storage.SyncLockObj
             Storage.Results.AddRange(SortedReal)
@@ -914,6 +1039,12 @@ NextPage:
         If IsDefaultFirstPage AndAlso Errors.IsEmpty AndAlso Storage.Results.Any() Then
             SaveDefaultListCache(Request.Type, Storage)
         End If
+
+#End Region
+
+#Region "翻译新增的搜索结果"
+
+        TranslateProjectsAsync(RealResults)
 
 #End Region
 

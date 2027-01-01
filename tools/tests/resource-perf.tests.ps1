@@ -287,6 +287,34 @@ try {
     $proxyUrl = [string]$proxyMethod.Invoke($null, @('https://cdn.modrinth.com/data/test/icon.png'))
     Check 'T2-image-proxy-resized-webp' ($proxyUrl.Contains('w=100') -and $proxyUrl.Contains('h=100') -and $proxyUrl.Contains('fit=cover') -and $proxyUrl.Contains('output=webp')) $proxyUrl
 
+    # ---------------- T2b: CurseForge Backup Proxy URL & System Proxy Bypass ----------------
+    $cfBackupMethod = $modDlType.GetMethod('DlSourceCurseForgeBackupGet', $flags)
+    $modNetType = $asm.GetType('PCL.ModNet')
+    $bypassProxyMethod = $modNetType.GetMethod('ShouldBypassSystemProxy', $flags)
+    $oldCfProxyEnv = $env:PCL_CURSEFORGE_PROXY_BASE
+    try {
+        Remove-Item Env:\PCL_CURSEFORGE_PROXY_BASE -ErrorAction SilentlyContinue
+        $cfMapped = [string]$cfBackupMethod.Invoke($null, @('https://api.curseforge.com/v1/mods/search?gameId=432&classId=17'))
+        $mrUnchanged = [string]$cfBackupMethod.Invoke($null, @('https://api.modrinth.com/v2/search?limit=1'))
+        $bpBackup = [bool]$bypassProxyMethod.Invoke($null, @('http://47.114.49.61:11080/curseforge/v1/mods/search?gameId=432&classId=17'))
+        $bpOfficial = [bool]$bypassProxyMethod.Invoke($null, @('https://api.curseforge.com/v1/mods/search?gameId=432'))
+        $bpMcim = [bool]$bypassProxyMethod.Invoke($null, @('https://mod.mcimirror.top/curseforge/v1/mods/search'))
+        $env:PCL_CURSEFORGE_PROXY_BASE = 'http://127.0.0.1:9999/cf/'
+        $cfCustom = [string]$cfBackupMethod.Invoke($null, @('https://api.curseforge.com/v1/mods/238222'))
+        Check 'T2b-curseforge-backup-proxy-url' (
+            $cfMapped -eq 'http://47.114.49.61:11080/curseforge/v1/mods/search?gameId=432&classId=17' -and
+            $mrUnchanged -eq 'https://api.modrinth.com/v2/search?limit=1' -and
+            $cfCustom -eq 'http://127.0.0.1:9999/cf/v1/mods/238222' -and
+            $bpBackup -and (-not $bpOfficial) -and (-not $bpMcim)
+        ) ('mapped=' + $cfMapped + ' mr=' + $mrUnchanged + ' custom=' + $cfCustom + ' bp=' + $bpBackup + '/' + $bpOfficial + '/' + $bpMcim)
+    } finally {
+        if ($null -eq $oldCfProxyEnv) {
+            Remove-Item Env:\PCL_CURSEFORGE_PROXY_BASE -ErrorAction SilentlyContinue
+        } else {
+            $env:PCL_CURSEFORGE_PROXY_BASE = $oldCfProxyEnv
+        }
+    }
+
     # ---------------- T3: MyImage Dedup / Memory LRU / Hedged Race / SetNetworkSource ----------------
     $clearImgMethod.Invoke($null, @())
     $server.ResetHits()

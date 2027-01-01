@@ -445,7 +445,8 @@ NextInner:
 
     '登录主模块加载器
     Public McLoginLoader As New LoaderTask(Of McLoginData, McLoginResult)("登录", AddressOf McLoginStart, AddressOf McLoginInput, ThreadPriority.BelowNormal) With
-        {.ReloadTimeout = 1, .ProgressWeight = 15, .Block = False}
+        {.ReloadTimeout = 1, .ProgressWeight = 15, .Block = False,
+         .OnStateChanged = Sub(Loader) If Loader.State = LoadState.Finished Then FrmLaunchRight.RefreshReplaceArguments()}
     Public Function McLoginInput() As McLoginData
         Dim LoginData As McLoginData = Nothing
         Dim LoginType = Settings.Get(Of McLoginType)("LoginType")
@@ -1864,53 +1865,47 @@ NextInstance:
         End Try
 
         '更新 options.txt
-        Dim SetupFileAddress As String = McInstanceSelected.PathIndie & "options.txt"
-        If Not FileUtils.Exists(SetupFileAddress) Then
-            'Yosbr Mod 兼容（#2385）：https://www.curseforge.com/minecraft/mc-mods/yosbr
-            Dim YosbrFileAddress As String = McInstanceSelected.PathIndie & "config\yosbr\options.txt"
-            If FileUtils.Exists(YosbrFileAddress) Then
-                McLaunchLog("将修改 Yosbr Mod 中的 options.txt")
-                SetupFileAddress = YosbrFileAddress
-                WriteIni(SetupFileAddress, "lang", "none") '忽略默认语言
+        Dim IsTemplateRedirect As Boolean = False
+        Dim SetupFileAddress As String = ResolveOptionsFileTarget(McInstanceSelected.PathIndie, IsTemplateRedirect)
+        If SetupFileAddress Is Nothing Then
+            McLaunchLog("检测到整合包默认配置目录，跳过预创建 options.txt")
+        Else
+            If IsTemplateRedirect Then
+                McLaunchLog($"将修改默认配置模板中的 options.txt：{SetupFileAddress}")
             End If
+            Try
+                '语言
+                '1.0-     ：没有语言选项
+                '1.1 ~ 5  ：zh_CN 时正常，zh_cn 时崩溃（最后两位字母必须大写，否则将会 NPE 崩溃）
+                '1.6 ~ 10 ：zh_CN 时正常，zh_cn 时自动切换为英文
+                '1.11 ~ 12：zh_cn 时正常，zh_CN 时虽然显示了中文但语言设置会错误地显示选择英文
+                '1.13+    ：zh_cn 时正常，zh_CN 时自动切换为英文
+                Dim FileExists As Boolean = FileUtils.Exists(SetupFileAddress)
+                Dim CurrentLang As String = If(FileExists, ReadIni(SetupFileAddress, "lang", "none"), "none")
+                Dim HasSaves As Boolean = Not IsTemplateRedirect AndAlso DirectoryUtils.Exists(McInstanceSelected.PathIndie & "saves") '#3844，整合包可能已经自带了 options.txt
+                Dim IsLegacyUpper As Boolean = Not McInstanceSelected.Version.Valid OrElse McInstanceSelected.Version.Vanilla.Major <= 10
+                Dim RequiredLang As String = ComputeRequiredOptionsLang(CurrentLang, HasSaves, Settings.Get(Of Boolean)("ToolHelpChinese"), IsLegacyUpper, FileExists)
+                If RequiredLang Is Nothing Then
+                    McLaunchLog($"当前语言为 {CurrentLang}，无需修改 options.txt")
+                Else
+                    WriteIni(SetupFileAddress, "lang", "-") '触发缓存更改，避免删除后重新下载残留缓存
+                    WriteIni(SetupFileAddress, "lang", RequiredLang)
+                    McLaunchLog($"已将语言从 {CurrentLang} 修改为 {RequiredLang}")
+                End If
+                '窗口（仅在 options.txt 已存在时更新，避免首次启动提前生成导致整合包默认配置失效；全屏已通过 --fullscreen 参数传递）
+                If FileUtils.Exists(SetupFileAddress) Then
+                    Select Case Settings.Get(Of Integer)("LaunchArgumentWindowType")
+                        Case 0 '全屏
+                            WriteIni(SetupFileAddress, "fullscreen", "true")
+                        Case 1 '默认
+                        Case Else '其他
+                            WriteIni(SetupFileAddress, "fullscreen", "false")
+                    End Select
+                End If
+            Catch ex As Exception
+                Logger.Error(ex, "更新 options.txt 失败", LogBehavior.Toast)
+            End Try
         End If
-        Try
-            '语言
-            '1.0-     ：没有语言选项
-            '1.1 ~ 5  ：zh_CN 时正常，zh_cn 时崩溃（最后两位字母必须大写，否则将会 NPE 崩溃）
-            '1.6 ~ 10 ：zh_CN 时正常，zh_cn 时自动切换为英文
-            '1.11 ~ 12：zh_cn 时正常，zh_CN 时虽然显示了中文但语言设置会错误地显示选择英文
-            '1.13+    ：zh_cn 时正常，zh_CN 时自动切换为英文
-            Dim CurrentLang As String = ReadIni(SetupFileAddress, "lang", "none")
-            Dim RequiredLang As String = If(CurrentLang = "none" OrElse Not DirectoryUtils.Exists(McInstanceSelected.PathIndie & "saves"), '#3844，整合包可能已经自带了 options.txt
-                If(Settings.Get(Of Boolean)("ToolHelpChinese"), "zh_cn", "en_us"), CurrentLang.Lower)
-            If Not McInstanceSelected.Version.Valid OrElse McInstanceSelected.Version.Vanilla.Major <= 10 Then
-                '将最后两位改为大写，前面的部分保留
-                RequiredLang = RequiredLang.Substring(0, RequiredLang.Length - 2) & RequiredLang.Substring(RequiredLang.Length - 2).Upper
-            End If
-            If CurrentLang = RequiredLang Then
-                McLaunchLog($"需要的语言为 {RequiredLang}，当前语言为 {CurrentLang}，无需修改")
-            Else
-                WriteIni(SetupFileAddress, "lang", "-") '触发缓存更改，避免删除后重新下载残留缓存
-                WriteIni(SetupFileAddress, "lang", RequiredLang)
-                McLaunchLog($"已将语言从 {CurrentLang} 修改为 {RequiredLang}")
-            End If
-            ''如果是初次设置，一并修改 forceUnicodeFont
-            'If Settings.Get(Of Boolean)("ToolHelpChinese") AndAlso (CurrentLang = "none" OrElse Not DirectoryUtils.Exists(McInstanceSelected.PathIndie & "saves")) Then
-            '    WriteIni(SetupFileAddress, "forceUnicodeFont", "true")
-            '    McLaunchLog("已开启 forceUnicodeFont")
-            'End If
-            '窗口
-            Select Case Settings.Get(Of Integer)("LaunchArgumentWindowType")
-                Case 0 '全屏
-                    WriteIni(SetupFileAddress, "fullscreen", "true")
-                Case 1 '默认
-                Case Else '其他
-                    WriteIni(SetupFileAddress, "fullscreen", "false")
-            End Select
-        Catch ex As Exception
-            Logger.Error(ex, "更新 options.txt 失败", LogBehavior.Toast)
-        End Try
 
         '离线皮肤 Alex 警告
         If McInstanceSelected.Version.Vanilla.Major <= 7 AndAlso McInstanceSelected.Version.Vanilla.Major >= 2 AndAlso '1.2 ~ 1.7
@@ -2267,6 +2262,72 @@ IgnoreCustomSkin:
         Settings.Set("SystemLaunchCount", Settings.Get(Of Integer)("SystemLaunchCount") + 1)
 
     End Sub
+
+    Private ReadOnly DefaultOptionsTemplateRelativePaths As String() = {
+        "config\yosbr\options.txt",
+        "configureddefaults\options.txt",
+        "config\defaultoptions\options.txt",
+        "config\defaultsettings\options.txt"
+    }
+    Private ReadOnly DefaultOptionsDirectoryRelativePaths As String() = {
+        "config\yosbr",
+        "configureddefaults",
+        "config\defaultoptions",
+        "config\defaultsettings"
+    }
+
+    ''' <summary>
+    ''' 解析启动前要写入的 options.txt 目标路径（#9657）。
+    ''' 若根目录已有 options.txt 则直接返回；否则优先重定向到常见整合包默认配置模板；
+    ''' 若存在非空的默认配置目录但无模板文件，返回 Nothing 以跳过预创建。
+    ''' </summary>
+    Public Function ResolveOptionsFileTarget(PathIndie As String, ByRef IsTemplateRedirect As Boolean) As String
+        IsTemplateRedirect = False
+        Dim BaseDir As String = PathUtils.AddSlashSuffix(PathIndie)
+        Dim RootOptions As String = BaseDir & "options.txt"
+        If FileUtils.Exists(RootOptions) Then Return RootOptions
+        For Each RelPath In DefaultOptionsTemplateRelativePaths
+            Dim Candidate As String = BaseDir & RelPath
+            If FileUtils.Exists(Candidate) Then
+                IsTemplateRedirect = True
+                Return Candidate
+            End If
+        Next
+        For Each RelDir In DefaultOptionsDirectoryRelativePaths
+            Dim DirPath As String = BaseDir & RelDir
+            If DirectoryUtils.Exists(DirPath) AndAlso IO.Directory.EnumerateFileSystemEntries(DirPath).Any() Then
+                Return Nothing
+            End If
+        Next
+        Return RootOptions
+    End Function
+
+    ''' <summary>
+    ''' 计算需要写入 options.txt 的目标语言；无需修改或不应提前创建文件时返回 Nothing。
+    ''' </summary>
+    Public Function ComputeRequiredOptionsLang(CurrentLang As String, HasSavesDir As Boolean, AutoChinese As Boolean, IsLegacyUpperCase As Boolean, FileExists As Boolean) As String
+        Dim NormalizedCurrent As String = If(String.IsNullOrEmpty(CurrentLang), "none", CurrentLang)
+        Dim RequiredLang As String
+        If Not FileExists Then
+            If Not AutoChinese Then Return Nothing
+            RequiredLang = "zh_cn"
+        ElseIf NormalizedCurrent = "none" OrElse Not HasSavesDir Then
+            If AutoChinese Then
+                RequiredLang = "zh_cn"
+            ElseIf NormalizedCurrent = "none" Then
+                Return Nothing
+            Else
+                RequiredLang = NormalizedCurrent.Lower
+            End If
+        Else
+            RequiredLang = NormalizedCurrent.Lower
+        End If
+        If IsLegacyUpperCase AndAlso RequiredLang.Length >= 2 Then
+            RequiredLang = RequiredLang.Substring(0, RequiredLang.Length - 2) & RequiredLang.Substring(RequiredLang.Length - 2).Upper
+        End If
+        If NormalizedCurrent = RequiredLang Then Return Nothing
+        Return RequiredLang
+    End Function
 
 #End Region
 
